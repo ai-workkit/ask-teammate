@@ -396,6 +396,8 @@ impl Tree {
 enum Pending {
     Path(usize),
     Command(usize),
+    /// 필요한 칸이 없는 호출. 결과가 성공이면 이 오류로 멈춤
+    Incomplete(Error),
 }
 
 struct Reader {
@@ -441,8 +443,10 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
     })?;
     // 결과가 없는 읽기와 고치기는 했다고 말하지 않음
     for pending in reader.pending.into_values() {
-        if let Pending::Path(i) = pending {
-            reader.events[i] = None;
+        match pending {
+            Pending::Path(i) => reader.events[i] = None,
+            Pending::Incomplete(_) => *reader.skipped.entry("bad-call-unknown").or_default() += 1,
+            Pending::Command(_) => {}
         }
     }
     // 되감아 버린 갈래의 말과 일은 지금 대화의 것이 아님
@@ -615,7 +619,22 @@ impl Reader {
         let id = self.at.str(block, "message.content.id")?.to_owned();
         let input = self.at.object(block, "message.content.input")?;
         // 도구 목록은 열려 있음(MCP 등). 경로나 명령을 아는 도구만 읽음
-        let pending = match self.at.str(block, "message.content.name")? {
+        let name = self.at.str(block, "message.content.name")?;
+        let needed = match name {
+            "Bash" => Some(("command", "input.command")),
+            "Read" | "Edit" | "Write" => Some(("file_path", "input.file_path")),
+            "NotebookEdit" => Some(("notebook_path", "input.notebook_path")),
+            _ => None,
+        };
+        // 잘못 부른 호출일 수 있으므로 결과를 보고 정함
+        if let Some((key, at)) = needed
+            && input.get(key).is_none()
+            && let Err(missing) = self.at.str(input, at)
+        {
+            self.wait(id, Pending::Incomplete(missing));
+            return Ok(());
+        }
+        let pending = match name {
             "Bash" => {
                 let command = self.at.str(input, "input.command")?.to_owned();
                 Pending::Command(self.push(
@@ -647,11 +666,15 @@ impl Reader {
             },
             _ => return Ok(()),
         };
+        self.wait(id, pending);
+        Ok(())
+    }
+
+    fn wait(&mut self, id: String, pending: Pending) {
         // 같은 번호가 다시 오면 앞 호출의 결과는 알 수 없음
         if let Some(Pending::Path(i)) = self.pending.insert(id, pending) {
             self.events[i] = None;
         }
-        Ok(())
     }
 
     fn user(&mut self, row: &Value, meta: Event) -> Result<(), Error> {
@@ -691,6 +714,8 @@ impl Reader {
         let failed = self.at.flag(block, "message.content.is_error")?;
         match self.pending.remove(id) {
             Some(Pending::Path(i)) if failed => self.events[i] = None,
+            Some(Pending::Incomplete(_)) if failed => self.skip("bad-call")?,
+            Some(Pending::Incomplete(missing)) => return Err(missing),
             Some(Pending::Command(i)) => {
                 let got = outcome_of(row, block, failed);
                 if let Some(Some(Event {

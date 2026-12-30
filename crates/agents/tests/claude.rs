@@ -941,3 +941,43 @@ fn many_unclosed_tags_are_read_in_one_pass() {
         assert!(took.as_secs() < 5, "{part}: {took:?}");
     }
 }
+
+/// 도구를 잘못 부른 기록. `input`에 필요한 칸 대신 다른 것만 있음
+fn bad_calls() -> [Value; 2] {
+    [
+        call("r", "Read", json!({"__unparsedToolInput": {"raw": "x"}})),
+        call("b", "Bash", json!({"__unparsedToolInput": {"raw": "x"}})),
+    ]
+}
+
+#[test]
+fn a_failed_call_without_its_field_did_not_run() {
+    let [a, b] = bad_calls();
+    let error = "InputValidationError";
+    let record = read(&[
+        says("q"),
+        a,
+        b,
+        result("r", true, error, json!({})),
+        result("b", true, error, json!({})),
+    ])
+    .unwrap();
+    assert_eq!(whats(&record), [What::Person("q".into())]);
+    assert_eq!(record.skipped.get("bad-call"), Some(&2));
+}
+
+#[test]
+fn a_successful_call_without_its_field_is_a_new_shape() {
+    for (bad, id) in bad_calls().into_iter().zip(["r", "b"]) {
+        let error = read(&[says("q"), bad, result(id, false, "ok", json!({}))]).unwrap_err();
+        assert!(matches!(error, Error::Shape { line: 2, .. }), "{error:?}");
+    }
+}
+
+#[test]
+fn a_call_without_its_field_or_result_is_unknown() {
+    let [a, b] = bad_calls();
+    let record = read(&[says("q"), a, b]).unwrap();
+    assert_eq!(whats(&record), [What::Person("q".into())]);
+    assert_eq!(record.skipped.get("bad-call-unknown"), Some(&2));
+}
