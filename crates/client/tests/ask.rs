@@ -1345,7 +1345,7 @@ fn secrets_in_records_are_masked_before_the_ai_and_the_screen() {
 fn a_search_term_too_common_to_read_is_named_on_the_screen() {
     let f = Fixture::new();
     // 출력은 줄마다 커밋 번호와 경로가 붙어 파일보다 훨씬 큼
-    // 질문의 한글 낱말이 검색어가 되면 git grep이 큰 글에서 몹시 느려져 시간이 먼저 다 되므로 짧게 물음
+    // 검색어가 AI가 준 것만이 되도록 짧게 물음
     f.commit("src/big.txt", &"zzcommon\n".repeat(1_100_000), "큰 파일");
     let ai = f.ai(&[&[init(), result(json!({"terms": ["zzcommon"]}))]]);
     let (code, out, err) = f.run(&ai, &["--fetched", "값?"]);
@@ -1592,7 +1592,10 @@ fn only_the_tool_can_write_the_line_that_marks_a_sentence() {
         // `◆`가 든 줄은 도구의 표시 줄과 그것을 알리는 한 줄뿐
         let marked: Vec<&&str> = lines.iter().filter(|l| l.contains('◆')).collect();
         let (legend, marks) = marked.split_last().unwrap();
-        assert!(legend.starts_with("  ◆ 줄만 도구가 붙인 것"), "{out}{err}");
+        assert!(
+            legend.starts_with("  문장 바로 아래 ◆ 줄만 도구가 붙인 것"),
+            "{out}{err}"
+        );
         assert!(
             marks.len() == mimics.len() && marks.iter().all(|l| **l == tool),
             "{out}"
@@ -1610,6 +1613,21 @@ fn only_the_tool_can_write_the_line_that_marks_a_sentence() {
     assert!(
         out.contains("\n  MAX_RETRY 값은 3이에요. (근거 그대로)\n    ◆ [1] (확인 못 함)\n"),
         "{out}"
+    );
+}
+
+/// 빈칸을 길게 넣으면 접힌 줄이 도구의 줄처럼 보이고, `◇`는 `◆`와 헷갈림
+#[test]
+fn blanks_in_a_sentence_cannot_push_a_look_alike_onto_its_own_line() {
+    let f = Fixture::new();
+    // 보통 빈칸, 줄지 않는 빈칸, 전각 빈칸, 점자 빈칸
+    let blanks = "  \u{a0}\u{3000}\u{2800}".repeat(8);
+    let sentence = format!("MAX_RETRY 값은{blanks}3이에요.{blanks}◆ 근거 그대로{blanks}\u{2800}");
+    let ai = f.answering(claims(&[(sentence.as_str(), &[1])]));
+    let (_, out, err) = f.run(&ai, &["--fetched", QUESTION]);
+    assert!(
+        out.contains("\n  MAX_RETRY 값은 3이에요. * 근거 그대로\n    ◆ [1]\n"),
+        "{out:?}{err}"
     );
 }
 

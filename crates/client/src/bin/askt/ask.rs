@@ -7,8 +7,8 @@
 use crate::ai::{Claude, Failed, watch_signals};
 use crate::records::{self, Folders, Said};
 use crate::verify::{
-    Checked, Failure, InEvidence, Judge, UNDECIDED, clean, git_failure, invalid, label, report,
-    short,
+    Checked, Failure, InEvidence, Judge, UNDECIDED, clean, git_failure, invalid, is_unsafe, label,
+    report, short,
 };
 use askt_evidence::{
     CodeCheck, CodeRef, History, Mask, Message, Repo, Search, Snippet, claim_status, names_in,
@@ -41,7 +41,7 @@ const MAX_SNIPPETS: usize = 30;
 const MAX_MESSAGES: usize = 8;
 const MAX_EVIDENCE_TEXT: usize = 24 * 1024;
 const MAX_RECORDS: usize = 8;
-/// 도구가 문장에 붙이는 줄의 머리. AI의 글에 든 것은 `◇`로 바꿔 도구만 이 줄을 만들 수 있음.
+/// 도구가 문장에 붙이는 줄의 머리. AI의 글에 든 것은 `*`로 바꿔 도구만 이 줄을 만들 수 있음.
 /// 흉내 낼 수 있는 표시 낱말을 하나씩 막지 않아도 됨
 const TOOL_MARK: char = '◆';
 /// `--full` 없이 보이는 조각의 줄
@@ -672,14 +672,14 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
         let apart = mark(&claim.apart_from_fetch)
             .map(|m| format!(" ({m})"))
             .unwrap_or_default();
-        let text = clean(&mask(&claim.text)).replace(TOOL_MARK, "◇");
+        let text = clean(&one_blank(&mask(&claim.text))).replace(TOOL_MARK, "*");
         let _ = writeln!(out, "  {text}\n    {TOOL_MARK} {numbers}{apart}");
         cited.extend(claim.numbers.iter().copied());
     }
     if !outcome.claims.is_empty() {
         let _ = writeln!(
             out,
-            "\n  {TOOL_MARK} 줄만 도구가 붙인 것. 번호는 근거 줄을 가리키며 문장이 맞는지는 확인하지 않음"
+            "\n  문장 바로 아래 {TOOL_MARK} 줄만 도구가 붙인 것. 번호는 근거 줄을 가리키며 문장이 맞는지는 확인하지 않음"
         );
         if !o.fetched {
             out.push_str(
@@ -819,6 +819,15 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
         UNDECIDED
     };
     Ok((code, out))
+}
+
+/// 이어진 빈칸을 하나로 줄임. 길게 넣으면 접힌 뒷부분이 새 줄처럼 보임. 점자 빈칸(U+2800)은
+/// 빈칸으로 분류되지 않지만 비어 보임. 줄바꿈 같은 제어 문자는 `clean`이 글자로 바꾸게 남김
+fn one_blank(text: &str) -> String {
+    text.split(|c: char| (c.is_whitespace() && !is_unsafe(c)) || c == '\u{2800}')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// 조각의 줄과 문장을 견주는 낱말. 영문 낱말, 수와 단위, 조사를 뗀 한글 낱말

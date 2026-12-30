@@ -412,8 +412,8 @@ fn grep(session: &Session, at: &CommitId, terms: &[String]) -> Result<Vec<u8>, E
         "--no-textconv",
         "--no-recurse-submodules",
     ];
-    // 괄호로 묶으면 `git grep`이 줄마다 견줌. 묶지 않으면 걸릴 줄을 미리 건너뛰어 찾는데, 한
-    // 낱말이 매 줄에 있고 다른 낱말이 없는 큰 파일에서 파일 크기의 제곱으로 느려짐
+    // 괄호로 묶으면 `git grep`이 줄마다 견줌. 묶지 않으면 걸릴 줄을 미리 건너뛰어 찾는데, 걸리는
+    // 줄이 많고 드물거나 없는 낱말이 섞이면 큰 파일에서 파일 크기의 제곱으로 느려짐
     args.push("(");
     for term in terms {
         args.extend(["-e", term]);
