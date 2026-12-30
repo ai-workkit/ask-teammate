@@ -14,13 +14,13 @@
 | jangseung | 전 | 70 | 0 | 70 | 0 |
 | jangseung | 후 | 70 | 0 | 58 | 12 |
 | software-factory | 전 | 84 | 27.5 | 84 | 0 |
-| software-factory | 후 | 84 | 26 | 5 | 79 |
+| software-factory | 후 | 84 | 26.5 | 5 | 79 |
 
 - 읽기 전에 바로 `confirmed`인 근거는 전후 모두 0개
 - jangseung에서 남은 「탐색 못 끝냄」의 다수는 관련 변경이 0개로 나온 것. 탐색이 읽는 바이트 상한(64MiB)에 닿음
   - 살펴본 두 건은 대신 삼은 커밋 뒤의 커밋이 222개와 279개였고 `git log -p` 출력이 66MB와 90MB였음
   - 근거가 기본 브랜치의 커밋이어도 그만큼 오래되면 같음. 상한은 바꾸지 않았음
-- jangseung 100개를 판정하는 데 529초, software-factory 100개는 104초
+- jangseung 100개를 10개씩 나눠 판정하는 데 513초, software-factory 100개는 79초(읽은 것을 넣은 두 번째 판정까지)
 
 ## 넣지 않은 것: 흔한 이름 좁히기
 
