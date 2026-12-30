@@ -236,6 +236,52 @@ const LEAKS: &[&str] = &[
     "비밀번호를 {V}로 바꿔줘",
     "admin 비번 {V}",
     "비밀번호는요 {V}",
+    // 영어로 흔히 적는 꼴
+    "the password is: {V}",
+    "pass: {V}",
+    "password -> {V}",
+    "use password {V}",
+    // docker의 `auth`
+    "{\"auths\":{\"ghcr.io\":{\"auth\":\"{V}==\"}}}",
+    // 셸마다의 줄 잇기와 `curl` 이름
+    "curl \"https://x\" ^\n  -H \"accept: */*\" ^\n  -b ^\"theme=1; sid={V}^\" ^\n  -H \"x: y\"",
+    "curl \"https://x\" ^\r\n  -b ^\"theme=1; sid={V}^\"",
+    "curl \"https://x\" ^\r\n  -u ^\"admin:{V}^\"",
+    "curl.exe 'https://x' `\n  -b 'theme=1; sid={V}'",
+    "curl 'https://x' `\r\n  -su admin:{V}",
+    "cURL x -b 'a=1; sid={V}'",
+    "CURL.EXE x -su admin:{V}",
+    "curl 'https://x' \\\\\\n  -b 'theme=1; sid={V}'",
+    "curl 'https://x' \\\\\\r\\n  -b 'theme=1; sid={V}'",
+    "{\"cmd\":\"curl \\\"https://x\\\" ^\\r\\n  -b ^\\\"a=1; sid={V}^\\\"\"}",
+    "{\"cmd\":\"curl x `\\n  -su admin:{V}\"}",
+    // `:`로 시작하는 값
+    "token=:abc{V}",
+    "password::abc{V}",
+    "DB_PASSWORD::abc{V}",
+    "Authorization::abc{V}",
+    "-u admin::abc{V}",
+    "token::{V}",
+    // `+`, `%`로 시작하는 사용자 이름
+    "-u +admin:{V}",
+    "-u %admin:{V}",
+    "curl -u +%admin:{V}",
+    "curl -su +%admin:{V}",
+    "http --user +%admin:{V}",
+    "curl x \\\\\\n-b 'theme=1; sid={V}'",
+    "token=:abc{H}",
+    "Authorization::abc{H}",
+    "pw는 {V}",
+    "PW는 {V}",
+    "DB pass는 {V}",
+    "client secret은 {V}",
+    "client secret: {V}",
+    "비밀번호(운영): {V}",
+    "토큰값: {V}",
+    "비밀번호값은 {V}",
+    "값은Bearer {V}",
+    "DB_PASSWORD=/{V}+abc",
+    "password: /{V}+abc.go",
     // 소문자와 카멜 꼴
     "db_pass={V}",
     "db_pass: {V}",
@@ -327,6 +373,22 @@ const KEEP: &[&str] = &[
     "비밀번호가 a91f03c 커밋에서 바뀜",
     "토큰이 ERR_401 로 거절됨",
     "password: SecretStr",
+    "토큰은 bcrypt(cost=12)로 해시",
+    "비밀번호는 BCryptPasswordEncoder(12)로 해시",
+    "비밀번호는 scrypt(N=16384)로 해시",
+    "토큰을 base64url로 인코딩해",
+    "토큰은 uuidv4로 만듦",
+    "토큰은 OAuth2 방식",
+    "토큰은 RSA-2048로 서명",
+    "토큰은 HMAC_SHA256으로 서명",
+    "토큰은 JWT/RS256",
+    "토큰은 JWT-RS256",
+    "암호는 TLSv1.2",
+    "토큰은 TTL=900",
+    "토큰은 exp=15m으로 만료",
+    "토큰은 15m/30d로 나눔",
+    "토큰은 256bit 난수",
+    "cargo test auth::token::refresh_token2",
     "password: Mapped[str] = mapped_column(String(255))",
     "| password | bcrypt12 |",
     "password is min_length=8",
@@ -353,6 +415,10 @@ fn docker_auth_pair_is_masked() {
     let text = format!("{{\"auths\":{{\"ghcr.io\":{{\"auth\":\"{pair}\"}}}}}}");
     let masked = Redactor::new::<&str>([]).text(&text);
     assert!(!masked.contains(pair), "{masked}");
+    // `:`이 없어도 숫자가 섞였으면 가림(`secret123456`)
+    let digits = concat!("c2VjcmV0", "MTIzNDU2");
+    let masked = Redactor::new::<&str>([]).text(&format!("\"auth\": \"{digits}\""));
+    assert!(!masked.contains(digits), "{masked}");
 }
 
 /// 넘기는 꼴(자리표시, 코드, 숫자, 경로) 뒤에 비밀이 이어져도 남지 않음
@@ -470,5 +536,58 @@ fn nothing_hides_in_an_unfinished_form() {
         "{}개 샘:\n{}",
         leaked.len(),
         leaked.join("\n")
+    );
+}
+
+/// 고정 목록의 조각 앞뒤에 비밀을 붙여도 남지 않음
+#[test]
+fn nothing_hides_next_to_a_known_word() {
+    let words = [
+        "bcrypt(12)",
+        "bcrypt(cost=12)",
+        "BCryptPasswordEncoder(12)",
+        "scrypt(N=16384)",
+        "argon2id",
+        "base64",
+        "base64url-encoded",
+        "uuidv4",
+        "OAuth2",
+        "RSA-2048",
+        "HMAC_SHA256",
+        "JWT/RS256",
+        "JWT-RS256",
+        "TLSv1.2",
+        "TTL=900",
+        "exp=15m",
+        "15m/30d",
+        "256bit",
+        "AES-256-GCM",
+        "VARCHAR(255)",
+    ];
+    let names = ["password: ", "token=", "API_KEY=", "토큰은 ", "비밀번호 "];
+    let r = Redactor::new::<&str>([]);
+    let mut leaked = Vec::new();
+    for name in names {
+        for word in words {
+            for joint in ["", "-", "/", "_", ",", ";", "+", "=", ":", "."] {
+                for form in [
+                    format!("{name}{word}{joint}{{V}}"),
+                    format!("{name}{{V}}{joint}{word}"),
+                ] {
+                    let (text, parts) = fill(&form);
+                    let masked = r.text(&text);
+                    if parts.iter().any(|part| masked.contains(part)) {
+                        leaked.push(format!("{text} -> {masked}"));
+                    }
+                }
+            }
+        }
+    }
+    let shown = leaked.iter().take(16).cloned().collect::<Vec<_>>();
+    assert!(
+        leaked.is_empty(),
+        "{}개 샘:\n{}",
+        leaked.len(),
+        shown.join("\n")
     );
 }

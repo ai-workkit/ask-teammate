@@ -28,7 +28,7 @@ enum Check {
     Talk,
     /// 조사 없이 빈칸만 두고 적은 값. `Talk`이면서 글자와 숫자가 섞임
     Bare,
-    /// base64를 풀면 `이름:비밀`임
+    /// base64를 풀어도 해롭지 않은 낱말이 아님
     BasicAuth,
     /// 뒤의 주소가 문서용 예시가 아님
     Url,
@@ -85,7 +85,9 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     let secret_names =
         "(?:secret|token|apikey|api[_-]key|access[_-]?key|private[_-]?key|credential|passphrase)";
     // 대화에서 쓰는 이름. `PASS`는 시험 결과라 소문자 `pass`만
-    let spoken = r"비밀\s?번호|비번|패스워드|암호|(?:API|액세스|시크릿|인증)\s?키|토큰|비밀\s?키|시크릿|(?:api|secret|access)[ _-]?(?:key|token)|secret[ _-]access[ _-]key(?:[ \t]*\[[^\]\r\n]*\])?|password|passwd|\bpw\b|(?-i:\b[Pp]ass\b)";
+    let spoken = r"비밀\s?번호|비번|패스워드|암호|(?:API|액세스|시크릿|인증)\s?키|토큰|비밀\s?키|시크릿|(?:api|secret|access)[ _-]?(?:key|token)|secret[ _-]access[ _-]key(?:[ \t]*\[[^\]\r\n]*\])?|password|passwd|(?-u:\b)pw(?-u:\b)|(?-i:(?-u:\b)[Pp]ass(?-u:\b))|client[ _-]secret";
+    // `토큰값`, `비밀번호(운영)`
+    let suffix = r"(?:값)?(?:\([^()\r\n]{0,16}\))?";
     vec![
         rule(
             "private-key",
@@ -153,14 +155,14 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         ),
         rule(
             "auth-header",
-            format!(r"(?i)(?:\b|\\[nrt])(?:bearer|basic){SP}+(?P<v>[A-Za-z0-9._~+/=-]{{12,}})"),
+            format!(r"(?i)(?:(?-u:\b)|\\[nrt])(?:bearer|basic){SP}+(?P<v>[A-Za-z0-9._~+/=-]{{12,}})"),
             Check::Spoken,
         ),
         // 머리글. 따옴표로 묶은 조각(`a="x"`)은 지나가고 짝 없는 따옴표에서 멈춤
         rule(
             "cookie",
             format!(
-                r#"(?i)\b(?:set-)?cookie{SP}*:{SP}*(?P<v>(?:[^\s'"=;,\\]+;{SP}*)*[^\s'"=;,\\]+=(?:"[^"\r\n\\]*"|[^'"\r\n\\])+)"#
+                r#"(?i)(?-u:\b)(?:set-)?cookie{SP}*:{SP}*(?P<v>(?:[^\s'"=;,\\]+;{SP}*)*[^\s'"=;,\\]+=(?:"[^"\r\n\\]*"|[^'"\r\n\\])+)"#
             ),
             Check::Value,
         ),
@@ -183,7 +185,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         in_curl(
             "cookie",
             format!(
-                r#"(?:^|\s)(?:-b|--cookie)(?:={SP}*|{SP}*)\\*"(?P<v>(?:\\.|[^"\\\r\n=])*=(?:\\.|[^"\\\r\n])*)"#
+                r#"(?:^|\s)(?:-b|--cookie)(?:={SP}*|{SP}*)[\\^]*"(?P<v>(?:\\.|[^"\\\r\n=])*=(?:\\.|[^"\\\r\n])*)"#
             ),
             Check::Value,
         ),
@@ -267,19 +269,26 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             ),
             Check::NotPath,
         ),
-        // `-u`, `-uadmin:…`, `--user=…`. `date -u '+%H:%M'` 같은 형식 글은 이름이 아님
+        // `-u`, `-uadmin:…`. `date -u '+%H:%M'`처럼 `+%`로 시작하는 형식 글은 이름이 아님
         rule(
             "password",
             format!(
-                r#"(?:^|\s|\\[nrt])(?:-u|--user)(?:={SP}*|{SP}*)["']?[^\s:'"=+%][^\s:'"=]*:(?P<v>{P}{{6,}})"#
+                r#"(?:^|\s|\\[nrt])-u(?:={SP}*|{SP}*)[\\^]*["']?(?:[^\s:'"=+]|\+[^\s:'"=%])[^\s:'"=]*:(?P<v>{P}{{6,}})"#
             ),
             Check::Value,
         ),
-        // 묶어 적은 `-su`
+        rule(
+            "password",
+            format!(
+                r#"(?:^|\s|\\[nrt])--user(?:={SP}*|{SP}*)[\\^]*["']?[^\s:'"=]+:(?P<v>{P}{{6,}})"#
+            ),
+            Check::Value,
+        ),
+        // `curl`이 있으면 묶어 적은 `-su`까지, 이름은 무엇이든
         in_curl(
             "password",
             format!(
-                r#"(?:^|\s|\\[nrt])-[A-Za-z]{{1,4}}u(?:={SP}*|{SP}*)["']?[^\s:'"=+%][^\s:'"=]*:(?P<v>{P}{{6,}})"#
+                r#"(?:^|\s|\\[nrt])-[A-Za-z]{{0,4}}u(?:={SP}*|{SP}*)[\\^]*["']?[^\s:'"=]+:(?P<v>{P}{{6,}})"#
             ),
             Check::Value,
         ),
@@ -292,7 +301,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         assigned(
             "secret",
             format!(
-                r"(?i)(?:{spoken}){MARK}(?:{SP}*(?:[:=]|：)|(?:는요|은요|는|은|이|가|를|을)(?:{SP}*[:=])?{SP}|{SP}+is{SP}){SP}*{MARK}\(?(?P<v>{T}{{6,}})"
+                r"(?i)(?:{spoken}){suffix}{MARK}(?:{SP}*(?:[:=]|：)|(?:는요|은요|는|은|이|가|를|을)(?:{SP}*[:=])?{SP}|{SP}+is{SP}){SP}*{MARK}\(?(?P<v>{T}{{6,}})"
             ),
             Check::Talk,
         ),
@@ -300,14 +309,22 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         assigned(
             "secret",
             format!(
-                r"(?i)(?:비밀\s?번호|비번|패스워드|암호|토큰|(?:API|액세스|시크릿|인증|비밀)\s?키|시크릿){MARK}(?:를|을)?{SP}+{MARK}(?P<v>{T}{{8,}})"
+                r"(?i)(?:비밀\s?번호|비번|패스워드|암호|토큰|(?:API|액세스|시크릿|인증|비밀)\s?키|시크릿){suffix}{MARK}(?:를|을)?{SP}+{MARK}(?P<v>{T}{{8,}})"
+            ),
+            Check::Bare,
+        ),
+        // 영어로 흔히 적는 꼴: `password is: …`, `password -> …`, `use password …`
+        assigned(
+            "secret",
+            format!(
+                r"(?i)(?-u:\b)(?:password|passwd){MARK}(?:{SP}+is{SP}*:|{SP}*->|{SP}){SP}*{MARK}(?P<v>{T}{{8,}})"
             ),
             Check::Bare,
         ),
         // 표의 칸
         assigned(
             "secret",
-            format!(r"(?i)\|{SP}*{MARK}(?:{spoken}){MARK}{SP}*\|{SP}*{MARK}(?P<v>{T}{{6,}})"),
+            format!(r"(?i)\|{SP}*{MARK}(?:{spoken}){suffix}{MARK}{SP}*\|{SP}*{MARK}(?P<v>{T}{{6,}})"),
             Check::Talk,
         ),
         // 한 줄이나 이어진 두 줄의 이름과 값
@@ -321,7 +338,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         rule(
             "secret",
             format!(
-                r#"(?i)\bname:{SP}*["']?[\w.-]*{NAMED}[\w.-]*["']?{SP}*\r?\n{SP}*value:{SP}*["']?(?P<v>[^\s'"]{{4,}})"#
+                r#"(?i)(?-u:\b)name:{SP}*["']?[\w.-]*{NAMED}[\w.-]*["']?{SP}*\r?\n{SP}*value:{SP}*["']?(?P<v>[^\s'"]{{4,}})"#
             ),
             Check::Value,
         ),
@@ -362,7 +379,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         rule(
             "secret",
             format!(
-                r#"(?i)(?:getenv\(|environ(?:\.get\(|\[))\s*["'][\w.-]*{NAMED}[\w.-]*["']\s*[\])]\s*\bor\s+["'](?P<v>[^"'\r\n]{{4,}})["']"#
+                r#"(?i)(?:getenv\(|environ(?:\.get\(|\[))\s*["'][\w.-]*{NAMED}[\w.-]*["']\s*[\])]\s*(?-u:\b)or\s+["'](?P<v>[^"'\r\n]{{4,}})["']"#
             ),
             Check::Value,
         ),
@@ -380,9 +397,9 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         rule(
             "password",
             concat!(
-                r"(?:\bmysql\w*\b[^\r\n]{0,200}?\s-p|\bsshpass\s+-p\s*|\bredis-cli\b[^\r\n]{0,200}?\s-a\s+",
-                r"|\bdocker\s+login\b[^\r\n]{0,200}?\s(?:-p|--password)(?:=|\s+)|\brequirepass\s+",
-                r"|\blogin\s+\S{1,100}\s+password\s+|--from-literal=[\w.-]{1,100}=)",
+                r"(?:(?-u:\b)mysql\w*(?-u:\b)[^\r\n]{0,200}?\s-p|(?-u:\b)sshpass\s+-p\s*|(?-u:\b)redis-cli(?-u:\b)[^\r\n]{0,200}?\s-a\s+",
+                r"|(?-u:\b)docker\s+login(?-u:\b)[^\r\n]{0,200}?\s(?:-p|--password)(?:=|\s+)|(?-u:\b)requirepass\s+",
+                r"|(?-u:\b)login\s+\S{1,100}\s+password\s+|--from-literal=[\w.-]{1,100}=)",
                 r"[\x22']?(?P<v>[^\s\x22'-][^\s\x22']{3,})"
             )
             .into(),
@@ -390,22 +407,22 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         ),
         rule(
             "auth-header",
-            r#"(?i)\bdigest\b[^\r\n]{0,300}?response="(?P<v>[^"\r\n\\]{8,})""#.into(),
+            r#"(?i)(?-u:\b)digest(?-u:\b)[^\r\n]{0,300}?response="(?P<v>[^"\r\n\\]{8,})""#.into(),
             Check::Value,
         ),
         rule(
             "password",
-            r"(?i)(?:\bpassword|\bidentified\s+by)\s+'(?P<v>[^'\r\n]{4,})'".into(),
+            r"(?i)(?:(?-u:\b)password|(?-u:\b)identified\s+by)\s+'(?P<v>[^'\r\n]{4,})'".into(),
             Check::Value,
         ),
         rule(
             "password",
-            r"(?:\bENV|\bset\s+-[A-Za-z]+)[ \t]+[A-Z0-9_]*(?:PASSWORD|SECRET|TOKEN|API_KEY)[A-Z0-9_]*[ \t]+(?P<v>[^\s\x22'=]{6,})".into(),
+            r"(?:(?-u:\b)ENV|(?-u:\b)set\s+-[A-Za-z]+)[ \t]+[A-Z0-9_]*(?:PASSWORD|SECRET|TOKEN|API_KEY)[A-Z0-9_]*[ \t]+(?P<v>[^\s\x22'=]{6,})".into(),
             Check::Value,
         ),
         rule(
             "url-password",
-            r"(?:jdbc:oracle:[a-z]+:\w+/|\b\w+:)(?P<v>[^\s:@/\x22']{4,})@(?://|tcp\()".into(),
+            r"(?:jdbc:oracle:[a-z]+:\w+/|(?-u:\b)\w+:)(?P<v>[^\s:@/\x22']{4,})@(?://|tcp\()".into(),
             Check::Value,
         ),
         rule(
@@ -438,7 +455,7 @@ static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
         r"|\$\{\{[A-Za-z_ .]*\}\}",
         r"|<[A-Za-z_ .:-]*>|\{[A-Za-z_ .]*\}|\{\{[A-Za-z_ .]*\}\}|\[[A-Za-z_ .:가-힣-]*\]|\*+",
         // `::`와 `==`는 코드의 경로와 비교
-        r"|:(?:[a-z_][a-z0-9_]*|[A-Za-z_]+)(?:::\w+)*|=+[A-Za-z_.]*|(?i:bearer|basic|token|digest|apikey))$",
+        r"|:[A-Za-z_]+(?:::[A-Za-z_]+)*|=+[A-Za-z_.]*|(?i:bearer|basic|token|digest|apikey))$",
     ))
 });
 
@@ -511,7 +528,12 @@ static KNOWN: LazyLock<Regex> = LazyLock::new(|| {
         r"|aes[_-]?(?:128|192|256)(?:[_-]?(?:gcm|cbc))?|(?:hs|rs|es|ps)(?:256|384|512)",
         r"|jwt\((?:hs|rs|es|ps)(?:256|384|512)\))(?:-(?:signed|based|encrypted|hashed))?",
         r"|(?:n?var)?char\(\d{1,5}\)|(?:var)?binary\(\d{1,5}\)|string\(\d{1,5}\)|(?:min|max)_?length=\d{1,4}",
-        r"|secretstr(?:ing)?|option<(?:string|str)>|mapped\[(?:str|optional\[str\])\])$",
+        r"|secretstr(?:ing)?|option<(?:string|str)>|mapped\[(?:str|optional\[str\])\]",
+        r"|(?:bcrypt|scrypt|argon2(?:id|i|d)?|bcryptpasswordencoder)\((?:(?:cost|rounds|n|r|p|m|t)=)?\d{1,6}\)",
+        r"|base(?:32|58|64)(?:url)?(?:-encoded)?|uuid(?:v[1-8])?|oauth-?[12](?:\.0)?",
+        r"|jwt[/-](?:hs|rs|es|ps)(?:256|384|512)|(?:rsa|ecdsa|dsa)[-_]?\d{3,4}|hmac_sha(?:1|256|384|512)",
+        r"|tls(?:v?1(?:\.[0-3])?)?|(?:ttl|exp|expires_?in|max_?age|min|max|cost|rounds)=\d{1,9}(?:ms|s|m|h|d)?",
+        r"|\d{1,6}(?:ms|s|m|h|d|bit|byte)s?(?:/\d{1,6}(?:ms|s|m|h|d))?)$",
     ))
 });
 
@@ -521,29 +543,38 @@ static MENTION: LazyLock<Regex> =
 
 /// 커밋 해시와 그 뒤에 오는 말
 static HASH: LazyLock<Regex> = LazyLock::new(|| re("^[0-9a-f]{7,40}$"));
-static COMMIT: LazyLock<Regex> = LazyLock::new(|| re(r"^[`'\x22]?[ \t]*(?:커밋|commit\b)"));
+static COMMIT: LazyLock<Regex> = LazyLock::new(|| re(r"^[`'\x22]?[ \t]*(?:커밋|commit(?-u:\b))"));
 
-/// base64를 푼 바이트에 `:`이 있는지
-fn decodes_to_pair(value: &str) -> bool {
+/// base64를 풀면 `:`도 숫자도 없는 읽히는 글인지. 그렇지 않으면 자격 증명으로 보고 가림
+fn decodes_to_plain_word(value: &str) -> bool {
     let (mut bits, mut held) = (0u32, 0);
-    value.bytes().any(|b| {
+    let bytes = value.bytes().filter_map(|b| {
         let six = match b {
             b'A'..=b'Z' => b - b'A',
             b'a'..=b'z' => b - b'a' + 26,
             b'0'..=b'9' => b - b'0' + 52,
             b'+' => 62,
             b'/' => 63,
-            _ => return false,
+            _ => return None,
         };
         bits = (bits << 6 | u32::from(six)) & 0xffff;
         held += 6;
         if held < 8 {
-            return false;
+            return None;
         }
         held -= 8;
-        (bits >> held) & 0xff == u32::from(b':')
-    })
+        u8::try_from((bits >> held) & 0xff).ok()
+    });
+    let plain = |c: char| !c.is_control() && !c.is_ascii_digit() && c != ':';
+    String::from_utf8(bytes.collect()).is_ok_and(|text| !text.is_empty() && text.chars().all(plain))
 }
+
+/// `curl`, `cURL`, `curl.exe`
+static CURL: LazyLock<Regex> = LazyLock::new(|| re("(?i)curl"));
+
+/// `::`로 이어진 snake_case 이름
+static RUST_PATH: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^:[a-z_][a-z0-9_]*(?:::[a-z_][a-z0-9_]*)*$"));
 
 static COUNTED: LazyLock<Regex> = LazyLock::new(|| re("(?i)tokens|expir"));
 
@@ -560,7 +591,7 @@ fn looks_secret(check: Check, value: &str) -> bool {
     match check {
         Check::Mixed | Check::Bare => digit && alpha,
         Check::Spoken | Check::Talk => alpha && (digit || symbol),
-        Check::BasicAuth => decodes_to_pair(value),
+        Check::BasicAuth => !decodes_to_plain_word(value),
         Check::None | Check::Value | Check::NotPath | Check::NotLocal | Check::Url => true,
     }
 }
@@ -582,12 +613,18 @@ fn skipped(rule: &Rule, text: &str, all: Range<usize>, value: Range<usize>) -> b
     if whole(&KNOWN, head) || whole(placeholder, head) {
         return true;
     }
+    // `token::refresh_token2`처럼 정말 `::`로 이어진 것. 머리글, `-u`, 비밀번호에는 쓰지 않음
+    if rule.kind == "secret" && text[..value.start].ends_with(':') && whole(&RUST_PATH, head) {
+        return true;
+    }
     let path = match check {
         Check::NotPath | Check::Mixed | Check::Spoken | Check::Talk | Check::Bare => true,
         Check::NotLocal => head.starts_with(['/', '.', '~']),
         Check::None | Check::Value | Check::Url | Check::BasicAuth => false,
     };
-    if path && whole(&FILE_PATH, head) {
+    // `/`로 시작해도 `+`가 있으면 base64로 적은 비밀값
+    let base64 = head.starts_with('/') && head.contains('+');
+    if path && !base64 && whole(&FILE_PATH, head) {
         return true;
     }
     if rule.assignment && !quoted && is_code(head, &text[value.start + head.len()..]) {
@@ -636,9 +673,9 @@ pub(crate) type Span = (Range<usize>, Option<&'static str>);
 pub(crate) fn find(text: &str) -> Vec<Span> {
     let mut spans = Vec::new();
     scan(text, &mut spans);
-    // 글자 그대로의 줄바꿈을 같은 길이의 줄바꿈으로 바꾼 글. 위치가 같아 구간을 그대로 씀
+    // 글자 그대로의 줄바꿈을 진짜 빈칸 글자로 바꾼 글. 길이가 같아 구간을 그대로 씀
     if ESCAPE.is_match(text) {
-        let split = ESCAPE.replace_all(text, |found: &Captures<'_>| "\n".repeat(found[0].len()));
+        let split = ESCAPE.replace_all(text, |found: &Captures<'_>| unescaped(&found[0]));
         scan(&split, &mut spans);
     }
     spans
@@ -653,12 +690,14 @@ struct Commands {
 impl Commands {
     fn new(text: &str) -> Commands {
         let ends = text.match_indices('\n').map(|(at, _)| at).filter(|&at| {
-            let line = &text[..at];
-            !line.strip_suffix('\r').unwrap_or(line).ends_with('\\')
+            // 셸의 `\`, cmd의 `^`, PowerShell의 백틱
+            !text[..at]
+                .trim_end_matches('\r')
+                .ends_with(['\\', '^', '`'])
         });
         Commands {
             ends: ends.collect(),
-            curls: text.match_indices("curl").map(|(at, _)| at).collect(),
+            curls: CURL.find_iter(text).map(|found| found.start()).collect(),
         }
     }
 
@@ -667,6 +706,19 @@ impl Commands {
         let start = line.checked_sub(1).map_or(0, |i| self.ends[i] + 1);
         let first = self.curls.partition_point(|&curl| curl < start);
         self.curls.get(first).is_some_and(|&curl| curl < at)
+    }
+}
+
+/// 글자 그대로의 `\n`은 줄바꿈 하나로 끝나게, `\r`, `\t`은 줄을 바꾸지 않는 빈칸으로 바꿈.
+/// 앞에 역슬래시가 더 있으면(`\\\n`) 줄 잇기라 줄을 바꾸지 않음
+fn unescaped(escape: &str) -> String {
+    let len = escape.len();
+    if escape.ends_with('t') {
+        " ".repeat(len)
+    } else if escape.ends_with('r') || len > 2 {
+        "\r".repeat(len)
+    } else {
+        format!("{}\n", "\r".repeat(len - 1))
     }
 }
 
