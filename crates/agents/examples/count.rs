@@ -2,7 +2,7 @@
 //!
 //! `cargo run -p askt-agents --example count -- <기록 파일>`
 
-use askt_agents::{Limits, Record, What, claude};
+use askt_agents::{Error, Limits, Record, What, claude, codex};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -11,8 +11,15 @@ fn main() -> ExitCode {
         eprintln!("사용: count <기록 파일>");
         return ExitCode::FAILURE;
     };
-    let root = PathBuf::from(home).join(".claude/projects");
-    match claude::read(&root, Path::new(&file), Limits::default()) {
+    let home = PathBuf::from(home);
+    let (claude_root, codex_root) = (home.join(".claude/projects"), home.join(".codex/sessions"));
+    let file = Path::new(&file);
+    // 파일이 놓인 폴더로 도구를 고름
+    let got = match claude::read(&claude_root, file, Limits::default()) {
+        Err(Error::Outside) => codex::read(&codex_root, file, Limits::default()),
+        other => other,
+    };
+    match got {
         Ok(record) => {
             print(&record);
             ExitCode::SUCCESS

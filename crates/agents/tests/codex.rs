@@ -133,21 +133,35 @@ fn a_forked_session_names_its_parent() {
 #[test]
 fn an_unknown_shape_stops_and_says_where_without_the_content() {
     let cases = [
-        (row("new_row", json!({"t": SECRET})), "type", "new_row"),
         (
-            row("event_msg", json!({"type": "new_event", "t": SECRET})),
+            row("new_row", json!({"message": SECRET})),
+            "type",
+            "new_row",
+        ),
+        (
+            row("event_msg", json!({"type": "new_event", "message": SECRET})),
             "payload.type",
             "new_event",
         ),
         (
-            item(json!({"type": "NewItem", "t": SECRET})),
+            row("response_item", json!({"type": "new_item", "role": "user"})),
+            "payload.type",
+            "new_item",
+        ),
+        (
+            item(json!({"type": "NewItem", "content": [{"type": "Text", "text": SECRET}]})),
             "item.type",
             "NewItem",
         ),
         (
-            item(json!({"type": "UserMessage", "content": [{"type": "image"}]})),
+            item(json!({"type": "FileChange", "status": "maybe", "changes": {}})),
+            "item.status",
+            "maybe",
+        ),
+        (
+            item(json!({"type": "UserMessage", "content": [{"type": "new_block"}]})),
             "item.content.type",
-            "image",
+            "new_block",
         ),
         (
             item(json!({"type": "AgentMessage", "content": [{"type": "Text", "text": 3}]})),
@@ -235,4 +249,72 @@ fn files_outside_the_record_folder_are_refused() {
     symlink(&path, &link).unwrap();
     let got = codex::read(root.path(), &link, Limits::default());
     assert_eq!(got.unwrap_err(), Error::Outside);
+}
+
+#[test]
+fn unrelated_new_kinds_are_counted_not_read() {
+    let mut rows = vec![meta(), user("질문"), agent("답")];
+    for kind in [
+        "custom_tool_call",
+        "custom_tool_call_output",
+        "function_call",
+        "function_call_output",
+        "reasoning",
+        "message",
+        "additional_tools",
+        "configuration_update",
+        "compaction",
+    ] {
+        rows.push(row("response_item", json!({"type": kind})));
+    }
+    rows.push(row("event_msg", json!({"type": "raw_response_completed"})));
+    rows.push(row(
+        "event_msg",
+        json!({"type": "tomorrow_event", "x": SECRET}),
+    ));
+    rows.push(row("response_item", json!({"type": "tomorrow_item"})));
+    rows.push(row("tomorrow_row", json!({})));
+    for kind in ["McpToolCall", "WebSearch", "McpToolCall"] {
+        rows.push(item(json!({"type": kind, "result": SECRET})));
+    }
+    rows.push(item(
+        json!({"type": "UserMessage", "content": [{"type": "local_image"}]}),
+    ));
+    let record = read(&rows).unwrap();
+    assert_eq!(record.events.len(), 2);
+    let counted: Vec<(&str, usize)> = record
+        .unknown
+        .iter()
+        .map(|(k, n)| (k.as_str(), *n))
+        .collect();
+    assert_eq!(
+        counted,
+        [
+            ("content.type=local_image", 1),
+            ("event_msg=tomorrow_event", 1),
+            ("item.type=McpToolCall", 2),
+            ("item.type=WebSearch", 1),
+            ("response_item=tomorrow_item", 1),
+            ("type=tomorrow_row", 1),
+        ]
+    );
+}
+
+/// `source`가 묶음이면 하위 에이전트일 수 있어 사람의 말로 적지 않음
+#[test]
+fn a_session_started_by_an_agent_has_no_persons_words() {
+    let mut m = meta();
+    m["payload"]["source"] = json!({"subagent": {}});
+    let record = read(&[m, user("시킨 일")]).unwrap();
+    assert_eq!(record.events[0].what, What::Unattributed("시킨 일".into()));
+    for source in ["cli", "exec", "vscode"] {
+        let mut m = meta();
+        m["payload"]["source"] = json!(source);
+        let record = read(&[m, user("사람")]).unwrap();
+        assert_eq!(
+            record.events[0].what,
+            What::Person("사람".into()),
+            "{source}"
+        );
+    }
 }

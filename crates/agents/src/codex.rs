@@ -1,23 +1,27 @@
-//! Codex의 세션 기록. codex-cli 0.179.0의 `exec` 시험 세션에서 본 모양만 읽음.
+//! Codex의 세션 기록. codex-cli 0.167~0.180에서 본 모양을 읽음.
+//!
+//! 뽑는 내용과 무관한 종류가 새로 생기면 세고 지나감. 말한 이, 성공 여부, 경로,
+//! 명령, 커밋을 정하는 자리의 모르는 값과 글을 담은 모르는 줄에서는 멈춤
 //!
 //! 대화와 도구 결과는 `event_msg`의 `item_completed`에서 읽음. 같은 내용이 담긴
 //! `response_item`에는 프로그램이 넣은 글이 섞여 있어 읽지 않음
 
-use crate::record::{Cursor, each_line};
+use crate::record::{Cursor, count_unknown, each_line};
 use crate::{Error, Event, Limits, Record, Tool, What};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// 내용을 읽지 않는 줄
 const IGNORED_ROWS: &[&str] = &[
     "compacted",
-    "response_item",
     "token_usage_record",
     "turn_context",
     "world_state",
 ];
 
 const IGNORED_EVENTS: &[&str] = &[
+    "raw_response_completed",
     "task_complete",
     "task_started",
     "thread_settings_applied",
@@ -25,12 +29,37 @@ const IGNORED_EVENTS: &[&str] = &[
     "turn_aborted",
 ];
 
+const IGNORED_RESPONSE_ITEMS: &[&str] = &[
+    "additional_tools",
+    "compaction",
+    "configuration_update",
+    "custom_tool_call",
+    "custom_tool_call_output",
+    "function_call",
+    "function_call_output",
+    "message",
+    "reasoning",
+];
+
+/// 모르는 것에 사람이나 AI의 글이 들어 있을 수 있음
+fn carries_words(v: &Value) -> bool {
+    ["message", "content", "text"]
+        .iter()
+        .any(|k| v.get(k).is_some_and(|x| !x.is_null()))
+        || matches!(
+            v.get("role").and_then(Value::as_str),
+            Some("user" | "assistant")
+        )
+}
+
 struct Session {
     id: String,
     cwd: String,
     branch: Option<String>,
     commit: Option<String>,
     forked_from: Option<String>,
+    /// 사람이 시작한 세션. 아니면 `UserMessage`를 사람의 말로 적지 않음
+    by_person: bool,
 }
 
 struct Reader {
@@ -39,6 +68,7 @@ struct Reader {
     events: Vec<Event>,
     /// `response_item`에 AI의 답이 있었음
     answered: bool,
+    unknown: BTreeMap<String, usize>,
 }
 
 /// `root`(`~/.codex/sessions`) 안의 기록 파일 하나를 읽음
@@ -48,6 +78,7 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
         session: None,
         events: Vec::new(),
         answered: false,
+        unknown: BTreeMap::new(),
     };
     let cut_tail = each_line(root, path, limits, |line, row| {
         reader.at.line = line;
@@ -67,6 +98,8 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
         commit: session.commit,
         forked_from: session.forked_from,
         events: reader.events,
+        unknown: reader.unknown,
+        skipped: Default::default(),
         cut_tail,
     })
 }
@@ -86,17 +119,39 @@ impl Reader {
                 match self.at.str(payload, "payload.type")? {
                     "item_completed" => self.item(row, payload),
                     known if IGNORED_EVENTS.contains(&known) => Ok(()),
-                    other => Err(self.at.unknown("payload.type", other)),
+                    other => self.pass("event_msg", "payload.type", other, payload),
                 }
             }
             "response_item" => {
-                let role = row.pointer("/payload/role").and_then(Value::as_str);
+                let payload = self.at.object(row, "payload")?;
+                let role = payload.get("role").and_then(Value::as_str);
                 self.answered |= role == Some("assistant");
-                Ok(())
+                match self.at.str(payload, "payload.type")? {
+                    known if IGNORED_RESPONSE_ITEMS.contains(&known) => Ok(()),
+                    other => self.pass("response_item", "payload.type", other, payload),
+                }
             }
             known if IGNORED_ROWS.contains(&known) => Ok(()),
-            other => Err(self.at.unknown("type", other)),
+            other => {
+                let payload = row.get("payload").unwrap_or(&Value::Null);
+                self.pass("type", "type", other, payload)
+            }
         }
+    }
+
+    /// 처음 보는 종류. 글이 들어 있으면 멈추고, 아니면 세고 지나감
+    fn pass(
+        &mut self,
+        group: &str,
+        at: &'static str,
+        name: &str,
+        body: &Value,
+    ) -> Result<(), Error> {
+        if carries_words(body) {
+            return Err(self.at.unknown(at, name));
+        }
+        count_unknown(&mut self.unknown, group, name);
+        Ok(())
     }
 
     fn session_meta(&mut self, row: &Value) -> Result<(), Error> {
@@ -116,6 +171,11 @@ impl Reader {
             forked_from: owned(self.at.opt_str(payload, "payload.forked_from_id")?),
             branch,
             commit,
+            // 묶음이면 하위 에이전트처럼 프로그램이 시작한 것일 수 있음
+            by_person: matches!(
+                payload.get("source").map(Value::as_str),
+                None | Some(Some("cli" | "exec" | "vscode"))
+            ),
         });
         Ok(())
     }
@@ -139,16 +199,21 @@ impl Reader {
             kind @ ("UserMessage" | "AgentMessage") => {
                 let person = kind == "UserMessage";
                 let block_kind = if person { "text" } else { "Text" };
+                let by_person = self.session.as_ref().is_some_and(|s| s.by_person);
                 for block in self.at.array(item, "item.content")? {
                     let found = self.at.str(block, "item.content.type")?;
+                    if person && matches!(found, "image" | "local_image" | "skill" | "mention") {
+                        count_unknown(&mut self.unknown, "content.type", found);
+                        continue;
+                    }
                     if found != block_kind {
                         return Err(self.at.unknown("item.content.type", found));
                     }
                     let text = self.at.str(block, "item.content.text")?.to_owned();
-                    let what = if person {
-                        What::Person(text)
-                    } else {
-                        What::Ai(text)
+                    let what = match (person, by_person) {
+                        (true, true) => What::Person(text),
+                        (true, false) => What::Unattributed(text),
+                        (false, _) => What::Ai(text),
                     };
                     self.push(at, None, what);
                 }
@@ -157,15 +222,19 @@ impl Reader {
             "CommandExecution" => self.command(at, item),
             "FileChange" => {
                 let changes = self.at.object(item, "item.changes")?;
-                if self.at.str(item, "item.status")? == "completed" {
-                    for path in changes.as_object().into_iter().flat_map(|c| c.keys()) {
-                        self.push(at, None, What::Edit(path.clone()));
+                match self.at.str(item, "item.status")? {
+                    "completed" => {
+                        for path in changes.as_object().into_iter().flat_map(|c| c.keys()) {
+                            self.push(at, None, What::Edit(path.clone()));
+                        }
                     }
+                    "failed" | "declined" | "in_progress" => {}
+                    other => return Err(self.at.unknown("item.status", other)),
                 }
                 Ok(())
             }
             "ContextCompaction" => Ok(()),
-            other => Err(self.at.unknown("item.type", other)),
+            other => self.pass("item.type", "item.type", other, item),
         }
     }
 
