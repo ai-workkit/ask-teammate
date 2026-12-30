@@ -11,12 +11,13 @@ use crate::verify::{
     short,
 };
 use askt_evidence::{
-    CodeCheck, CodeRef, History, Mask, Message, Repo, Search, Snippet, claim_status,
+    CodeCheck, CodeRef, History, Mask, Message, Repo, Search, Snippet, claim_status, names_in,
 };
 use askt_proto::{EvidenceKind, Status};
 use askt_redact::Redactor;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Write;
@@ -40,6 +41,8 @@ const MAX_SNIPPETS: usize = 30;
 const MAX_MESSAGES: usize = 8;
 const MAX_EVIDENCE_TEXT: usize = 24 * 1024;
 const MAX_RECORDS: usize = 8;
+/// `--full` 없이 보이는 조각의 줄
+const SHOWN_LINES: usize = 3;
 const MAX_CLAIMS: usize = 5;
 const MAX_CLAIM: usize = 500;
 
@@ -48,7 +51,9 @@ const USAGE: &str = "사용법: askt ask --local [<옵션>] \"<질문>\"
   --repo <폴더>      저장소의 맨 위 폴더. 기본은 현재 폴더
   --records          저장소로 모자라거나 까닭을 물으면 이 저장소에서 한 내 Claude Code,
                      Codex 대화도 찾음. 사람과 AI의 글을 가린 뒤 조각만 AI에게 보냄
-  --fetched          원격을 방금 받았음. 없으면 「근거 그대로」를 내지 않음
+  --fetched          원격을 방금 받았음. 없으면 지금도 맞는지는 확인 못 함으로 냄
+  --full             근거 조각을 줄이지 않고 다 보이고 커밋은 본문도 보임. 기본은 문장마다
+                     낱말과 수가 맞는 줄 둘레 3줄, 맞는 줄이 없으면 조각을 다 보임
   --max-cost <달러>  질문 하나의 비용 상한. 기본 0.20, 최대 1
   --time-limit <초>  질문 하나의 시간 상한. 기본 90, 최대 300
   --model <이름>     답하는 모델. 기본 sonnet
@@ -75,6 +80,7 @@ struct Options {
     question: String,
     fetched: bool,
     records: bool,
+    full: bool,
     cost: f64,
     time: Duration,
     model: String,
@@ -104,6 +110,7 @@ fn options(args: &[OsString]) -> Result<Options, Failure> {
         question: String::new(),
         fetched: false,
         records: false,
+        full: false,
         cost: DEFAULT_COST,
         time: Duration::from_secs(DEFAULT_SECONDS),
         model: "sonnet".into(),
@@ -121,6 +128,7 @@ fn options(args: &[OsString]) -> Result<Options, Failure> {
             Some("--local") => local = true,
             Some("--fetched") => o.fetched = true,
             Some("--records") => o.records = true,
+            Some("--full") => o.full = true,
             Some("--repo") => o.repo = value("--repo")?.into(),
             Some("--claude") => o.claude = Some(value("--claude")?.into()),
             Some("--model") => {
@@ -274,7 +282,7 @@ fn terms_of(question: &str, suggested: &Value) -> Vec<String> {
     for term in suggested
         .filter_map(Value::as_str)
         .map(str::to_owned)
-        .chain(askt_evidence::names_in(question))
+        .chain(names_in(question))
     {
         let term = term.trim().to_owned();
         let length = term.chars().count();
@@ -478,14 +486,35 @@ fn add_quantities(text: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-/// 문장의 숫자, 영문 이름, 경로의 조각이 모두 근거의 글에 낱말로 있는지
-fn grounded(claim: &str, evidence: &str) -> bool {
+/// 문장을 뺀 까닭. 화면에는 종류마다 수를 적음
+const NO_NUMBER: &str = "없는 근거 번호";
+const NOT_A_NUMBER: &str = "근거에 없는 숫자";
+const NOT_A_NAME: &str = "근거에 없는 이름";
+const TOO_MUCH: &str = "길이나 문장 수의 상한";
+const WRONG_EVIDENCE: &str = "틀린 근거";
+const UNDECIDABLE: &str = "판정 못 함";
+
+/// 까닭마다 뺀 문장 수
+type Dropped = BTreeMap<&'static str, usize>;
+
+/// 문장의 숫자, 영문 이름, 경로의 조각 가운데 근거의 글에 낱말로 없는 것이 있으면 그 종류.
+/// 숫자가 하나라도 없으면 숫자
+fn missing(claim: &str, evidence: &str) -> Option<&'static str> {
     let mut have = words(evidence);
     add_quantities(evidence, &mut have);
-    claim
+    let absent: Vec<&str> = claim
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|t| !t.is_empty())
-        .all(|t| have.contains(&t.to_ascii_lowercase()))
+        .filter(|t| !have.contains(&t.to_ascii_lowercase()))
+        .collect();
+    if absent
+        .iter()
+        .any(|t| t.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        Some(NOT_A_NUMBER)
+    } else {
+        (!absent.is_empty()).then_some(NOT_A_NAME)
+    }
 }
 
 fn asks_why(question: &str) -> bool {
@@ -504,25 +533,29 @@ fn asks_why(question: &str) -> bool {
     .any(|w| q.contains(w))
 }
 
-/// 문장 아래의 표시. `ask`의 문장은 AI가 쓴 것이라 근거가 낡지 않아도 맞다고 말하지 않음.
-/// 「근거 그대로」는 `askt verify`만 씀
-fn mark(status: &Status) -> &'static str {
-    match status {
-        Status::Confirmed => "근거 줄은 있음, 문장이 맞는지는 확인하지 않음",
-        other => label(other),
-    }
+/// 문장 옆에 따로 적는 표시. 대부분의 문장에 해당하는 주의(근거 줄이 있어도 문장이 맞는지는
+/// 확인하지 않음, 원격을 방금 받지 않음)는 답에 한 번만 적음. 「근거 그대로」는 `askt verify`만 씀
+fn mark(status: &Status) -> Option<&'static str> {
+    (*status != Status::Confirmed).then(|| label(status))
 }
 
 struct Judged {
     text: String,
     numbers: Vec<usize>,
+    /// 답 전체의 상태와 종료 코드를 정함
     status: Status,
+    /// 원격을 방금 받았다면의 상태. 받지 않은 것 말고 다른 점이 있는 문장을 가림
+    apart_from_fetch: Status,
 }
 
 /// AI가 낸 문장 가운데 번호가 목록에 있고 근거에 글자가 있는 것
-fn claims_of(output: &Value, found: &[Found], mask: Mask) -> (Vec<(String, Vec<usize>)>, usize) {
+fn claims_of(
+    output: &Value,
+    found: &[Found],
+    mask: Mask,
+    dropped: &mut Dropped,
+) -> Vec<(String, Vec<usize>)> {
     let mut kept = Vec::new();
-    let mut dropped = 0;
     for claim in output["claims"].as_array().into_iter().flatten() {
         let text = claim["text"].as_str().unwrap_or_default().trim().to_owned();
         let cited = claim["evidence"].as_array().map(Vec::as_slice);
@@ -546,24 +579,24 @@ fn claims_of(output: &Value, found: &[Found], mask: Mask) -> (Vec<(String, Vec<u
             .iter()
             .map(|n| found[n - 1].text(mask) + "\n")
             .collect();
-        if kept.len() < MAX_CLAIMS
-            && !text.is_empty()
-            && text.len() <= MAX_CLAIM
-            && all_listed
-            && !numbers.is_empty()
-            && grounded(&text, &joined)
-        {
-            kept.push((text, numbers));
+        let why = if kept.len() >= MAX_CLAIMS || text.is_empty() || text.len() > MAX_CLAIM {
+            Some(TOO_MUCH)
+        } else if !all_listed || numbers.is_empty() {
+            Some(NO_NUMBER)
         } else {
-            dropped += 1;
+            missing(&text, &joined)
+        };
+        match why {
+            Some(why) => *dropped.entry(why).or_default() += 1,
+            None => kept.push((text, numbers)),
         }
     }
-    (kept, dropped)
+    kept
 }
 
 struct Outcome {
     claims: Vec<Judged>,
-    dropped: usize,
+    dropped: Dropped,
     found: Vec<Found>,
     /// 개인 키 머리말이 있어 뺀 파일 수
     keyed: usize,
@@ -619,7 +652,7 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
         let why = outcome
             .stopped
             .as_deref()
-            .unwrap_or(if outcome.dropped > 0 {
+            .unwrap_or(if !outcome.dropped.is_empty() {
                 "답은 있었으나 근거 확인에 걸려 뺌"
             } else if outcome.found.is_empty() && !outcome.common.is_empty() {
                 "너무 흔한 검색어를 빼서 근거를 찾지 못함"
@@ -632,16 +665,33 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
     }
     let mut cited = BTreeSet::new();
     for claim in &outcome.claims {
-        let _ = writeln!(out, "  {}", clean(&mask(&claim.text)));
         let numbers: String = claim.numbers.iter().map(|n| format!("[{n}]")).collect();
-        let _ = writeln!(out, "    {} {numbers}", mark(&claim.status));
+        let apart = mark(&claim.apart_from_fetch)
+            .map(|m| format!(" ({m})"))
+            .unwrap_or_default();
+        let _ = writeln!(out, "  {} {numbers}{apart}", clean(&mask(&claim.text)));
         cited.extend(claim.numbers.iter().copied());
+    }
+    if !outcome.claims.is_empty() {
+        out.push_str("\n  번호는 근거 줄을 가리킴. 문장이 맞는지는 확인하지 않음\n");
+        if !o.fetched {
+            out.push_str(
+                "  원격을 방금 받지 않아 지금도 맞는지는 확인 못 함(`git fetch` 뒤 `--fetched`)\n",
+            );
+        }
     }
     if !cited.is_empty() {
         out.push('\n');
     }
     for number in cited {
         let found = &outcome.found[number - 1];
+        // 이 조각을 근거로 든 문장마다 맞는 줄을 고름
+        let citing: Vec<&str> = outcome
+            .claims
+            .iter()
+            .filter(|c| c.numbers.contains(&number))
+            .map(|c| c.text.as_str())
+            .collect();
         match found {
             Found::Code(s) => {
                 let _ = writeln!(
@@ -651,9 +701,7 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
                     s.lines[0],
                     s.lines[1]
                 );
-                for line in found.shown().lines() {
-                    let _ = writeln!(out, "      | {}", clean(line.trim_end_matches('\r')));
-                }
+                write_lines(&mut out, found.shown(), &citing, o.full);
             }
             Found::Record(r) => {
                 // `2026-12-01T10:00:00Z`를 분까지
@@ -666,9 +714,7 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
                     r.who,
                     r.tool
                 );
-                for line in found.shown().lines() {
-                    let _ = writeln!(out, "      | {}", clean(line.trim_end_matches('\r')));
-                }
+                write_lines(&mut out, found.shown(), &citing, o.full);
             }
             Found::Commit(m) => {
                 let shown = found.shown();
@@ -679,6 +725,11 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
                     short(&m.commit),
                     clean(subject)
                 );
+                if o.full {
+                    for line in shown.lines().skip(1) {
+                        let _ = writeln!(out, "      | {}", clean(line.trim_end_matches('\r')));
+                    }
+                }
             }
         }
     }
@@ -714,8 +765,24 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
             let _ = writeln!(out, "  개인 키 머리말이 있어 뺀 기록의 말 {}개", r.keyed);
         }
     }
-    if outcome.dropped > 0 {
-        let _ = writeln!(out, "\n  근거 확인에 걸려 뺀 문장 {}개", outcome.dropped);
+    if !outcome.dropped.is_empty() {
+        let kinds: Vec<String> = [
+            NOT_A_NUMBER,
+            NOT_A_NAME,
+            NO_NUMBER,
+            WRONG_EVIDENCE,
+            UNDECIDABLE,
+            TOO_MUCH,
+        ]
+        .iter()
+        .filter_map(|why| Some(format!("{why} {}", outcome.dropped.get(why)?)))
+        .collect();
+        let _ = writeln!(
+            out,
+            "\n  근거 확인에 걸려 뺀 문장 {}개({})",
+            outcome.dropped.values().sum::<usize>(),
+            kinds.join(", ")
+        );
     }
     if asks_why(&o.question) && !outcome.claims.is_empty() {
         out.push_str("\n  까닭을 묻는 질문임. 저장소의 글만으로는 확인 못 함으로 냄\n");
@@ -726,7 +793,8 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
         clean(&mask(&reference)),
         short(target.as_str())
     );
-    if !o.fetched {
+    // 답이 있으면 답 바로 아래에 이미 적음
+    if !o.fetched && outcome.claims.is_empty() {
         out.push_str(". 원격을 방금 받지 않음(`git fetch` 뒤 `--fetched`)");
     }
     if !outcome.claims.is_empty() {
@@ -744,6 +812,64 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
         UNDECIDED
     };
     Ok((code, out))
+}
+
+/// 조각의 줄과 문장을 견주는 낱말. 영문 낱말, 수와 단위, 조사를 뗀 한글 낱말
+fn line_terms(text: &str) -> BTreeSet<String> {
+    let mut terms = words(text);
+    add_quantities(text, &mut terms);
+    terms.extend(names_in(text).into_iter().map(|n| n.to_ascii_lowercase()));
+    terms
+}
+
+/// 문장마다 가장 많이 맞는 줄과, 문장의 영문 낱말과 수가 든 줄의 둘레를 고름. 겹치면 합쳐짐.
+/// 맞는 줄이 없는 문장이 있으면 어느 줄이 받치는지 알 수 없어 `None`
+fn picked(lines: &[&str], claims: &[&str]) -> Option<BTreeSet<usize>> {
+    let of_line: Vec<BTreeSet<String>> = lines.iter().map(|l| line_terms(l)).collect();
+    let mut shown = BTreeSet::new();
+    for claim in claims {
+        let asked = line_terms(claim);
+        let score = |i: usize| asked.intersection(&of_line[i]).count();
+        let best = (0..lines.len()).map(score).max().filter(|&n| n > 0)?;
+        let mut at: Vec<usize> = (0..lines.len()).filter(|&i| score(i) == best).collect();
+        for term in asked.iter().filter(|t| t.is_ascii()) {
+            if !at.iter().any(|&i| of_line[i].contains(term)) {
+                at.extend(
+                    (0..lines.len())
+                        .filter(|&i| of_line[i].contains(term))
+                        .max_by_key(|&i| (score(i), Reverse(i))),
+                );
+            }
+        }
+        for i in at {
+            let start = i
+                .saturating_sub(1)
+                .min(lines.len().saturating_sub(SHOWN_LINES));
+            shown.extend(start..lines.len().min(start + SHOWN_LINES));
+        }
+    }
+    Some(shown)
+}
+
+/// 조각을 적음. `full`이 아니면 `claims`를 받치는 줄의 둘레만 적고 남은 줄 수를 알림
+fn write_lines(out: &mut String, shown: &str, claims: &[&str], full: bool) {
+    let lines: Vec<&str> = shown.lines().collect();
+    let kept = (!full)
+        .then(|| picked(&lines, claims))
+        .flatten()
+        .unwrap_or_else(|| (0..lines.len()).collect());
+    let mut before = None;
+    for &i in &kept {
+        if before.is_some_and(|b| b + 1 < i) {
+            out.push_str("      …\n");
+        }
+        let _ = writeln!(out, "      | {}", clean(lines[i].trim_end_matches('\r')));
+        before = Some(i);
+    }
+    let left = lines.len() - kept.len();
+    if left > 0 {
+        let _ = writeln!(out, "      … {left}줄 더(`--full`)");
+    }
 }
 
 /// AI를 한 번 부르고 비용을 더함. 상한은 남은 돈
@@ -784,7 +910,7 @@ fn think(
 ) -> Result<Outcome, Failure> {
     let mut outcome = Outcome {
         claims: Vec::new(),
-        dropped: 0,
+        dropped: Dropped::new(),
         found: Vec::new(),
         keyed: 0,
         common: Vec::new(),
@@ -940,8 +1066,7 @@ impl Asked<'_> {
                 return Ok(());
             }
         };
-        let (claims, dropped) = claims_of(&output, &outcome.found, self.mask);
-        outcome.dropped += dropped;
+        let claims = claims_of(&output, &outcome.found, self.mask, &mut outcome.dropped);
         check(self.o, self.judge, self.target, claims, outcome)
     }
 
@@ -986,7 +1111,7 @@ impl Asked<'_> {
         let (found, items) = numbered(candidates, self.mask);
         let mut second = Outcome {
             claims: Vec::new(),
-            dropped: 0,
+            dropped: Dropped::new(),
             found,
             keyed: outcome.keyed,
             common: outcome.common.clone(),
@@ -998,7 +1123,9 @@ impl Asked<'_> {
             second.records = outcome.records.take();
             *outcome = second;
         } else if outcome.claims.is_empty() {
-            outcome.dropped += second.dropped;
+            for (why, count) in second.dropped {
+                *outcome.dropped.entry(why).or_default() += count;
+            }
             outcome.stopped = second.stopped;
             outcome.found = second.found;
         }
@@ -1029,7 +1156,7 @@ fn check(
             mine.push(c);
         }
         if any_wrong {
-            outcome.dropped += 1;
+            *outcome.dropped.entry(WRONG_EVIDENCE).or_default() += 1;
         } else {
             sound.push((text, numbers));
             checked.push(mine);
@@ -1064,27 +1191,32 @@ fn check(
         let recorded = numbers
             .iter()
             .any(|&n| matches!(outcome.found[n - 1], Found::Record(_)));
-        let mut status = if supports.is_empty() && recorded {
-            Status::RecordOnly
-        } else {
-            claim_status(&supports, &search, &HashSet::new(), o.fetched).0
+        let status_when = |fetched: bool| {
+            let mut status = if supports.is_empty() && recorded {
+                Status::RecordOnly
+            } else {
+                claim_status(&supports, &search, &HashSet::new(), fetched).0
+            };
+            // 기록의 말이 섞인 문장은 코드가 그대로여도 확인한 것이 아님
+            if recorded {
+                status = Status::lowest([&status, &Status::RecordOnly]);
+            }
+            // 값이 있다는 것이 까닭을 받치지는 않음
+            if status == Status::Confirmed && asks_why(&o.question) {
+                status = Status::RecordOnly;
+            }
+            status
         };
-        // 기록의 말이 섞인 문장은 코드가 그대로여도 확인한 것이 아님
-        if recorded {
-            status = Status::lowest([&status, &Status::RecordOnly]);
-        }
-        // 값이 있다는 것이 까닭을 받치지는 않음
-        if status == Status::Confirmed && asks_why(&o.question) {
-            status = Status::RecordOnly;
-        }
+        let (status, apart_from_fetch) = (status_when(o.fetched), status_when(true));
         if status == Status::Unknown {
-            outcome.dropped += 1;
+            *outcome.dropped.entry(UNDECIDABLE).or_default() += 1;
             continue;
         }
         outcome.claims.push(Judged {
             text,
             numbers,
             status,
+            apart_from_fetch,
         });
     }
     Ok(())

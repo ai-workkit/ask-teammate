@@ -205,10 +205,8 @@ fn a_claim_backed_by_the_current_code_is_shown_with_its_lines_and_the_cost() {
     let (code, out, err) = f.run(&ai, &["--fetched", QUESTION]);
     assert_eq!(code, OK, "{out}{err}");
     assert!(out.contains("MAX_RETRY 값은 3이에요."), "{out}");
-    assert!(
-        out.contains("\n    근거 줄은 있음, 문장이 맞는지는 확인하지 않음 [1]\n"),
-        "{out}"
-    );
+    assert!(out.contains("\n  MAX_RETRY 값은 3이에요. [1]\n"), "{out}");
+    assert!(out.contains("문장이 맞는지는 확인하지 않음"), "{out}");
     assert!(!out.contains("근거 그대로"), "{out}");
     assert!(out.contains("src/retry.ts:1-1"), "{out}");
     assert!(out.contains("| export const MAX_RETRY = 3;"), "{out}");
@@ -224,8 +222,11 @@ fn without_a_fresh_fetch_no_claim_is_marked_unchanged() {
     let ai = f.answering(claims(&[RIGHT]));
     let (code, out, _) = f.run(&ai, &[QUESTION]);
     assert_eq!(code, UNDECIDED, "{out}");
-    assert!(out.contains("확인 못 함 [1]"), "{out}");
-    assert!(!out.contains("근거 줄은 있음"), "{out}");
+    assert!(
+        out.contains("원격을 방금 받지 않아 지금도 맞는지는 확인 못 함"),
+        "{out}"
+    );
+    assert!(!out.contains("근거 그대로"), "{out}");
 }
 
 #[test]
@@ -362,14 +363,14 @@ fn a_why_question_and_a_commit_message_are_never_marked_unchanged() {
     let ai = f.answering(claims(&[RIGHT]));
     let (code, out, _) = f.run(&ai, &["--fetched", "MAX_RETRY는 왜 3이야?"]);
     assert_eq!(code, UNDECIDED, "{out}");
-    assert!(out.contains("확인 못 함 [1]"), "{out}");
+    assert!(out.contains("[1] (확인 못 함)"), "{out}");
 
     let f = Fixture::new();
     f.commit("src/a.ts", "1\n", "MAX_RETRY를 결제사 제한에 맞춤");
     let ai = f.answering(claims(&[("결제사 제한에 맞춤.", &[2])]));
     let (code, out, _) = f.run(&ai, &["--fetched", QUESTION]);
     assert_eq!(code, UNDECIDED, "{out}");
-    assert!(out.contains("확인 못 함 [2]"), "{out}");
+    assert!(out.contains("[2] (확인 못 함)"), "{out}");
     assert!(out.contains("\"MAX_RETRY를 결제사 제한에 맞춤\""), "{out}");
 }
 
@@ -1039,7 +1040,7 @@ fn what_i_said_here_answers_with_its_date_and_is_never_confirmed() {
     assert_eq!(code, UNDECIDED, "{out}{err}");
     assert!(err.contains("기록을 읽음"), "{err}");
     assert!(out.contains("BACKOFF는 지수로 하기로 했어요."), "{out}");
-    assert!(out.contains("확인 못 함 [1]"), "{out}");
+    assert!(out.contains("[1] (확인 못 함)"), "{out}");
     assert!(
         out.contains(" [1] 기록 2026-12-01 10:00 UTC, 사람이 한 말 (Claude Code)"),
         "{out}"
@@ -1352,6 +1353,192 @@ fn a_search_term_too_common_to_read_is_named_on_the_screen() {
     );
     assert!(
         out.contains("모름: 너무 흔한 검색어를 빼서 근거를 찾지 못함"),
+        "{out}"
+    );
+}
+
+/// 주의는 답에 한 번만 적고, 상태가 다른 문장만 따로 표시함
+#[test]
+fn the_caution_is_written_once_and_only_a_different_sentence_is_marked() {
+    let f = Fixture::new();
+    let two = claims(&[RIGHT, ("MAX_RETRY는 3이에요.", &[1])]);
+    for fetched in [true, false] {
+        let ai = f.answering(two.clone());
+        let args: &[&str] = if fetched {
+            &["--fetched", QUESTION]
+        } else {
+            &[QUESTION]
+        };
+        let (code, out, _) = f.run(&ai, args);
+        assert_eq!(code, if fetched { OK } else { UNDECIDED }, "{out}");
+        assert!(
+            out.contains("\n  MAX_RETRY 값은 3이에요. [1]\n  MAX_RETRY는 3이에요. [1]\n"),
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("문장이 맞는지는 확인하지 않음").count(),
+            1,
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("확인 못 함").count(),
+            usize::from(!fetched),
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("--fetched").count(),
+            usize::from(!fetched),
+            "{out}"
+        );
+        for n in 1..=2 {
+            let _ = fs::remove_file(f.log().join(format!("prompt-{n}")));
+        }
+    }
+}
+
+/// 조각은 문장의 낱말이 든 줄 둘레만 보이고 `--full`로 다 봄
+#[test]
+fn evidence_is_cut_short_around_the_words_of_the_answer() {
+    let f = Fixture::new();
+    let filler: String = (1..=4).map(|n| format!("// 앞줄 {n}\n")).collect();
+    let after: String = (1..=4).map(|n| format!("// 뒷줄 {n}\n")).collect();
+    f.commit(
+        "src/retry.ts",
+        &format!("{filler}export const MAX_RETRY = 3;\n{after}"),
+        "긴 파일",
+    );
+    let ai = f.answering(claims(&[RIGHT]));
+    let (_, short, _) = f.run(&ai, &["--fetched", QUESTION]);
+    assert!(
+        short.contains("| // 앞줄 4\n      | export const MAX_RETRY = 3;\n      | // 뒷줄 1\n"),
+        "{short}"
+    );
+    assert!(
+        !short.contains("앞줄 3") && !short.contains("뒷줄 2"),
+        "{short}"
+    );
+    assert!(short.contains("줄 더(`--full`)"), "{short}");
+    for n in 1..=2 {
+        let _ = fs::remove_file(f.log().join(format!("prompt-{n}")));
+    }
+    let (_, full, _) = f.run(&ai, &["--fetched", "--full", QUESTION]);
+    assert!(full.contains("앞줄 2") && full.contains("뒷줄 3"), "{full}");
+    assert!(!full.contains("줄 더("), "{full}");
+}
+
+/// `terms`로 `path`의 조각을 찾아 `answers`를 답하게 하고 화면에 보인 조각의 줄을 돌려줌
+fn shown_lines(path: &str, body: &str, terms: &[&str], answers: &[&str]) -> (Vec<String>, String) {
+    let f = Fixture::new();
+    f.commit(path, body, "글");
+    let cited: Vec<(&str, &[u64])> = answers.iter().map(|a| (*a, &[1u64][..])).collect();
+    let ai = f.ai(&[
+        &[init(), result(json!({ "terms": terms }))],
+        &[init(), claims(&cited)],
+    ]);
+    let (_, out, err) = f.run(&ai, &["--fetched", "무엇이야?"]);
+    let lines: Vec<String> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("      | "))
+        .map(str::to_owned)
+        .collect();
+    assert!(!lines.is_empty(), "{out}{err}");
+    (lines, out)
+}
+
+const GUIDE: &str = "# 기여 방법\n기여하는 사람을 위한 안내다.\n먼저 이슈를 하나 고른다.\n가지를 새로 만든다.\n작게 나눠 저장한다.\n설명은 한국어로 쓴다.\n검토는 한 사람이 한다.\n요청 전에 형식 검사와 전체 시험을 통과해야 한다.\n검토가 끝나면 관리자가 합친다.\n합친 뒤 가지를 지운다.\n";
+const GUIDE_TERMS: [&str; 4] = ["이슈", "가지", "시험", "검토"];
+const CONFIG: &str = "server:\n  host: localhost\n  port: 8080\n  name: shop\n  mode: prod\n  timeout: 30s\n  max_body: 10MB\nlogin:\n  ttl: 12h\n  hash: bcrypt\n";
+const CONFIG_TERMS: [&str; 5] = ["host", "timeout", "ttl", "mode", "max_body"];
+
+#[test]
+fn the_short_evidence_of_a_korean_sentence_holds_the_line_behind_it() {
+    let (lines, out) = shown_lines(
+        "CONTRIBUTING.md",
+        GUIDE,
+        &GUIDE_TERMS,
+        &["형식 검사와 전체 시험을 통과해야 합니다."],
+    );
+    assert!(lines.iter().any(|l| l.contains("형식 검사와")), "{out}");
+    assert!(lines.len() <= 3 && out.contains("줄 더(`--full`)"), "{out}");
+}
+
+/// 「30초」와 `30s`는 같은 수
+#[test]
+fn a_number_with_a_unit_picks_the_line_that_has_it() {
+    let (lines, out) = shown_lines(
+        "conf.yml",
+        CONFIG,
+        &CONFIG_TERMS,
+        &["요청은 30초 뒤에 끊깁니다."],
+    );
+    assert!(lines.iter().any(|l| l.contains("timeout: 30s")), "{out}");
+    assert!(lines.len() <= 3, "{out}");
+}
+
+#[test]
+fn each_sentence_citing_one_piece_gets_its_own_lines() {
+    let (lines, out) = shown_lines(
+        "CONTRIBUTING.md",
+        GUIDE,
+        &GUIDE_TERMS,
+        &["이슈를 먼저 하나 고릅니다.", "합친 뒤에는 가지를 지웁니다."],
+    );
+    assert!(lines.iter().any(|l| l.contains("먼저 이슈를")), "{out}");
+    assert!(lines.iter().any(|l| l.contains("합친 뒤 가지를")), "{out}");
+    assert!(!lines.iter().any(|l| l.contains("설명은")), "{out}");
+}
+
+#[test]
+fn evidence_no_line_of_which_matches_is_shown_whole() {
+    let (lines, out) = shown_lines(
+        "conf.yml",
+        CONFIG,
+        &CONFIG_TERMS,
+        &["그렇게 정해져 있어요."],
+    );
+    assert_eq!(lines.len(), 10, "{out}");
+    assert!(!out.contains("줄 더("), "{out}");
+}
+
+#[test]
+fn the_body_of_a_cited_commit_is_shown_in_full() {
+    let f = Fixture::new();
+    f.commit(
+        "src/a.ts",
+        "export const A = 1;\n",
+        "zzneedle 제목\n\n본문 둘째 줄",
+    );
+    for (args, body) in [
+        (&["--fetched"][..], false),
+        (&["--fetched", "--full"][..], true),
+    ] {
+        let ai = f.ai(&[
+            &[init(), result(json!({ "terms": ["zzneedle"] }))],
+            &[init(), claims(&[("zzneedle 이야기", &[1])])],
+        ]);
+        let (_, out, _) = f.run(&ai, &[args, &["값?"]].concat());
+        assert!(out.contains("커밋 "), "{out}");
+        assert_eq!(out.contains("| 본문 둘째 줄"), body, "{out}");
+        for n in 1..=2 {
+            let _ = fs::remove_file(f.log().join(format!("prompt-{n}")));
+        }
+    }
+}
+
+/// 뺀 문장은 걸린 까닭의 종류마다 셈
+#[test]
+fn dropped_sentences_are_counted_by_why_they_were_dropped() {
+    let f = Fixture::new();
+    let ai = f.answering(claims(&[
+        RIGHT,
+        ("MAX_RETRY 값은 7이에요.", &[1]),
+        ("MAX_DELAY 값이 있어요.", &[1]),
+        ("MAX_WAIT 값이 있어요.", &[1]),
+        ("MAX_RETRY 값이 있어요.", &[9]),
+    ]));
+    let (_, out, _) = f.run(&ai, &["--fetched", QUESTION]);
+    assert!(
+        out.contains("뺀 문장 4개(근거에 없는 숫자 1, 근거에 없는 이름 2, 없는 근거 번호 1)"),
         "{out}"
     );
 }
