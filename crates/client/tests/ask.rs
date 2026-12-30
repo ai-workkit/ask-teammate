@@ -619,7 +619,8 @@ fn alive(pid: &str) -> bool {
 
 /// 조건이 될 때까지 잠깐 기다림
 fn eventually(mut done: impl FnMut() -> bool) -> bool {
-    for _ in 0..200 {
+    // 부하가 클 때 가짜 AI가 늦게 시작함
+    for _ in 0..800 {
         if done() {
             return true;
         }
@@ -682,6 +683,38 @@ fn a_signal_ends_the_ai_and_removes_its_folder() {
         assert_eq!(status.signal(), Some(number), "{name} {status:?}");
         assert_nothing_left(&f);
     }
+}
+
+/// `nohup`처럼 무시하도록 된 채 시작한 신호는 그대로 무시함
+#[test]
+fn a_signal_ignored_from_the_start_stays_ignored() {
+    use std::os::unix::process::ExitStatusExt;
+    let f = Fixture::new();
+    let ai = f.ai_script(HANGS);
+    let mut askt = Command::new("sh")
+        .args(["-c", "trap '' HUP; exec \"$@\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_askt"))
+        .current_dir(f.dir.path())
+        .args(["ask", "--local", "--repo", "repo", "--claude"])
+        .arg(&ai)
+        .arg(QUESTION)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(eventually(|| !f.read("child").is_empty()));
+    let pid = askt.id().to_string();
+    let send = |name: &str| {
+        let sent = Command::new("kill").args(["-s", name, &pid]).status();
+        assert!(sent.unwrap().success());
+    };
+    send("HUP");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(askt.try_wait().unwrap().is_none(), "HUP에 끝남");
+    assert!(alive(f.read("child").trim()));
+    send("TERM");
+    assert_eq!(askt.wait().unwrap().signal(), Some(15));
+    assert_nothing_left(&f);
 }
 
 #[test]
@@ -772,9 +805,32 @@ fn files_left_out_for_a_private_key_header_are_counted_on_the_screen() {
     }
     let ai = f.answering(claims(&[RIGHT]));
     let (_, out, _) = f.run(&ai, &["--fetched", QUESTION]);
-    assert!(out.contains("개인 키 머리말이 있어 뺀 파일 2개"), "{out}");
+    assert!(
+        out.contains("찾는 동안 개인 키 머리말이 있어 뺀 파일 2개"),
+        "{out}"
+    );
     assert!(
         !out.contains("shapes.rs") && !out.contains("fixture.txt"),
+        "{out}"
+    );
+}
+
+/// 검색 출력이 읽기 상한(64MiB)을 넘는 낱말은 빼고 그렇게 알림
+#[test]
+fn a_search_term_too_common_to_read_is_named_on_the_screen() {
+    let f = Fixture::new();
+    // 출력은 줄마다 커밋 번호와 경로가 붙어 파일보다 훨씬 큼
+    // 질문의 한글 낱말이 검색어가 되면 git grep이 큰 글에서 몹시 느려져 시간이 먼저 다 되므로 짧게 물음
+    f.commit("src/big.txt", &"zzcommon\n".repeat(1_100_000), "큰 파일");
+    let ai = f.ai(&[&[init(), result(json!({"terms": ["zzcommon"]}))]]);
+    let (code, out, err) = f.run(&ai, &["--fetched", "값?"]);
+    assert_eq!(code, UNDECIDED, "{out}{err}");
+    assert!(
+        out.contains("너무 흔해서 뺀 검색어: zzcommon"),
+        "{out}{err}"
+    );
+    assert!(
+        out.contains("모름: 너무 흔한 검색어를 빼서 근거를 찾지 못함"),
         "{out}"
     );
 }

@@ -544,6 +544,8 @@ struct Outcome {
     found: Vec<Found>,
     /// 개인 키 머리말이 있어 뺀 파일 수
     keyed: usize,
+    /// 너무 많이 나와 뺀 검색어
+    common: Vec<String>,
     /// 답하지 못한 까닭
     stopped: Option<String>,
 }
@@ -591,6 +593,8 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
             .as_deref()
             .unwrap_or(if outcome.dropped > 0 {
                 "답은 있었으나 근거 확인에 걸려 뺌"
+            } else if outcome.found.is_empty() && !outcome.common.is_empty() {
+                "너무 흔한 검색어를 빼서 근거를 찾지 못함"
             } else if outcome.found.is_empty() {
                 "근거를 찾지 못함"
             } else {
@@ -635,8 +639,17 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
             }
         }
     }
+    if !outcome.common.is_empty() {
+        let terms: Vec<String> = outcome.common.iter().map(|t| clean(&mask(t))).collect();
+        let _ = writeln!(out, "\n  너무 흔해서 뺀 검색어: {}", terms.join(", "));
+    }
     if outcome.keyed > 0 {
-        let _ = writeln!(out, "\n  개인 키 머리말이 있어 뺀 파일 {}개", outcome.keyed);
+        // 조각이 다 차면 그 뒤의 파일은 보지 않음
+        let _ = writeln!(
+            out,
+            "\n  찾는 동안 개인 키 머리말이 있어 뺀 파일 {}개",
+            outcome.keyed
+        );
     }
     if outcome.dropped > 0 {
         let _ = writeln!(out, "\n  근거 확인에 걸려 뺀 문장 {}개", outcome.dropped);
@@ -711,6 +724,7 @@ fn think(
         dropped: 0,
         found: Vec::new(),
         keyed: 0,
+        common: Vec::new(),
         stopped: None,
     };
     // 저장소를 읽는 일도 남은 시간 안에서만 함
@@ -759,6 +773,7 @@ fn think(
         }
     };
     outcome.keyed = snippets.keyed;
+    outcome.common = snippets.common;
     let candidates = snippets
         .snippets
         .into_iter()

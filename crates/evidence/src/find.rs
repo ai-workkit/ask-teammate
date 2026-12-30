@@ -33,6 +33,8 @@ pub struct Lines {
     pub snippets: Vec<Snippet>,
     /// 찾은 곳 가운데 개인 키 머리말이 있어 통째로 뺀 파일의 수
     pub keyed: usize,
+    /// 검색 출력이 읽기 상한을 넘어 뺀 낱말
+    pub common: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,7 +250,7 @@ impl Repo {
         }
         let session = self.session();
         // 검색 결과가 커도 파일을 읽을 몫이 남게 따로 셈
-        let hits = hits(&session.with_fresh_bytes(), at, terms)?;
+        let (hits, common) = hits(&session.with_fresh_bytes(), at, terms)?;
         let mut windows: Vec<(usize, &str, [u32; 2])> = Vec::new();
         for (path, lines) in &hits {
             let mut open: Option<([u32; 2], BTreeSet<usize>)> = None;
@@ -317,6 +319,7 @@ impl Repo {
         Ok(Lines {
             snippets: out,
             keyed,
+            common,
         })
     }
 
@@ -375,9 +378,10 @@ fn masked_file(content: Vec<u8>, mask: Mask) -> Option<(String, String)> {
 /// 경로, 줄 번호, 그 줄에 든 낱말의 번호
 type Hits = BTreeMap<String, BTreeMap<u32, BTreeSet<usize>>>;
 
-/// 낱말을 한 번에 찾음. 출력이 상한을 넘으면 하나씩 찾아 넘는 낱말만 뺌
-fn hits(session: &Session, at: &CommitId, terms: &[String]) -> Result<Hits, Error> {
+/// 낱말을 한 번에 찾음. 출력이 상한을 넘으면 하나씩 찾아 넘는 낱말만 빼고 그 낱말을 알림
+fn hits(session: &Session, at: &CommitId, terms: &[String]) -> Result<(Hits, Vec<String>), Error> {
     let mut hits = Hits::new();
+    let mut common = Vec::new();
     match grep(session, at, terms) {
         Ok(out) => add_hits(session, at, terms, 0..terms.len(), &out, &mut hits)?,
         Err(Error::OutputTooLarge) => {
@@ -385,14 +389,14 @@ fn hits(session: &Session, at: &CommitId, terms: &[String]) -> Result<Hits, Erro
             for i in 0..terms.len() {
                 match grep(session, at, &terms[i..=i]) {
                     Ok(out) => add_hits(session, at, terms, i..i + 1, &out, &mut hits)?,
-                    Err(Error::OutputTooLarge) => {}
+                    Err(Error::OutputTooLarge) => common.push(terms[i].clone()),
                     Err(e) => return Err(e),
                 }
             }
         }
         Err(e) => return Err(e),
     }
-    Ok(hits)
+    Ok((hits, common))
 }
 
 fn grep(session: &Session, at: &CommitId, terms: &[String]) -> Result<Vec<u8>, Error> {
@@ -827,8 +831,9 @@ mod tests {
         let repo = Repo::open(d).unwrap().with_limits(limits);
         let at = head(&repo, d);
         let terms = ["common".to_owned(), "rare".to_owned()];
-        let found = repo.find_lines(&at, &terms, 10, AS_IS).unwrap().snippets;
-        let paths: Vec<&str> = found.iter().map(|s| s.path.as_str()).collect();
+        let found = repo.find_lines(&at, &terms, 10, AS_IS).unwrap();
+        let paths: Vec<&str> = found.snippets.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(paths, ["ok.txt"]);
+        assert_eq!(found.common, ["common"]);
     }
 }
