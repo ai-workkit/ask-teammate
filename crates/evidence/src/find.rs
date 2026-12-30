@@ -127,20 +127,19 @@ fn has_secret_word(name: &str) -> bool {
         || pair("private", "key")
 }
 
-/// 백업 끝말을 뗀 이름. `.wp-config.php.swp`는 `wp-config.php`로도 볼 수 있게 앞의 점도 뗌
-fn original_name(part: &str) -> &str {
+/// 백업 끝말을 뗀 이름과, 그 가운데 편집 중 파일의 끝말이 있었는지
+fn without_backup_ends(part: &str) -> (&str, bool) {
     let mut name = part;
-    while let Some(rest) = BACKUPS
+    let mut swap = false;
+    while let Some((rest, end)) = BACKUPS
         .iter()
-        .find_map(|end| name.strip_suffix(end))
-        .filter(|rest| !rest.is_empty())
+        .find_map(|end| Some((name.strip_suffix(end)?, *end)))
+        .filter(|(rest, _)| !rest.is_empty())
     {
+        swap |= end == ".swp" || end == ".swo";
         name = rest;
     }
-    match part.ends_with(".swp") || part.ends_with(".swo") {
-        true => name.strip_prefix('.').unwrap_or(name),
-        false => name,
-    }
+    (name, swap)
 }
 
 /// 비밀값을 두는 파일이나 폴더. 대소문자를 가리지 않음
@@ -154,7 +153,23 @@ pub fn is_secret_path(path: &str) -> bool {
         .map_or("", |(_, extension)| extension);
     let source = SOURCE.contains(&extension);
     let code = source && !DOCUMENTS.contains(&extension);
-    let parts: Vec<&str> = lower.split('/').map(original_name).collect();
+    let names: Vec<(&str, bool)> = lower.split('/').map(without_backup_ends).collect();
+    // 편집 중 파일은 앞에 점이 붙어 `.wp-config.php.swp`가 되지만, `.npmrc.swp`의 점은 원래 이름일
+    // 수 있음. 점을 그대로 둔 이름과 하나, 둘 뗀 이름을 모두 견줌
+    (0..=2).any(|dots| {
+        let parts: Vec<&str> = names
+            .iter()
+            .map(|&(name, swap)| {
+                let have = name.len() - name.trim_start_matches('.').len();
+                &name[if swap { dots.min(have) } else { 0 }..]
+            })
+            .collect();
+        has_secret_name(&parts, source, code)
+    })
+}
+
+/// 백업 표시를 뗀 경로의 조각이 비밀 파일 규칙에 걸리는지
+fn has_secret_name(parts: &[&str], source: bool, code: bool) -> bool {
     let file = parts.last().copied().unwrap_or_default();
     let whole = format!("/{}", parts.join("/"));
     ["/.config/gh/hosts.yml", "/.m2/settings.xml"]
@@ -428,114 +443,151 @@ mod tests {
             .collect()
     }
 
+    /// 비밀 파일로 빠져야 하는 경로
+    const SECRET_SAMPLES: &[&str] = &[
+        "secret.yaml",
+        "db-secret.yaml",
+        "app-secrets.yaml",
+        ".secret",
+        ".secrets",
+        "prod-credentials.json",
+        "credential.json",
+        "client_secret.json",
+        "client_secret_123.apps.googleusercontent.com.json",
+        "service_account.json",
+        "gcp-service-account.json",
+        "env",
+        "env.production",
+        "env.sh",
+        ".kube/config",
+        ".aws/config",
+        ".vault-token",
+        ".vault_pass",
+        "deploy_rsa",
+        "home/.config/gh/hosts.yml",
+        ".my.cnf",
+        ".s3cfg",
+        "passwords.txt",
+        "private_key.txt",
+        "private-key.txt",
+        "key.properties",
+        "keystore.properties",
+        "rclone.conf",
+        "wg0.conf",
+        "pgp.asc",
+        "github_deploy_key",
+        "auth.json",
+        "src/secrets/values.yaml",
+        ".env",
+        "app/.env.local",
+        "prod.env",
+        "prod.env.bak",
+        "certs/server.PEM",
+        "a/server.key",
+        "a/server.key.bak",
+        "a/server.key~",
+        "AuthKey.p8",
+        "putty.ppk.old",
+        ".ssh/id_ed25519",
+        "id_dsa",
+        "old/id_ecdsa.bak",
+        "config/Credentials.yml",
+        "credentials",
+        "secrets/token.txt",
+        "secrets.json",
+        "secrets.sh",
+        "service-account.json",
+        "gcp/service-account-prod.yaml",
+        "wp-config.php",
+        ".env.swp",
+        "app/.env.local.swp",
+        "env~",
+        "config/env~",
+        ".m2/settings.xml~",
+        "home/.m2/settings.xml.bak",
+        "wp-config.php~",
+        "wp-config.php.bak",
+        "wp-config.php.orig",
+        "wp-config.php.old",
+        "wp-config.php.save",
+        ".wp-config.php.swp",
+        "wp-config.php.bak~",
+        "WP-CONFIG.PHP.BAK",
+        ".ENV",
+        ".ENV.BAK",
+        ".config/gh/hosts.yml.old",
+        "auth.json.save",
+        "secrets.rs.bak",
+        "env/prod.yaml",
+        "env.d/db.conf",
+        "env/production",
+        "env.d/base.yml",
+        "env/README.txt",
+        "env/notes.md",
+        "env/page.html",
+        "src/env",
+        "db/reset_password.sql",
+        "db/reset_password.SQL",
+        "secrets/dump.sql",
+        "site/WP-Config.php",
+        ".m2/settings.xml",
+        "home/.m2/settings.xml",
+        "config/env",
+        ".npmrc",
+        "a/.netrc",
+        ".pypirc.bak",
+        ".git-credentials",
+        ".pgpass",
+        "web/.htpasswd",
+        ".dockercfg",
+        ".docker/config.json",
+        "infra/main.tfstate",
+        "infra/main.tfstate.backup",
+        "infra/terraform.tfstate.1700000000.backup",
+        "prod.tfvars",
+        "prod.auto.TFVARS.json",
+        "kubeconfig",
+        "kubeconfig.yaml",
+        "ops/prod.kubeconfig",
+    ];
+
+    /// 백업이나 편집 중 파일이 되어도 빠짐. vim은 이름 앞에 점을 하나 붙임
     #[test]
-    fn key_and_env_files_are_recognized_in_any_folder() {
-        for path in [
-            "secret.yaml",
-            "db-secret.yaml",
-            "app-secrets.yaml",
-            ".secret",
-            ".secrets",
-            "prod-credentials.json",
-            "credential.json",
-            "client_secret.json",
-            "client_secret_123.apps.googleusercontent.com.json",
-            "service_account.json",
-            "gcp-service-account.json",
-            "env",
-            "env.production",
-            "env.sh",
-            ".kube/config",
-            ".aws/config",
+    fn a_backup_or_swap_file_of_a_secret_is_left_out_too() {
+        let extra = [
+            ".npmrc",
+            ".netrc",
+            ".pgpass",
+            ".pypirc",
+            ".git-credentials",
+            ".dockercfg",
             ".vault-token",
-            ".vault_pass",
-            "deploy_rsa",
-            "home/.config/gh/hosts.yml",
+            ".envrc",
+            ".env",
             ".my.cnf",
             ".s3cfg",
-            "passwords.txt",
-            "private_key.txt",
-            "private-key.txt",
-            "key.properties",
-            "keystore.properties",
-            "rclone.conf",
-            "wg0.conf",
-            "pgp.asc",
-            "github_deploy_key",
-            "auth.json",
-            "src/secrets/values.yaml",
-            ".env",
-            "app/.env.local",
-            "prod.env",
-            "prod.env.bak",
-            "certs/server.PEM",
-            "a/server.key",
-            "a/server.key.bak",
-            "a/server.key~",
-            "AuthKey.p8",
-            "putty.ppk.old",
-            ".ssh/id_ed25519",
-            "id_dsa",
-            "old/id_ecdsa.bak",
-            "config/Credentials.yml",
-            "credentials",
-            "secrets/token.txt",
-            "secrets.json",
-            "secrets.sh",
-            "service-account.json",
-            "gcp/service-account-prod.yaml",
             "wp-config.php",
-            ".env.swp",
-            "app/.env.local.swp",
-            "env~",
-            "config/env~",
-            ".m2/settings.xml~",
-            "home/.m2/settings.xml.bak",
-            "wp-config.php~",
-            "wp-config.php.bak",
-            "wp-config.php.orig",
-            "wp-config.php.old",
-            "wp-config.php.save",
-            ".wp-config.php.swp",
-            "wp-config.php.bak~",
-            "WP-CONFIG.PHP.BAK",
-            ".ENV",
-            ".ENV.BAK",
-            ".config/gh/hosts.yml.old",
-            "auth.json.save",
-            "secrets.rs.bak",
-            "env/prod.yaml",
-            "env.d/db.conf",
-            "env/production",
-            "env.d/base.yml",
-            "env/README.txt",
-            "env/notes.md",
-            "env/page.html",
-            "src/env",
-            "db/reset_password.sql",
-            "db/reset_password.SQL",
-            "secrets/dump.sql",
-            "site/WP-Config.php",
-            ".m2/settings.xml",
-            "home/.m2/settings.xml",
-            "config/env",
-            ".npmrc",
-            "a/.netrc",
-            ".pypirc.bak",
-            ".git-credentials",
-            ".pgpass",
-            "web/.htpasswd",
-            ".dockercfg",
-            ".docker/config.json",
-            "infra/main.tfstate",
-            "infra/main.tfstate.backup",
-            "infra/terraform.tfstate.1700000000.backup",
-            "prod.tfvars",
-            "prod.auto.TFVARS.json",
-            "kubeconfig",
-            "kubeconfig.yaml",
-            "ops/prod.kubeconfig",
-        ] {
+        ];
+        let mut missed = Vec::new();
+        for path in SECRET_SAMPLES.iter().chain(&extra) {
+            let (folder, name) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
+            let mut variants = vec![
+                format!("{folder}.{name}.swp"),
+                format!("{folder}.{name}.swo"),
+            ];
+            for end in [
+                "~", ".bak", ".orig", ".old", ".save", ".swp", ".swo", ".bak~",
+            ] {
+                variants.push(format!("{path}{end}"));
+            }
+            missed.extend(variants.into_iter().filter(|v| !is_secret_path(v)));
+        }
+        assert!(missed.is_empty(), "{}: {missed:?}", missed.len());
+    }
+
+    #[test]
+    fn key_and_env_files_are_recognized_in_any_folder() {
+        for path in SECRET_SAMPLES {
             assert!(is_secret_path(path), "{path}");
         }
         for path in [
