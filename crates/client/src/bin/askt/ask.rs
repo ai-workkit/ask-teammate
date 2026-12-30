@@ -11,11 +11,12 @@ use crate::verify::{
     short,
 };
 use askt_evidence::{
-    CodeCheck, CodeRef, History, Mask, Message, Repo, Search, Snippet, claim_status,
+    CodeCheck, CodeRef, History, Mask, Message, Repo, Search, Snippet, claim_status, names_in,
 };
 use askt_proto::{EvidenceKind, Status};
 use askt_redact::Redactor;
 use serde_json::{Value, json};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -51,7 +52,8 @@ const USAGE: &str = "사용법: askt ask --local [<옵션>] \"<질문>\"
   --records          저장소로 모자라거나 까닭을 물으면 이 저장소에서 한 내 Claude Code,
                      Codex 대화도 찾음. 사람과 AI의 글을 가린 뒤 조각만 AI에게 보냄
   --fetched          원격을 방금 받았음. 없으면 지금도 맞는지는 확인 못 함으로 냄
-  --full             근거 조각을 줄이지 않고 다 보임. 기본은 답의 낱말이 든 줄 둘레 3줄
+  --full             근거 조각을 줄이지 않고 다 보이고 커밋은 본문도 보임. 기본은 문장마다
+                     낱말과 수가 맞는 줄 둘레 3줄, 맞는 줄이 없으면 조각을 다 보임
   --max-cost <달러>  질문 하나의 비용 상한. 기본 0.20, 최대 1
   --time-limit <초>  질문 하나의 시간 상한. 기본 90, 최대 300
   --model <이름>     답하는 모델. 기본 sonnet
@@ -280,7 +282,7 @@ fn terms_of(question: &str, suggested: &Value) -> Vec<String> {
     for term in suggested
         .filter_map(Value::as_str)
         .map(str::to_owned)
-        .chain(askt_evidence::names_in(question))
+        .chain(names_in(question))
     {
         let term = term.trim().to_owned();
         let length = term.chars().count();
@@ -665,9 +667,9 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
     for claim in &outcome.claims {
         let numbers: String = claim.numbers.iter().map(|n| format!("[{n}]")).collect();
         let apart = mark(&claim.apart_from_fetch)
-            .map(|m| format!(" {m}"))
+            .map(|m| format!(" ({m})"))
             .unwrap_or_default();
-        let _ = writeln!(out, "  {}{apart} {numbers}", clean(&mask(&claim.text)));
+        let _ = writeln!(out, "  {} {numbers}{apart}", clean(&mask(&claim.text)));
         cited.extend(claim.numbers.iter().copied());
     }
     if !outcome.claims.is_empty() {
@@ -678,13 +680,18 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
             );
         }
     }
-    // 문장의 낱말이 든 줄을 골라 보임
-    let asked: BTreeSet<String> = outcome.claims.iter().flat_map(|c| words(&c.text)).collect();
     if !cited.is_empty() {
         out.push('\n');
     }
     for number in cited {
         let found = &outcome.found[number - 1];
+        // 이 조각을 근거로 든 문장마다 맞는 줄을 고름
+        let citing: Vec<&str> = outcome
+            .claims
+            .iter()
+            .filter(|c| c.numbers.contains(&number))
+            .map(|c| c.text.as_str())
+            .collect();
         match found {
             Found::Code(s) => {
                 let _ = writeln!(
@@ -694,7 +701,7 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
                     s.lines[0],
                     s.lines[1]
                 );
-                write_lines(&mut out, found.shown(), &asked, o.full);
+                write_lines(&mut out, found.shown(), &citing, o.full);
             }
             Found::Record(r) => {
                 // `2026-12-01T10:00:00Z`를 분까지
@@ -707,7 +714,7 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
                     r.who,
                     r.tool
                 );
-                write_lines(&mut out, found.shown(), &asked, o.full);
+                write_lines(&mut out, found.shown(), &citing, o.full);
             }
             Found::Commit(m) => {
                 let shown = found.shown();
@@ -718,6 +725,11 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
                     short(&m.commit),
                     clean(subject)
                 );
+                if o.full {
+                    for line in shown.lines().skip(1) {
+                        let _ = writeln!(out, "      | {}", clean(line.trim_end_matches('\r')));
+                    }
+                }
             }
         }
     }
@@ -802,25 +814,59 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
     Ok((code, out))
 }
 
-/// 조각을 적음. `full`이 아니면 `asked`의 낱말이 가장 많은 줄과 그 앞뒤만 적고 남은 줄 수를 알림
-fn write_lines(out: &mut String, shown: &str, asked: &BTreeSet<String>, full: bool) {
-    let lines: Vec<&str> = shown.lines().collect();
-    let count = |line: &&str| words(line).intersection(asked).count();
-    // 같으면 앞의 줄
-    let best = (0..lines.len())
-        .rev()
-        .max_by_key(|&i| count(&lines[i]))
-        .unwrap_or_default();
-    let kept = if full || lines.len() <= SHOWN_LINES {
-        0..lines.len()
-    } else {
-        let start = best.saturating_sub(1).min(lines.len() - SHOWN_LINES);
-        start..start + SHOWN_LINES
-    };
-    let left = lines.len() - kept.len();
-    for line in &lines[kept] {
-        let _ = writeln!(out, "      | {}", clean(line.trim_end_matches('\r')));
+/// 조각의 줄과 문장을 견주는 낱말. 영문 낱말, 수와 단위, 조사를 뗀 한글 낱말
+fn line_terms(text: &str) -> BTreeSet<String> {
+    let mut terms = words(text);
+    add_quantities(text, &mut terms);
+    terms.extend(names_in(text).into_iter().map(|n| n.to_ascii_lowercase()));
+    terms
+}
+
+/// 문장마다 가장 많이 맞는 줄과, 문장의 영문 낱말과 수가 든 줄의 둘레를 고름. 겹치면 합쳐짐.
+/// 맞는 줄이 없는 문장이 있으면 어느 줄이 받치는지 알 수 없어 `None`
+fn picked(lines: &[&str], claims: &[&str]) -> Option<BTreeSet<usize>> {
+    let of_line: Vec<BTreeSet<String>> = lines.iter().map(|l| line_terms(l)).collect();
+    let mut shown = BTreeSet::new();
+    for claim in claims {
+        let asked = line_terms(claim);
+        let score = |i: usize| asked.intersection(&of_line[i]).count();
+        let best = (0..lines.len()).map(score).max().filter(|&n| n > 0)?;
+        let mut at: Vec<usize> = (0..lines.len()).filter(|&i| score(i) == best).collect();
+        for term in asked.iter().filter(|t| t.is_ascii()) {
+            if !at.iter().any(|&i| of_line[i].contains(term)) {
+                at.extend(
+                    (0..lines.len())
+                        .filter(|&i| of_line[i].contains(term))
+                        .max_by_key(|&i| (score(i), Reverse(i))),
+                );
+            }
+        }
+        for i in at {
+            let start = i
+                .saturating_sub(1)
+                .min(lines.len().saturating_sub(SHOWN_LINES));
+            shown.extend(start..lines.len().min(start + SHOWN_LINES));
+        }
     }
+    Some(shown)
+}
+
+/// 조각을 적음. `full`이 아니면 `claims`를 받치는 줄의 둘레만 적고 남은 줄 수를 알림
+fn write_lines(out: &mut String, shown: &str, claims: &[&str], full: bool) {
+    let lines: Vec<&str> = shown.lines().collect();
+    let kept = (!full)
+        .then(|| picked(&lines, claims))
+        .flatten()
+        .unwrap_or_else(|| (0..lines.len()).collect());
+    let mut before = None;
+    for &i in &kept {
+        if before.is_some_and(|b| b + 1 < i) {
+            out.push_str("      …\n");
+        }
+        let _ = writeln!(out, "      | {}", clean(lines[i].trim_end_matches('\r')));
+        before = Some(i);
+    }
+    let left = lines.len() - kept.len();
     if left > 0 {
         let _ = writeln!(out, "      … {left}줄 더(`--full`)");
     }

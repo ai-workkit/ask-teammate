@@ -363,14 +363,14 @@ fn a_why_question_and_a_commit_message_are_never_marked_unchanged() {
     let ai = f.answering(claims(&[RIGHT]));
     let (code, out, _) = f.run(&ai, &["--fetched", "MAX_RETRY는 왜 3이야?"]);
     assert_eq!(code, UNDECIDED, "{out}");
-    assert!(out.contains("확인 못 함 [1]"), "{out}");
+    assert!(out.contains("[1] (확인 못 함)"), "{out}");
 
     let f = Fixture::new();
     f.commit("src/a.ts", "1\n", "MAX_RETRY를 결제사 제한에 맞춤");
     let ai = f.answering(claims(&[("결제사 제한에 맞춤.", &[2])]));
     let (code, out, _) = f.run(&ai, &["--fetched", QUESTION]);
     assert_eq!(code, UNDECIDED, "{out}");
-    assert!(out.contains("확인 못 함 [2]"), "{out}");
+    assert!(out.contains("[2] (확인 못 함)"), "{out}");
     assert!(out.contains("\"MAX_RETRY를 결제사 제한에 맞춤\""), "{out}");
 }
 
@@ -1040,7 +1040,7 @@ fn what_i_said_here_answers_with_its_date_and_is_never_confirmed() {
     assert_eq!(code, UNDECIDED, "{out}{err}");
     assert!(err.contains("기록을 읽음"), "{err}");
     assert!(out.contains("BACKOFF는 지수로 하기로 했어요."), "{out}");
-    assert!(out.contains("확인 못 함 [1]"), "{out}");
+    assert!(out.contains("[1] (확인 못 함)"), "{out}");
     assert!(
         out.contains(" [1] 기록 2026-12-01 10:00 UTC, 사람이 한 말 (Claude Code)"),
         "{out}"
@@ -1424,6 +1424,105 @@ fn evidence_is_cut_short_around_the_words_of_the_answer() {
     let (_, full, _) = f.run(&ai, &["--fetched", "--full", QUESTION]);
     assert!(full.contains("앞줄 2") && full.contains("뒷줄 3"), "{full}");
     assert!(!full.contains("줄 더("), "{full}");
+}
+
+/// `terms`로 `path`의 조각을 찾아 `answers`를 답하게 하고 화면에 보인 조각의 줄을 돌려줌
+fn shown_lines(path: &str, body: &str, terms: &[&str], answers: &[&str]) -> (Vec<String>, String) {
+    let f = Fixture::new();
+    f.commit(path, body, "글");
+    let cited: Vec<(&str, &[u64])> = answers.iter().map(|a| (*a, &[1u64][..])).collect();
+    let ai = f.ai(&[
+        &[init(), result(json!({ "terms": terms }))],
+        &[init(), claims(&cited)],
+    ]);
+    let (_, out, err) = f.run(&ai, &["--fetched", "무엇이야?"]);
+    let lines: Vec<String> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("      | "))
+        .map(str::to_owned)
+        .collect();
+    assert!(!lines.is_empty(), "{out}{err}");
+    (lines, out)
+}
+
+const GUIDE: &str = "# 기여 방법\n기여하는 사람을 위한 안내다.\n먼저 이슈를 하나 고른다.\n가지를 새로 만든다.\n작게 나눠 저장한다.\n설명은 한국어로 쓴다.\n검토는 한 사람이 한다.\n요청 전에 형식 검사와 전체 시험을 통과해야 한다.\n검토가 끝나면 관리자가 합친다.\n합친 뒤 가지를 지운다.\n";
+const GUIDE_TERMS: [&str; 4] = ["이슈", "가지", "시험", "검토"];
+const CONFIG: &str = "server:\n  host: localhost\n  port: 8080\n  name: shop\n  mode: prod\n  timeout: 30s\n  max_body: 10MB\nlogin:\n  ttl: 12h\n  hash: bcrypt\n";
+const CONFIG_TERMS: [&str; 5] = ["host", "timeout", "ttl", "mode", "max_body"];
+
+#[test]
+fn the_short_evidence_of_a_korean_sentence_holds_the_line_behind_it() {
+    let (lines, out) = shown_lines(
+        "CONTRIBUTING.md",
+        GUIDE,
+        &GUIDE_TERMS,
+        &["형식 검사와 전체 시험을 통과해야 합니다."],
+    );
+    assert!(lines.iter().any(|l| l.contains("형식 검사와")), "{out}");
+    assert!(lines.len() <= 3 && out.contains("줄 더(`--full`)"), "{out}");
+}
+
+/// 「30초」와 `30s`는 같은 수
+#[test]
+fn a_number_with_a_unit_picks_the_line_that_has_it() {
+    let (lines, out) = shown_lines(
+        "conf.yml",
+        CONFIG,
+        &CONFIG_TERMS,
+        &["요청은 30초 뒤에 끊깁니다."],
+    );
+    assert!(lines.iter().any(|l| l.contains("timeout: 30s")), "{out}");
+    assert!(lines.len() <= 3, "{out}");
+}
+
+#[test]
+fn each_sentence_citing_one_piece_gets_its_own_lines() {
+    let (lines, out) = shown_lines(
+        "CONTRIBUTING.md",
+        GUIDE,
+        &GUIDE_TERMS,
+        &["이슈를 먼저 하나 고릅니다.", "합친 뒤에는 가지를 지웁니다."],
+    );
+    assert!(lines.iter().any(|l| l.contains("먼저 이슈를")), "{out}");
+    assert!(lines.iter().any(|l| l.contains("합친 뒤 가지를")), "{out}");
+    assert!(!lines.iter().any(|l| l.contains("설명은")), "{out}");
+}
+
+#[test]
+fn evidence_no_line_of_which_matches_is_shown_whole() {
+    let (lines, out) = shown_lines(
+        "conf.yml",
+        CONFIG,
+        &CONFIG_TERMS,
+        &["그렇게 정해져 있어요."],
+    );
+    assert_eq!(lines.len(), 10, "{out}");
+    assert!(!out.contains("줄 더("), "{out}");
+}
+
+#[test]
+fn the_body_of_a_cited_commit_is_shown_in_full() {
+    let f = Fixture::new();
+    f.commit(
+        "src/a.ts",
+        "export const A = 1;\n",
+        "zzneedle 제목\n\n본문 둘째 줄",
+    );
+    for (args, body) in [
+        (&["--fetched"][..], false),
+        (&["--fetched", "--full"][..], true),
+    ] {
+        let ai = f.ai(&[
+            &[init(), result(json!({ "terms": ["zzneedle"] }))],
+            &[init(), claims(&[("zzneedle 이야기", &[1])])],
+        ]);
+        let (_, out, _) = f.run(&ai, &[args, &["값?"]].concat());
+        assert!(out.contains("커밋 "), "{out}");
+        assert_eq!(out.contains("| 본문 둘째 줄"), body, "{out}");
+        for n in 1..=2 {
+            let _ = fs::remove_file(f.log().join(format!("prompt-{n}")));
+        }
+    }
 }
 
 /// 뺀 문장은 걸린 까닭의 종류마다 셈
