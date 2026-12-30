@@ -252,3 +252,73 @@ fn names_are_identifiers_and_paths() {
         assert!(!got.iter().any(|n| n == no), "{no} in {got:?}");
     }
 }
+
+#[test]
+fn a_merge_that_takes_one_side_is_found() {
+    let f = Fixture::new();
+    f.write(FILE, "export const MAX_RETRY = 3;\n");
+    f.write("src/pay/charge.ts", "loop(MAX_RETRY + 2);\n");
+    f.commit("처음");
+    f.git(&["switch", "-q", "-c", "side"]);
+    f.write("side.txt", "a\n");
+    f.commit("옆 가지");
+    f.git(&["switch", "-q", "main"]);
+    f.write("src/pay/charge.ts", "loop(MAX_RETRY);\n");
+    let commit = f.commit("더하기를 뺌");
+    f.git(&["merge", "-q", "--no-commit", "side"]);
+    f.git(&["checkout", "-q", "side", "--", "src/pay/charge.ts"]);
+    let merge = f.commit("합치며 옆 가지의 값을 고름");
+    let r = CodeRef {
+        commit,
+        path: FILE.into(),
+        lines: [1, 1],
+        text: None,
+    };
+    let (check, search) = judge(&f.path(), &r, CLAIM);
+    assert!(commits(&search).contains(&merge.as_str()), "{search:?}");
+    assert_ne!(status(&check, &search, &[], true).0, Status::Confirmed);
+}
+
+#[test]
+fn an_oversized_claim_or_too_many_names_cannot_confirm() {
+    let (f, r) = setup();
+    let many: String = (0..2000).map(|i| format!("name_{i} ")).collect();
+    let long = "가".repeat(20_000);
+    for claim in [many, long] {
+        let (check, search) = judge(&f.path(), &r, &claim);
+        assert!(!search.complete);
+        assert_ne!(status(&check, &search, &[], true).0, Status::Confirmed);
+    }
+}
+
+/// 합쳐 넣기(squash) 뒤에도 가지의 커밋이 남아 있는 경우. 줄은 같아도 기본 브랜치의 커밋이 아님
+#[test]
+fn a_commit_outside_the_default_branch_cannot_confirm() {
+    let (f, _) = setup();
+    f.git(&["switch", "-q", "-c", "feat"]);
+    f.write("note", "x\n");
+    let on_branch = f.commit("가지의 커밋");
+    f.git(&["switch", "-q", "main"]);
+    f.git(&["merge", "-q", "--squash", "feat"]);
+    f.commit("squash");
+    let r = CodeRef {
+        commit: on_branch,
+        path: FILE.into(),
+        lines: [1, 1],
+        text: None,
+    };
+    let (check, search) = judge(&f.path(), &r, CLAIM);
+    assert_eq!(check.state, EvidenceState::Same);
+    assert!(!search.complete);
+    let read: Vec<&str> = commits(&search);
+    let (got, caveats) = status(&check, &search, &read, true);
+    assert_eq!(got, Status::RecordOnly);
+    assert!(caveats.contains(&Caveat::NotOnTarget), "{caveats:?}");
+
+    // 탐색이 다 됐다고 해도 판정만으로 확인됨이 되지 않음
+    let complete = Search {
+        related: Vec::new(),
+        complete: true,
+    };
+    assert_eq!(status(&check, &complete, &[], true).0, Status::RecordOnly);
+}

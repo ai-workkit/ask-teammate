@@ -125,3 +125,20 @@ fn a_test_run_is_reported_as_past_only() {
         "시험 기록만으로는 확인됨이 아님"
     );
 }
+
+#[test]
+fn a_commit_in_a_shallow_clone_is_not_judged() {
+    let (f, commit) = setup();
+    f.write("later", "x\n");
+    f.commit("그 뒤");
+    let clone = f.dir.path().join("shallow");
+    let url = format!("file://{}", f.path().display());
+    support::git_in(
+        f.dir.path(),
+        &["clone", "-q", "--depth", "2", &url, "shallow"],
+    );
+    let repo = Repo::open(&clone).unwrap();
+    let target = repo.resolve_commit(&f.head()).unwrap().unwrap();
+    let got = check_commit(&repo, &target, &commit).unwrap();
+    assert_eq!(got.reason, Some(Unverifiable::Limit));
+}

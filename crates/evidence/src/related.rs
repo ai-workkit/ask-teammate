@@ -8,6 +8,12 @@ use crate::git::{CommitId, Error, Repo, Session};
 use crate::{CodeCheck, CodeRef};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+/// 이름을 뽑는 글(문장, 근거 줄) 하나의 크기와 이름 수의 상한(시작값)
+const MAX_TEXT: usize = 32 * 1024;
+const MAX_NAMES: usize = 1000;
+/// `.` `/` `-`로 이은 이름을 낱말 안에서 찾을 때 잇는 조각 수
+const MAX_PARTS: usize = 8;
+
 /// 검색에 쓰지 않는 흔한 낱말
 const COMMON: &[&str] = &[
     "and",
@@ -104,12 +110,26 @@ pub fn names_in(text: &str) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// `name`이 다른 이름의 일부가 아니게 들어 있음
-fn mentions(line: &str, name: &str) -> bool {
-    line.match_indices(name).any(|(at, _)| {
-        !line[..at].chars().next_back().is_some_and(is_word)
-            && !line[at + name.len()..].chars().next().is_some_and(is_word)
-    })
+/// 줄을 한 번 낱말로 나눠 `names`에 있는 것을 돌려줌. 다른 이름의 일부는 걸리지 않음
+fn mentioned<'a>(line: &'a str, names: &HashSet<&str>, mut hit: impl FnMut(&'a str)) {
+    let joint = |c: char| matches!(c, '.' | '/' | '-');
+    for token in line.split(|c: char| !(is_word(c) || joint(c))) {
+        // 낱말 안의 조각 경계. `a.b.c`에서 `b.c`도 찾음
+        let mut starts = vec![0];
+        let mut ends = Vec::new();
+        for (at, _) in token.match_indices(joint) {
+            ends.push(at);
+            starts.push(at + 1);
+        }
+        ends.push(token.len());
+        for (i, &start) in starts.iter().enumerate() {
+            for &end in ends[i..].iter().take(MAX_PARTS) {
+                if names.contains(&token[start..end]) {
+                    hit(&token[start..end]);
+                }
+            }
+        }
+    }
 }
 
 /// 한 문장의 근거들에 대한 반대 증거. `claim`은 답의 문장
@@ -120,22 +140,47 @@ pub fn related_to_claim(
     evidence: &[(&CodeRef, &CodeCheck)],
 ) -> Result<Search, Error> {
     let repo = &repo.session();
-    let mut names: BTreeSet<String> = names_in(claim).into_iter().collect();
+    let mut complete = true;
+    let mut names = BTreeSet::new();
     let mut paths = BTreeSet::new();
+    let mut add = |text: &str| {
+        if text.len() > MAX_TEXT {
+            complete = false;
+        } else {
+            names.extend(names_in(text));
+        }
+    };
+    add(claim);
     for (r, check) in evidence {
-        check.cited.iter().for_each(|l| names.extend(names_in(l)));
+        add(&check.cited.join("\n"));
         paths.insert(r.path.clone());
         paths.extend(check.moved_to.iter().map(|m| m.path.clone()));
     }
 
+    if names.len() > MAX_NAMES {
+        complete = false;
+    }
+    let names: HashSet<&str> = names.iter().take(MAX_NAMES).map(String::as_str).collect();
+
     let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut order = Vec::new();
-    let mut complete = true;
+    let mut scanned = HashSet::new();
     for (r, _) in evidence {
-        let Some(since) = repo.resolve_commit(&r.commit)? else {
-            complete = false;
-            continue;
+        let since = match repo.resolve_commit(&r.commit) {
+            Ok(Some(since)) => since,
+            Ok(None) | Err(Error::Timeout | Error::OutputTooLarge) => {
+                complete = false;
+                continue;
+            }
+            Err(e) => return Err(e),
         };
+        // 조상이 아니면 그 뒤의 커밋이라는 말이 성립하지 않음
+        if !matches!(repo.is_ancestor(&since, target), Ok(true)) {
+            complete = false;
+        }
+        if !scanned.insert(since.as_str().to_owned()) {
+            continue;
+        }
         match scan(repo, &since, target, &names, &paths) {
             Ok(hits) => {
                 for (commit, matched) in hits {
@@ -151,7 +196,7 @@ pub fn related_to_claim(
         }
     }
     // 잘린 이력에서는 빠진 커밋이 있을 수 있음
-    if repo.is_shallow()? {
+    if !matches!(repo.is_shallow(), Ok(false)) {
         complete = false;
     }
     Ok(Search {
@@ -172,15 +217,15 @@ fn scan(
     repo: &Session,
     since: &CommitId,
     target: &CommitId,
-    names: &BTreeSet<String>,
+    names: &HashSet<&str>,
     paths: &BTreeSet<String>,
 ) -> Result<Hits, Error> {
     let range = format!("{}..{}", since.as_str(), target.as_str());
-    // 병합 커밋은 어느 부모와도 다른 부분만 봄. 저장소의 병합 도구를 부르지 않음
+    // 병합 커밋은 부모마다 견줌. 한쪽을 그대로 고른 병합도 드러남
     let log = |extra: &[&str]| {
         let mut args = vec![
             "log",
-            "--diff-merges=dense-combined",
+            "--diff-merges=separate",
             "--no-renames",
             "--no-ext-diff",
             "--no-textconv",
@@ -208,17 +253,19 @@ fn scan(
             commit = hash.to_owned();
             order.push(commit.clone());
             let message = tokens.next().unwrap_or_default();
-            for name in names.iter().filter(|n| mentions(&message, n)) {
-                hits.entry(commit.clone()).or_default().insert(name.clone());
-            }
+            repo.check_time()?;
+            mentioned(&message, names, |n| {
+                hits.entry(commit.clone()).or_default().insert(n.to_owned());
+            });
         } else if !token.is_empty() {
             let Some(path) = tokens.next() else { break };
-            let matched = paths
-                .iter()
-                .chain(names.iter())
-                .filter(|p| *p == path.as_ref() || path.ends_with(&format!("/{p}")));
-            for p in matched {
-                hits.entry(commit.clone()).or_default().insert(p.clone());
+            // 경로 전체와 `/` 뒤의 끝부분들
+            let tails =
+                std::iter::once(&*path).chain(path.match_indices('/').map(|(i, _)| &path[i + 1..]));
+            for tail in tails.filter(|t| names.contains(t) || paths.contains(*t)) {
+                hits.entry(commit.clone())
+                    .or_default()
+                    .insert(tail.to_owned());
             }
         }
     }
@@ -226,14 +273,17 @@ fn scan(
     // 바뀐 줄. `--text`로 저장소 속성이 차이를 숨기지 못하게 함
     let out = log(&["-p", "--text", "-U0", "--format=%x01%H"])?;
     let mut commit = String::new();
-    for line in out.split(|b| *b == b'\n') {
+    for (i, line) in out.split(|b| *b == b'\n').enumerate() {
+        if i % 1024 == 0 {
+            repo.check_time()?;
+        }
         if let Some(hash) = line.strip_prefix(b"\x01") {
             commit = String::from_utf8_lossy(hash).into_owned();
         } else if matches!(line.first(), Some(b'+' | b'-' | b' ')) {
             let line = String::from_utf8_lossy(line);
-            for name in names.iter().filter(|n| mentions(&line, n)) {
-                hits.entry(commit.clone()).or_default().insert(name.clone());
-            }
+            mentioned(&line, names, |n| {
+                hits.entry(commit.clone()).or_default().insert(n.to_owned());
+            });
         }
     }
 
