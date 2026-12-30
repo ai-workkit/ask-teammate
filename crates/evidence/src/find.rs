@@ -412,10 +412,13 @@ fn grep(session: &Session, at: &CommitId, terms: &[String]) -> Result<Vec<u8>, E
         "--no-textconv",
         "--no-recurse-submodules",
     ];
+    // 괄호로 묶으면 `git grep`이 줄마다 견줌. 묶지 않으면 걸릴 줄을 미리 건너뛰어 찾는데, 한
+    // 낱말이 매 줄에 있고 다른 낱말이 없는 큰 파일에서 파일 크기의 제곱으로 느려짐
+    args.push("(");
     for term in terms {
         args.extend(["-e", term]);
     }
-    args.extend([at.as_str(), "--"]);
+    args.extend([")", at.as_str(), "--"]);
     let out = session.output(&args)?;
     // 1은 찾은 것이 없음
     if !matches!(out.status.code(), Some(0 | 1)) {

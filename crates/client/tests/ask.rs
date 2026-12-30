@@ -1357,6 +1357,17 @@ fn a_search_term_too_common_to_read_is_named_on_the_screen() {
     );
 }
 
+/// 낱말 여럿을 `git grep` 한 번에 넣으면, 하나가 매 줄에 있는 큰 글에서 시간 상한을 넘김
+#[test]
+fn a_word_on_every_line_beside_another_word_ends_in_time() {
+    let f = Fixture::new();
+    f.commit("src/big.txt", &"값은 3\n".repeat(1_100_000), "큰 파일");
+    let ai = f.ai(&[&[init(), result(json!({"terms": ["값은", "몇이야"]}))]]);
+    let (code, out, err) = f.run(&ai, &["--fetched", "값?"]);
+    assert_eq!(code, UNDECIDED, "{out}{err}");
+    assert!(out.contains("너무 흔해서 뺀 검색어: 값은"), "{out}{err}");
+}
+
 /// 주의는 답에 한 번만 적고, 상태가 다른 문장만 따로 표시함
 #[test]
 fn the_caution_is_written_once_and_only_a_different_sentence_is_marked() {
