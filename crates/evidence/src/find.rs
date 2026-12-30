@@ -21,12 +21,16 @@ pub struct Snippet {
     pub path: String,
     /// 처음과 끝 줄 번호(1부터, 끝 포함)
     pub lines: [u32; 2],
+    /// 원문. 근거를 판정할 때만 씀
     pub text: String,
+    /// 같은 줄의 가린 글. 밖으로는 이것만 냄
+    pub shown: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     pub commit: String,
+    /// 가린 뒤에 자른 설명
     pub text: String,
 }
 
@@ -62,8 +66,16 @@ const SECRET_EXTENSIONS: [&str; 19] = [
     "dockercfg",
 ];
 
-/// 개인 키의 머리말 뒷부분
-const KEY_HEADER: &str = "PRIVATE KEY-----";
+/// 저장소의 글을 내보내기 전에 가리는 일. 파일과 설명은 자르기 전의 전체를 넘김.
+/// 파일에서는 줄 수를 지켜야 하며, 달라지면 줄 번호가 어긋나 그 파일을 뺌
+pub type Mask<'a> = &'a dyn Fn(&str) -> String;
+
+/// 개인 키가 든 글. PEM과 PGP의 머리말
+fn has_private_key(text: &[u8]) -> bool {
+    [&b"PRIVATE KEY-----"[..], b"PRIVATE KEY BLOCK-----"]
+        .iter()
+        .any(|header| text.windows(header.len()).any(|w| w == *header))
+}
 
 /// 비밀값을 두는 파일이나 폴더. 대소문자를 가리지 않음
 pub fn is_secret_path(path: &str) -> bool {
@@ -116,12 +128,14 @@ impl Repo {
     }
 
     /// `terms`가 글자 그대로(대소문자 무시) 든 조각. 서로 다른 낱말이 많이 든 것부터.
-    /// 개인 키가 든 파일과 읽기 상한보다 큰 파일은 뺌
+    /// 개인 키가 든 파일, 읽기 상한보다 큰 파일, UTF-8이 아닌 파일, 가린 뒤 줄 수가 달라진
+    /// 파일은 뺌
     pub fn find_lines(
         &self,
         at: &CommitId,
         terms: &[String],
         max: usize,
+        mask: Mask,
     ) -> Result<Vec<Snippet>, Error> {
         if terms.is_empty() {
             return Ok(Vec::new());
@@ -153,52 +167,39 @@ impl Repo {
         windows.sort_by(|a, b| (b.0, a.1, a.2).cmp(&(a.0, b.1, b.2)));
 
         let mut out = Vec::new();
-        // 통째로 뺀 파일. 다시 읽지 않음
-        let mut refused = BTreeSet::new();
+        // 파일마다 원문과 가린 글을 한 번만 만듦. 뺀 파일은 `None`
+        let mut files: BTreeMap<&str, Option<(String, String)>> = BTreeMap::new();
         for (_, path, [start, end]) in windows {
             if out.len() == max {
                 break;
             }
-            if refused.contains(path) {
-                continue;
+            if !files.contains_key(path) {
+                let file = match session.file(at.as_str(), path) {
+                    Ok(blob) => blob.and_then(|b| masked_file(b.content, mask)),
+                    Err(Error::OutputTooLarge) => None,
+                    Err(e) => return Err(e),
+                };
+                files.insert(path, file);
             }
-            let blob = match session.file(at.as_str(), path) {
-                Ok(Some(blob)) => blob,
-                Ok(None) | Err(Error::OutputTooLarge) => {
-                    refused.insert(path);
-                    continue;
-                }
-                Err(e) => return Err(e),
+            let Some((text, shown)) = &files[path] else {
+                continue;
             };
-            // 조각에 머리말이 없어도 파일 어디든 키가 있으면 뺌
-            if blob
-                .content
-                .windows(KEY_HEADER.len())
-                .any(|w| w == KEY_HEADER.as_bytes())
-            {
-                refused.insert(path);
-                continue;
-            }
-            let mut all: Vec<&[u8]> = blob.content.split(|b| *b == b'\n').collect();
-            if blob.content.ends_with(b"\n") {
-                all.pop();
-            }
+            let all: Vec<&str> = lines(text).collect();
             let end = end.min(all.len() as u32);
             if start > end {
                 continue;
             }
-            let part = &all[start as usize - 1..end as usize];
-            let text: Option<Vec<&str>> = part
-                .iter()
-                .map(|l| std::str::from_utf8(l).ok().filter(|l| l.len() <= MAX_LINE))
-                .collect();
-            let Some(text) = text.map(|t| t.join("\n")) else {
+            let range = start as usize - 1..end as usize;
+            let part = &all[range.clone()];
+            if part.iter().any(|l| l.len() > MAX_LINE) {
                 continue;
-            };
+            }
+            let shown: Vec<&str> = lines(shown).collect();
             out.push(Snippet {
                 path: path.to_owned(),
                 lines: [start, end],
-                text,
+                text: part.join("\n"),
+                shown: shown[range].join("\n"),
             });
         }
         Ok(out)
@@ -210,6 +211,7 @@ impl Repo {
         at: &CommitId,
         terms: &[String],
         max: usize,
+        mask: Mask,
     ) -> Result<Vec<Message>, Error> {
         if terms.is_empty() {
             return Ok(Vec::new());
@@ -233,14 +235,29 @@ impl Repo {
         Ok(pairs
             .iter()
             .map(|[commit, message]| (commit, String::from_utf8_lossy(message)))
-            // 자르기 전의 설명 전체에서 봄
-            .filter(|(_, message)| !message.contains(KEY_HEADER))
+            // 자르기 전의 설명 전체에서 보고 가림
+            .filter(|(_, message)| !has_private_key(message.as_bytes()))
             .map(|(commit, message)| Message {
                 commit: String::from_utf8_lossy(commit).into_owned(),
-                text: message.trim().chars().take(MAX_MESSAGE).collect(),
+                text: mask(message.trim()).chars().take(MAX_MESSAGE).collect(),
             })
             .collect())
     }
+}
+
+/// 끝의 줄바꿈 뒤는 줄로 치지 않음
+fn lines(text: &str) -> impl Iterator<Item = &str> {
+    text.strip_suffix('\n').unwrap_or(text).split('\n')
+}
+
+/// 파일 전체의 원문과 가린 글
+fn masked_file(content: Vec<u8>, mask: Mask) -> Option<(String, String)> {
+    if has_private_key(&content) {
+        return None;
+    }
+    let text = String::from_utf8(content).ok()?;
+    let shown = mask(&text);
+    (lines(&shown).count() == lines(&text).count()).then_some((text, shown))
 }
 
 /// 경로, 줄 번호, 그 줄에 든 낱말의 번호
@@ -305,10 +322,28 @@ fn hits(session: &Session, at: &CommitId, terms: &[String]) -> Result<Hits, Erro
 
 #[cfg(test)]
 mod tests {
-    use super::is_secret_path;
+    use super::{Mask, is_secret_path};
     use crate::{CommitId, Limits, Repo};
     use std::path::Path;
     use std::process::Command;
+
+    /// 가릴 것이 없는 글을 보는 시험에서만 씀
+    const AS_IS: Mask = &|text| text.to_owned();
+
+    /// `<`와 `>` 사이를 줄 수를 지키며 가림
+    fn between_angles(text: &str) -> String {
+        let mut hidden = false;
+        text.chars()
+            .map(|c| {
+                hidden = (hidden || c == '<') && c != '>';
+                if hidden && c != '<' && c != '\n' {
+                    '*'
+                } else {
+                    c
+                }
+            })
+            .collect()
+    }
 
     #[test]
     fn key_and_env_files_are_recognized_in_any_folder() {
@@ -408,10 +443,10 @@ mod tests {
         let repo = Repo::open(d).unwrap();
         let at = head(&repo, d);
         let terms = ["needle".to_owned()];
-        let found = repo.find_lines(&at, &terms, 10).unwrap();
+        let found = repo.find_lines(&at, &terms, 10, AS_IS).unwrap();
         let paths: Vec<&str> = found.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(paths, ["ok.txt"]);
-        assert_eq!(repo.find_messages(&at, &terms, 10).unwrap(), []);
+        assert_eq!(repo.find_messages(&at, &terms, 10, AS_IS).unwrap(), []);
     }
 
     /// 읽기 상한보다 큰 파일에서 걸려도 나머지는 찾음
@@ -430,8 +465,74 @@ mod tests {
         };
         let repo = Repo::open(d).unwrap().with_limits(limits);
         let at = head(&repo, d);
-        let found = repo.find_lines(&at, &["needle".to_owned()], 10).unwrap();
+        let found = repo
+            .find_lines(&at, &["needle".to_owned()], 10, AS_IS)
+            .unwrap();
         let paths: Vec<&str> = found.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(paths, ["ok.txt"]);
+    }
+
+    #[test]
+    fn a_pgp_private_key_block_is_kept_out_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        let header = ["-----BEGIN PGP ", "PRIVATE KEY", " BLOCK-----"].concat();
+        std::fs::write(d.join("notes.txt"), format!("needle\n{header}\nbWFkZQ==\n")).unwrap();
+        git(d, &["add", "-A"]);
+        git(d, &["commit", "-q", "-m", &format!("needle\n\n{header}\n")]);
+        let repo = Repo::open(d).unwrap();
+        let at = head(&repo, d);
+        let terms = ["needle".to_owned()];
+        assert_eq!(repo.find_lines(&at, &terms, 10, AS_IS).unwrap(), []);
+        assert_eq!(repo.find_messages(&at, &terms, 10, AS_IS).unwrap(), []);
+    }
+
+    /// 조각의 경계에 걸리거나 여러 줄인 값도 파일 전체를 먼저 가려서 놓치지 않음
+    #[test]
+    fn the_whole_file_is_masked_before_it_is_cut_and_keeps_its_line_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        // 값은 2줄에서 시작해 12줄에서 끝나고 조각은 그 가운데부터임
+        let value = "hidden\n".repeat(10);
+        let file = format!("top\n<{value}>\n1\nneedle\n");
+        std::fs::write(d.join("a.txt"), &file).unwrap();
+        git(d, &["add", "-A"]);
+        git(d, &["commit", "-q", "-m", "c"]);
+        let repo = Repo::open(d).unwrap();
+        let at = head(&repo, d);
+        let terms = ["needle".to_owned()];
+        let found = repo.find_lines(&at, &terms, 10, &between_angles).unwrap();
+        assert_eq!(found[0].lines, [11, 14]);
+        assert!(found[0].text.starts_with("hidden\n>"), "{found:?}");
+        assert_eq!(found[0].shown, "******\n>\n1\nneedle");
+
+        // 줄 수가 달라지면 줄 번호를 믿을 수 없어 그 파일을 뺌
+        let joins = |text: &str| text.replace("hidden\nhidden", "***");
+        assert_eq!(repo.find_lines(&at, &terms, 10, &joins).unwrap(), []);
+    }
+
+    /// 자르는 자리에 걸친 값도 설명 전체를 먼저 가려서 앞부분이 남지 않음
+    #[test]
+    fn a_commit_message_is_masked_before_it_is_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        std::fs::write(d.join("a.txt"), "1\n").unwrap();
+        git(d, &["add", "-A"]);
+        let message = format!("needle {}<{}>", "x".repeat(980), "secret".repeat(10));
+        git(d, &["commit", "-q", "-m", &message]);
+        let repo = Repo::open(d).unwrap();
+        let at = head(&repo, d);
+        let terms = ["needle".to_owned()];
+        // 닫는 글자까지 있어야 가리는 가림. 자른 뒤에 가리면 걸리지 않음
+        let whole = |text: &str| match text.contains('>') {
+            true => between_angles(text),
+            false => text.to_owned(),
+        };
+        let found = repo.find_messages(&at, &terms, 10, &whole).unwrap();
+        assert_eq!(found[0].text.len(), 1000);
+        assert!(!found[0].text.contains("secret"), "{}", found[0].text);
     }
 }

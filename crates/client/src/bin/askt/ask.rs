@@ -8,7 +8,9 @@ use crate::verify::{
     Checked, Failure, InEvidence, Judge, MEANING, UNDECIDED, clean, git_failure, invalid, label,
     report, short,
 };
-use askt_evidence::{CodeCheck, CodeRef, History, Message, Repo, Search, Snippet, claim_status};
+use askt_evidence::{
+    CodeCheck, CodeRef, History, Mask, Message, Repo, Search, Snippet, claim_status,
+};
 use askt_proto::{EvidenceKind, Status};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
@@ -179,11 +181,14 @@ fn terms_of(question: &str, suggested: &Value) -> Vec<String> {
     out
 }
 
-/// 저장소에서 꺼낸 글이 AI와 화면으로 나가는 단 하나의 자리.
+type Masker = Box<dyn Fn(&str) -> String>;
+
+/// 저장소의 글과 질문이 AI와 화면으로 나가기 전에 거치는 가림.
 ///
-/// TODO(#22): `askt_redact`의 가림을 여기에 잇기 전에는 병합하지 않음. 지금은 가리지 않음
-fn masked(text: &str) -> String {
-    text.to_owned()
+/// TODO(#22): `askt_redact`를 여기에 이음. 줄 수를 지키는 가림이어야 함. 잇기 전에는 저장소의
+/// 글을 보내지 않고 오류로 끝남
+fn masker() -> Option<Masker> {
+    None
 }
 
 /// AI에게 번호를 붙여 보여 주는 근거. 안의 글은 원문이며 근거 판정에만 그대로 씀
@@ -193,29 +198,29 @@ enum Found {
 }
 
 impl Found {
-    /// AI와 화면에 내는 본문
-    fn shown(&self) -> String {
+    /// AI와 화면에 내는 본문. 가린 글
+    fn shown(&self) -> &str {
         match self {
-            Self::Code(s) => masked(&s.text),
-            Self::Commit(m) => masked(&m.text),
+            Self::Code(s) => &s.shown,
+            Self::Commit(m) => &m.text,
         }
     }
 
     /// 문장의 숫자와 이름을 견주는 글. 가려진 값은 근거로 치지 않음
-    fn text(&self) -> String {
+    fn text(&self, mask: Mask) -> String {
         match self {
-            Self::Code(s) => format!("{}\n{}", masked(&s.path), self.shown()),
-            Self::Commit(_) => self.shown(),
+            Self::Code(s) => format!("{}\n{}", mask(&s.path), s.shown),
+            Self::Commit(m) => m.text.clone(),
         }
     }
 
     /// AI에게 주는 항목. `number`가 AI가 고를 수 있는 번호
-    fn item(&self, number: usize) -> Value {
+    fn item(&self, number: usize, mask: Mask) -> Value {
         match self {
             Self::Code(s) => json!({
                 "number": number,
                 "kind": "code",
-                "path": masked(&s.path),
+                "path": mask(&s.path),
                 "lines": s.lines,
                 "text": self.shown(),
             }),
@@ -295,7 +300,7 @@ struct Judged {
 }
 
 /// AI가 낸 문장 가운데 번호가 목록에 있고 근거에 글자가 있는 것
-fn claims_of(output: &Value, found: &[Found]) -> (Vec<(String, Vec<usize>)>, usize) {
+fn claims_of(output: &Value, found: &[Found], mask: Mask) -> (Vec<(String, Vec<usize>)>, usize) {
     let mut kept = Vec::new();
     let mut dropped = 0;
     for claim in output["claims"].as_array().into_iter().flatten() {
@@ -317,7 +322,10 @@ fn claims_of(output: &Value, found: &[Found]) -> (Vec<(String, Vec<usize>)>, usi
                     .is_some_and(|n| n >= 1 && n <= found.len() as u64)
             })
         });
-        let joined: String = numbers.iter().map(|n| found[n - 1].text() + "\n").collect();
+        let joined: String = numbers
+            .iter()
+            .map(|n| found[n - 1].text(mask) + "\n")
+            .collect();
         if kept.len() < MAX_CLAIMS
             && !text.is_empty()
             && text.len() <= MAX_CLAIM
@@ -368,8 +376,14 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
         model: o.model.clone(),
         path,
     };
+    // 가림이 없으면 저장소의 글을 하나도 보내지 않음
+    let mask = masker().ok_or_else(|| Failure {
+        code: UNDECIDED,
+        message: "저장소의 글을 가리는 단계가 아직 없어 AI에 보내지 않음".to_owned(),
+    })?;
+    let mask: Mask = &*mask;
     let mut spent = Spent::default();
-    let outcome = think(o, &claude, &target, deadline, &mut spent)?;
+    let outcome = think(o, mask, &claude, &target, deadline, &mut spent)?;
 
     let mut out = String::from("이 저장소에서만 찾음. 기록은 보지 않음\n\n");
     let status = Status::lowest(outcome.claims.iter().map(|c| &c.status));
@@ -394,7 +408,7 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
                 let _ = writeln!(
                     out,
                     " [{number}] {}:{}-{}",
-                    clean(&masked(&s.path)),
+                    clean(&mask(&s.path)),
                     s.lines[0],
                     s.lines[1]
                 );
@@ -481,6 +495,7 @@ fn call(
 
 fn think(
     o: &Options,
+    mask: Mask,
     claude: &Claude,
     target: &askt_evidence::CommitId,
     deadline: Instant,
@@ -505,7 +520,7 @@ fn think(
         if size > MAX_FILE_LIST {
             break;
         }
-        files.push(masked(&path));
+        files.push(mask(&path));
     }
 
     let system = format!(
@@ -517,7 +532,7 @@ fn think(
         "properties": {"terms": {"type": "array", "items": {"type": "string"}, "maxItems": 12}},
         "required": ["terms"],
     });
-    let prompt = prompt_of(&o.question, &json!({"files": files}));
+    let prompt = prompt_of(&mask(&o.question), &json!({"files": files}));
     let terms = match call(o, claude, &system, prompt, &schema, deadline, spent) {
         Ok(output) => terms_of(&o.question, &output["terms"]),
         Err(why) => {
@@ -529,8 +544,8 @@ fn think(
     // 여기서부터의 실패는 쓴 비용과 함께 「모름」으로 냄
     let searched = judge.repo().and_then(|repo| {
         Ok((
-            repo.find_lines(target, &terms, MAX_SNIPPETS)?,
-            repo.find_messages(target, &terms, MAX_MESSAGES)?,
+            repo.find_lines(target, &terms, MAX_SNIPPETS, mask)?,
+            repo.find_messages(target, &terms, MAX_MESSAGES, mask)?,
         ))
     });
     let (snippets, messages) = match searched {
@@ -547,7 +562,7 @@ fn think(
     let mut items = Vec::new();
     let mut size = 0;
     for found in candidates {
-        let item = found.item(outcome.found.len() + 1);
+        let item = found.item(outcome.found.len() + 1, mask);
         let length = item.to_string().len();
         if size + length > MAX_EVIDENCE_TEXT {
             continue;
@@ -577,7 +592,7 @@ fn think(
         }}},
         "required": ["claims"],
     });
-    let prompt = prompt_of(&o.question, &json!({"evidence": items}));
+    let prompt = prompt_of(&mask(&o.question), &json!({"evidence": items}));
     let output = match call(o, claude, &system, prompt, &schema, deadline, spent) {
         Ok(output) => output,
         Err(why) => {
@@ -585,7 +600,7 @@ fn think(
             return Ok(outcome);
         }
     };
-    let (claims, dropped) = claims_of(&output, &outcome.found);
+    let (claims, dropped) = claims_of(&output, &outcome.found, mask);
     outcome.dropped = dropped;
     check(o, &judge, target, claims, &mut outcome)?;
     Ok(outcome)
