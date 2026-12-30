@@ -3,7 +3,7 @@
 //! 근거는 프로그램이 찾아 번호를 붙이고 AI는 번호만 고름. 고른 근거는 `askt verify`와 같은
 //! 규칙으로 다시 판정하고, 문장의 숫자와 이름이 근거에 없으면 문장을 뺌
 
-use crate::ai::{Claude, Failed};
+use crate::ai::{Claude, Failed, watch_signals};
 use crate::verify::{
     Checked, Failure, InEvidence, Judge, UNDECIDED, clean, git_failure, invalid, label, report,
     short,
@@ -14,7 +14,7 @@ use askt_evidence::{
 use askt_proto::{EvidenceKind, Status};
 use askt_redact::Redactor;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Write;
@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 /// 질문 하나의 상한(시작값). 비용은 docs/08의 기준
 const DEFAULT_COST: f64 = 0.20;
 const MAX_COST: f64 = 1.0;
+/// AI 도구에 넘기는 상한은 소수 넷째 자리까지
+const MIN_COST: f64 = 0.0001;
 const DEFAULT_SECONDS: u64 = 90;
 const MAX_SECONDS: u64 = 300;
 const MAX_QUESTION: usize = 2000;
@@ -124,8 +126,8 @@ fn options(args: &[OsString]) -> Result<Options, Failure> {
                 o.cost = value("--max-cost")?
                     .to_str()
                     .and_then(|s| s.parse().ok())
-                    .filter(|c| *c > 0.0 && *c <= MAX_COST)
-                    .ok_or_else(|| invalid("--max-cost는 0보다 크고 1 이하인 달러"))?;
+                    .filter(|c| (MIN_COST..=MAX_COST).contains(c))
+                    .ok_or_else(|| invalid("--max-cost는 0.0001에서 1까지의 달러"))?;
             }
             Some("--time-limit") => {
                 let seconds = value("--time-limit")?
@@ -159,6 +161,104 @@ struct Spent {
     unknown: bool,
 }
 
+/// 소수 둘째에서 넷째 자리까지. 작은 값이 0.00으로 보이지 않게 함
+fn dollars(value: f64) -> String {
+    let mut out = format!("{value:.4}");
+    while out.ends_with('0') && out.len() - out.find('.').unwrap_or(0) > 3 {
+        out.pop();
+    }
+    format!("${out}")
+}
+
+fn cost_line(spent: &Spent, cap: f64) -> String {
+    let cap = dollars(cap);
+    match (spent.unknown, spent.dollars > 0.0) {
+        (false, _) => format!("비용 ${:.4} (상한 {cap})", spent.dollars),
+        (true, false) => format!("비용 모름 (상한 {cap})"),
+        (true, true) => format!("비용 ${:.4} 이상, 일부는 모름 (상한 {cap})", spent.dollars),
+    }
+}
+
+/// 경로 목록에서 폴더로 나눠 보는 깊이. 그 아래는 차례대로 둠
+const MAX_SPREAD_DEPTH: usize = 8;
+
+enum Entry<'a> {
+    File(&'a str),
+    Folder(VecDeque<Entry<'a>>),
+}
+
+/// 정렬된 경로를 폴더의 나무로 묶음. `at`은 경로에서 이미 지난 폴더의 길이
+fn tree<'a>(
+    paths: &'a [String],
+    at: usize,
+    depth: usize,
+    deadline: Instant,
+) -> Option<VecDeque<Entry<'a>>> {
+    let mut out = VecDeque::new();
+    let mut start = 0;
+    while start < paths.len() {
+        if out.len() % 1024 == 0 && Instant::now() >= deadline {
+            return None;
+        }
+        let path = &paths[start];
+        let folder = path[at..]
+            .find('/')
+            .filter(|_| depth < MAX_SPREAD_DEPTH)
+            .map(|end| &path[..at + end + 1]);
+        let Some(folder) = folder else {
+            out.push_back(Entry::File(path));
+            start += 1;
+            continue;
+        };
+        let length = paths[start..]
+            .iter()
+            .take_while(|p| p.starts_with(folder))
+            .count();
+        let inside = &paths[start..start + length];
+        out.push_back(Entry::Folder(tree(
+            inside,
+            folder.len(),
+            depth + 1,
+            deadline,
+        )?));
+        start += length;
+    }
+    Some(out)
+}
+
+/// 다음 경로 하나. 남은 것이 있는 폴더만 줄의 뒤에 다시 세움
+fn next<'a>(queue: &mut VecDeque<Entry<'a>>) -> Option<&'a str> {
+    match queue.pop_front()? {
+        Entry::File(path) => Some(path),
+        Entry::Folder(mut inside) => {
+            let path = next(&mut inside);
+            if !inside.is_empty() {
+                queue.push_back(Entry::Folder(inside));
+            }
+            path
+        }
+    }
+}
+
+/// 폴더마다 돌아가며 하나씩, `limit`바이트까지 뽑음. 앞에서부터 자를 때 뒤의 폴더가 빠지지
+/// 않게 함. 마감이 지나면 `None`
+fn spread(paths: &[String], limit: usize, deadline: Instant) -> Option<Vec<&str>> {
+    let mut queue = tree(paths, 0, 0, deadline)?;
+    let mut out = Vec::new();
+    let mut size = 0;
+    while let Some(path) = next(&mut queue) {
+        size = path.len().saturating_add(size);
+        if size > limit {
+            break;
+        }
+        if out.len() % 1024 == 0 && Instant::now() >= deadline {
+            return None;
+        }
+        out.push(path);
+    }
+    Some(out)
+}
+
 /// AI가 낸 검색어와 질문의 이름. 너무 짧거나 긴 것, 줄바꿈이 든 것은 뺌
 fn terms_of(question: &str, suggested: &Value) -> Vec<String> {
     let suggested = suggested.as_array().into_iter().flatten();
@@ -183,27 +283,47 @@ fn terms_of(question: &str, suggested: &Value) -> Vec<String> {
     out
 }
 
-/// 이름이 이렇게 끝나거나 `_`로 나눈 조각이 이런 환경 변수의 값은 비밀값으로 알고 가림
-const SECRET_NAMES: [&str; 11] = [
+/// 이름을 `_`로 나눈 조각 어디에든 이것이 있으면 그 환경 변수의 값은 비밀값으로 알고 가림
+const SECRET_NAMES: [&str; 12] = [
     "TOKEN",
     "SECRET",
     "PASSWORD",
     "PASSWD",
     "KEY",
     "PASS",
+    "PWD",
     "PW",
     "AUTH",
     "CREDENTIAL",
     "CREDENTIALS",
     "COOKIE",
 ];
+/// 조각이 이렇게 끝나도 가림. `PGPASSWORD`, `MYTOKEN`, `PRIVATEKEY`
+const SECRET_SUFFIXES: [&str; 5] = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY"];
+/// `KEY`로 끝나지만 열쇠가 아닌 낱말. 조각이 정확히 이것일 때만 뺌
+const NOT_KEYS: [&str; 4] = ["MONKEY", "HOTKEY", "DONKEY", "TURKEY"];
+/// 이름의 마지막 조각이 이것이면 값이 아니라 방식이나 자리임. `URL`은 값에 토큰이 들 수 있고
+/// 모양 규칙이 다 잡는다고 할 수 없어 넣지 않음
+const PLAIN_ENDS: [&str; 7] = ["METHOD", "POLICY", "SOCK", "FILE", "PATH", "DIR", "TTL"];
 
+/// 넓게 가리고 예외만 목록으로 둠(D-010)
 fn is_secret_name(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    name.split('_').any(|part| SECRET_NAMES.contains(&part))
-        || ["TOKEN", "SECRET", "PASSWORD", "APIKEY"]
-            .iter()
-            .any(|end| name.ends_with(end))
+    // 셸이 두는 지금 폴더
+    if name == "PWD" || name == "OLDPWD" {
+        return false;
+    }
+    let mut parts = name.split('_');
+    if parts
+        .next_back()
+        .is_some_and(|last| PLAIN_ENDS.contains(&last))
+    {
+        return false;
+    }
+    name.split('_').any(|part| {
+        SECRET_NAMES.contains(&part)
+            || !NOT_KEYS.contains(&part) && SECRET_SUFFIXES.iter().any(|end| part.ends_with(end))
+    })
 }
 
 /// 저장소의 글과 질문이 AI와 화면으로 나가기 전에 거치는 가림. 줄 수를 지킴.
@@ -422,6 +542,10 @@ struct Outcome {
     claims: Vec<Judged>,
     dropped: usize,
     found: Vec<Found>,
+    /// 개인 키 머리말이 있어 뺀 파일 수
+    keyed: usize,
+    /// 너무 많이 나와 뺀 검색어
+    common: Vec<String>,
     /// 답하지 못한 까닭
     stopped: Option<String>,
 }
@@ -448,6 +572,10 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
                 message: "PATH에서 claude를 찾지 못함".to_owned(),
             })?,
     };
+    watch_signals().map_err(|e| Failure {
+        code: UNDECIDED,
+        message: format!("신호를 받지 못해 AI를 띄우지 않음: {e}"),
+    })?;
     let claude = Claude {
         exe,
         model: o.model.clone(),
@@ -465,6 +593,8 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
             .as_deref()
             .unwrap_or(if outcome.dropped > 0 {
                 "답은 있었으나 근거 확인에 걸려 뺌"
+            } else if outcome.found.is_empty() && !outcome.common.is_empty() {
+                "너무 흔한 검색어를 빼서 근거를 찾지 못함"
             } else if outcome.found.is_empty() {
                 "근거를 찾지 못함"
             } else {
@@ -509,6 +639,18 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
             }
         }
     }
+    if !outcome.common.is_empty() {
+        let terms: Vec<String> = outcome.common.iter().map(|t| clean(&mask(t))).collect();
+        let _ = writeln!(out, "\n  너무 흔해서 뺀 검색어: {}", terms.join(", "));
+    }
+    if outcome.keyed > 0 {
+        // 조각이 다 차면 그 뒤의 파일은 보지 않음
+        let _ = writeln!(
+            out,
+            "\n  찾는 동안 개인 키 머리말이 있어 뺀 파일 {}개",
+            outcome.keyed
+        );
+    }
     if outcome.dropped > 0 {
         let _ = writeln!(out, "\n  근거 확인에 걸려 뺀 문장 {}개", outcome.dropped);
     }
@@ -527,16 +669,10 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
     if !outcome.claims.is_empty() {
         out.push_str("\nAI가 쓴 답이며 사람이 확인하지 않음");
     }
-    let more = if spent.unknown {
-        " 이상(알리지 않고 끝난 호출이 있음)"
-    } else {
-        ""
-    };
     let _ = writeln!(
         out,
-        "\n비용 ${:.4}{more} (상한 ${:.2}), {:.1}초",
-        spent.dollars,
-        o.cost,
+        "\n{}, {:.1}초",
+        cost_line(&spent, o.cost),
         start.elapsed().as_secs_f64()
     );
     let code = if status == Status::Confirmed {
@@ -563,7 +699,8 @@ fn call(
     }
     match claude.ask(system, prompt, &schema.to_string(), left, deadline) {
         Ok(reply) => {
-            spent.dollars += reply.cost;
+            spent.dollars += reply.cost.unwrap_or(0.0);
+            spent.unknown |= reply.cost.is_none();
             Ok(reply.output)
         }
         Err(Failed { message, cost }) => {
@@ -586,6 +723,8 @@ fn think(
         claims: Vec::new(),
         dropped: 0,
         found: Vec::new(),
+        keyed: 0,
+        common: Vec::new(),
         stopped: None,
     };
     // 저장소를 읽는 일도 남은 시간 안에서만 함
@@ -594,15 +733,12 @@ fn think(
         deadline,
     };
     let repo = judge.repo().map_err(git_failure)?;
-    let mut files = Vec::new();
-    let mut size = 0;
-    for path in repo.files(target).map_err(git_failure)? {
-        size += path.len();
-        if size > MAX_FILE_LIST {
-            break;
-        }
-        files.push(mask(&path));
-    }
+    let paths = repo.files(target).map_err(git_failure)?;
+    let Some(chosen) = spread(&paths, MAX_FILE_LIST, deadline) else {
+        outcome.stopped = Some("시간 상한에 닿음".to_owned());
+        return Ok(outcome);
+    };
+    let files: Vec<String> = chosen.into_iter().map(mask).collect();
 
     let system = format!(
         "코드 저장소에서 질문의 답이 있을 곳을 찾을 검색어를 냄. 검색은 글자 그대로 하므로 \
@@ -636,7 +772,10 @@ fn think(
             return Ok(outcome);
         }
     };
+    outcome.keyed = snippets.keyed;
+    outcome.common = snippets.common;
     let candidates = snippets
+        .snippets
         .into_iter()
         .map(Found::Code)
         .chain(messages.into_iter().map(Found::Commit));
@@ -756,4 +895,104 @@ fn check(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_secret_name, spread};
+    use std::time::{Duration, Instant};
+
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    fn sorted(mut paths: Vec<String>) -> Vec<String> {
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn environment_names_are_secret_wherever_the_word_is_unless_the_end_says_otherwise() {
+        for name in [
+            "DB_PASSWORD_PROD",
+            "GITHUB_TOKEN_2",
+            "STRIPE_SECRET_KEY_LIVE",
+            "COOKIE",
+            "DB_PWD",
+            "PGPASSWORD",
+            "MYTOKEN",
+            "MYTOKEN_2",
+            "APIKEY",
+            "REDIS_AUTH",
+            "DB_PASS",
+            "GPG_PW",
+            "AWS_CREDENTIALS",
+            "SECRET_KEY_BASE",
+            "TOKEN_URL",
+            "AWS_ACCESSKEY",
+            "STORAGE_ACCOUNTKEY",
+            "PRIVATEKEY",
+            "MASTERKEY",
+        ] {
+            assert!(is_secret_name(name), "{name}");
+        }
+        for name in [
+            "VAULT_AUTH_METHOD",
+            "SSH_AUTH_SOCK",
+            "PWD",
+            "OLDPWD",
+            "PASSWORD_POLICY",
+            "TOKEN_FILE",
+            "SECRET_PATH",
+            "KEY_DIR",
+            "TOKEN_TTL",
+            "PATH",
+            "HOME",
+            "MONKEY",
+            "APP_HOTKEY",
+        ] {
+            assert!(!is_secret_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_folder_takes_its_turn_until_the_bytes_are_full() {
+        let paths = sorted(
+            ["a/1", "a/2", "a/3", "b/x/1", "b/y/1", "b/y/2", "c"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        let got = spread(&paths, usize::MAX, later()).unwrap();
+        assert_eq!(got, ["a/1", "b/x/1", "c", "a/2", "b/y/1", "a/3", "b/y/2"]);
+        assert_eq!(spread(&paths, 9, later()).unwrap(), ["a/1", "b/x/1", "c"]);
+    }
+
+    /// 폴더가 많고 한 폴더에 파일이 몰려도 크기에 비례함. 제곱이면 몇 분이 걸림
+    #[test]
+    fn many_folders_beside_one_crowded_folder_take_linear_time() {
+        let n = 100_000;
+        let mut paths: Vec<String> = (0..n).map(|i| format!("a/{i:06}")).collect();
+        paths.extend((0..n).map(|i| format!("d{i:06}/f")));
+        let paths = sorted(paths);
+        let start = Instant::now();
+        assert_eq!(spread(&paths, usize::MAX, later()).unwrap().len(), 2 * n);
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_very_deep_path_does_not_run_out_of_stack() {
+        let paths = vec![format!("{}f", "d/".repeat(100_000))];
+        let got = spread(&paths, usize::MAX, later()).unwrap();
+        assert_eq!(got, [paths[0].as_str()]);
+    }
+
+    #[test]
+    fn a_passed_deadline_ends_the_work() {
+        let paths = vec!["a".to_owned()];
+        assert_eq!(spread(&paths, usize::MAX, Instant::now()), None);
+    }
 }

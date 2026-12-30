@@ -27,6 +27,16 @@ pub struct Snippet {
     pub shown: String,
 }
 
+/// 찾은 조각
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Lines {
+    pub snippets: Vec<Snippet>,
+    /// 찾은 곳 가운데 개인 키 머리말이 있어 통째로 뺀 파일의 수
+    pub keyed: usize,
+    /// 검색 출력이 읽기 상한을 넘어 뺀 낱말
+    pub common: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     pub commit: String,
@@ -234,12 +244,13 @@ impl Repo {
         terms: &[String],
         max: usize,
         mask: Mask,
-    ) -> Result<Vec<Snippet>, Error> {
+    ) -> Result<Lines, Error> {
         if terms.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Lines::default());
         }
         let session = self.session();
-        let hits = hits(&session, at, terms)?;
+        // 검색 결과가 커도 파일을 읽을 몫이 남게 따로 셈
+        let (hits, common) = hits(&session.with_fresh_bytes(), at, terms)?;
         let mut windows: Vec<(usize, &str, [u32; 2])> = Vec::new();
         for (path, lines) in &hits {
             let mut open: Option<([u32; 2], BTreeSet<usize>)> = None;
@@ -265,6 +276,7 @@ impl Repo {
         windows.sort_by(|a, b| (b.0, a.1, a.2).cmp(&(a.0, b.1, b.2)));
 
         let mut out = Vec::new();
+        let mut keyed = 0;
         // 파일마다 원문과 가린 글을 한 번만 만듦. 뺀 파일은 `None`
         let mut files: BTreeMap<&str, Option<(String, String)>> = BTreeMap::new();
         for (_, path, [start, end]) in windows {
@@ -273,6 +285,10 @@ impl Repo {
             }
             if !files.contains_key(path) {
                 let file = match session.file(at.as_str(), path) {
+                    Ok(Some(blob)) if has_private_key(&blob.content) => {
+                        keyed += 1;
+                        None
+                    }
                     Ok(blob) => blob.and_then(|b| masked_file(b.content, mask)),
                     Err(Error::OutputTooLarge) => None,
                     Err(e) => return Err(e),
@@ -300,7 +316,11 @@ impl Repo {
                 shown: shown[range].join("\n"),
             });
         }
-        Ok(out)
+        Ok(Lines {
+            snippets: out,
+            keyed,
+            common,
+        })
     }
 
     /// 설명에 `terms`가 든 커밋. 새것부터
@@ -350,9 +370,6 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
 
 /// 파일 전체의 원문과 가린 글
 fn masked_file(content: Vec<u8>, mask: Mask) -> Option<(String, String)> {
-    if has_private_key(&content) {
-        return None;
-    }
     let text = String::from_utf8(content).ok()?;
     let shown = mask(&text);
     (lines(&shown).count() == lines(&text).count()).then_some((text, shown))
@@ -361,7 +378,28 @@ fn masked_file(content: Vec<u8>, mask: Mask) -> Option<(String, String)> {
 /// 경로, 줄 번호, 그 줄에 든 낱말의 번호
 type Hits = BTreeMap<String, BTreeMap<u32, BTreeSet<usize>>>;
 
-fn hits(session: &Session, at: &CommitId, terms: &[String]) -> Result<Hits, Error> {
+/// 낱말을 한 번에 찾음. 출력이 상한을 넘으면 하나씩 찾아 넘는 낱말만 빼고 그 낱말을 알림
+fn hits(session: &Session, at: &CommitId, terms: &[String]) -> Result<(Hits, Vec<String>), Error> {
+    let mut hits = Hits::new();
+    let mut common = Vec::new();
+    match grep(session, at, terms) {
+        Ok(out) => add_hits(session, at, terms, 0..terms.len(), &out, &mut hits)?,
+        Err(Error::OutputTooLarge) => {
+            // 상한을 넘겨 끊은 호출은 읽은 것으로 세지 않아 남은 몫이 그대로임
+            for i in 0..terms.len() {
+                match grep(session, at, &terms[i..=i]) {
+                    Ok(out) => add_hits(session, at, terms, i..i + 1, &out, &mut hits)?,
+                    Err(Error::OutputTooLarge) => common.push(terms[i].clone()),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    Ok((hits, common))
+}
+
+fn grep(session: &Session, at: &CommitId, terms: &[String]) -> Result<Vec<u8>, Error> {
     let mut args = vec![
         "grep",
         "-n",
@@ -383,10 +421,21 @@ fn hits(session: &Session, at: &CommitId, terms: &[String]) -> Result<Hits, Erro
     if !matches!(out.status.code(), Some(0 | 1)) {
         return Err(Error::Git("git grep이 실패함".to_owned()));
     }
-    let lower: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
+    Ok(out.stdout)
+}
+
+/// `asked`는 이 출력을 낸 낱말의 번호
+fn add_hits(
+    session: &Session,
+    at: &CommitId,
+    terms: &[String],
+    asked: std::ops::Range<usize>,
+    out: &[u8],
+    hits: &mut Hits,
+) -> Result<(), Error> {
+    let lower: Vec<(usize, String)> = asked.map(|i| (i, terms[i].to_lowercase())).collect();
     let prefix = format!("{}:", at.as_str());
-    let mut hits = Hits::new();
-    for record in out.stdout.split(|b| *b == b'\n') {
+    for record in out.split(|b| *b == b'\n') {
         session.check_time()?;
         let mut fields = record.splitn(3, |b| *b == 0);
         let (Some(name), Some(line), Some(content)) = (fields.next(), fields.next(), fields.next())
@@ -406,16 +455,15 @@ fn hits(session: &Session, at: &CommitId, terms: &[String]) -> Result<Hits, Erro
         let content = String::from_utf8_lossy(content).to_lowercase();
         let found = lower
             .iter()
-            .enumerate()
             .filter(|(_, t)| content.contains(t.as_str()))
-            .map(|(i, _)| i);
+            .map(|(i, _)| *i);
         hits.entry(path.to_owned())
             .or_default()
             .entry(line)
             .or_default()
             .extend(found);
     }
-    Ok(hits)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -663,7 +711,7 @@ mod tests {
         let repo = Repo::open(d).unwrap();
         let at = head(&repo, d);
         let terms = ["needle".to_owned()];
-        let found = repo.find_lines(&at, &terms, 10, AS_IS).unwrap();
+        let found = repo.find_lines(&at, &terms, 10, AS_IS).unwrap().snippets;
         let paths: Vec<&str> = found.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(paths, ["ok.txt"]);
         assert_eq!(repo.find_messages(&at, &terms, 10, AS_IS).unwrap(), []);
@@ -687,7 +735,8 @@ mod tests {
         let at = head(&repo, d);
         let found = repo
             .find_lines(&at, &["needle".to_owned()], 10, AS_IS)
-            .unwrap();
+            .unwrap()
+            .snippets;
         let paths: Vec<&str> = found.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(paths, ["ok.txt"]);
     }
@@ -704,7 +753,10 @@ mod tests {
         let repo = Repo::open(d).unwrap();
         let at = head(&repo, d);
         let terms = ["needle".to_owned()];
-        assert_eq!(repo.find_lines(&at, &terms, 10, AS_IS).unwrap(), []);
+        assert_eq!(
+            repo.find_lines(&at, &terms, 10, AS_IS).unwrap().snippets,
+            []
+        );
         assert_eq!(repo.find_messages(&at, &terms, 10, AS_IS).unwrap(), []);
     }
 
@@ -723,14 +775,20 @@ mod tests {
         let repo = Repo::open(d).unwrap();
         let at = head(&repo, d);
         let terms = ["needle".to_owned()];
-        let found = repo.find_lines(&at, &terms, 10, &between_angles).unwrap();
+        let found = repo
+            .find_lines(&at, &terms, 10, &between_angles)
+            .unwrap()
+            .snippets;
         assert_eq!(found[0].lines, [11, 14]);
         assert!(found[0].text.starts_with("hidden\n>"), "{found:?}");
         assert_eq!(found[0].shown, "******\n>\n1\nneedle");
 
         // 줄 수가 달라지면 줄 번호를 믿을 수 없어 그 파일을 뺌
         let joins = |text: &str| text.replace("hidden\nhidden", "***");
-        assert_eq!(repo.find_lines(&at, &terms, 10, &joins).unwrap(), []);
+        assert_eq!(
+            repo.find_lines(&at, &terms, 10, &joins).unwrap().snippets,
+            []
+        );
     }
 
     /// 자르는 자리에 걸친 값도 설명 전체를 먼저 가려서 앞부분이 남지 않음
@@ -754,5 +812,28 @@ mod tests {
         let found = repo.find_messages(&at, &terms, 10, &whole).unwrap();
         assert_eq!(found[0].text.len(), 1000);
         assert!(!found[0].text.contains("secret"), "{}", found[0].text);
+    }
+
+    /// 흔한 낱말 하나 때문에 검색 전체가 끝나지 않음
+    #[test]
+    fn a_term_too_common_to_read_is_left_out_and_the_rest_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        std::fs::write(d.join("big.txt"), "common\n".repeat(1000)).unwrap();
+        std::fs::write(d.join("ok.txt"), "rare\n").unwrap();
+        git(d, &["add", "-A"]);
+        git(d, &["commit", "-q", "-m", "c"]);
+        let limits = Limits {
+            total_bytes: 4096,
+            ..Default::default()
+        };
+        let repo = Repo::open(d).unwrap().with_limits(limits);
+        let at = head(&repo, d);
+        let terms = ["common".to_owned(), "rare".to_owned()];
+        let found = repo.find_lines(&at, &terms, 10, AS_IS).unwrap();
+        let paths: Vec<&str> = found.snippets.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths, ["ok.txt"]);
+        assert_eq!(found.common, ["common"]);
     }
 }

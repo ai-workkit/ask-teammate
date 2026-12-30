@@ -270,6 +270,15 @@ pub(crate) struct Session<'a> {
 }
 
 impl Session<'_> {
+    /// 마감 시각은 같고 읽을 바이트는 새로 센 묶음
+    pub(crate) fn with_fresh_bytes(&self) -> Self {
+        Session {
+            repo: self.repo,
+            deadline: self.deadline,
+            left: Cell::new(self.repo.limits.total_bytes),
+        }
+    }
+
     pub(crate) fn limits(&self) -> Limits {
         self.repo.limits
     }
