@@ -14,7 +14,7 @@ use askt_evidence::{
 use askt_proto::{EvidenceKind, Status};
 use askt_redact::Redactor;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Write;
@@ -179,32 +179,84 @@ fn cost_line(spent: &Spent, cap: f64) -> String {
     }
 }
 
-/// 폴더마다 돌아가며 하나씩 놓음. 앞에서부터 잘라도 뒤의 폴더가 빠지지 않게 함
-fn spread(paths: Vec<String>, depth: usize) -> Vec<String> {
-    let mut groups: Vec<(Option<String>, Vec<String>)> = Vec::new();
-    for path in paths {
-        let mut parts = path.split('/').skip(depth);
-        let name = parts.next().unwrap_or_default();
-        // 폴더가 아닌 파일은 저마다 하나의 묶음
-        let folder = parts.next().map(|_| name.to_owned());
-        match groups.last_mut() {
-            Some((last, group)) if folder.is_some() && *last == folder => group.push(path),
-            _ => groups.push((folder, vec![path])),
+/// 경로 목록에서 폴더로 나눠 보는 깊이. 그 아래는 차례대로 둠
+const MAX_SPREAD_DEPTH: usize = 8;
+
+enum Entry<'a> {
+    File(&'a str),
+    Folder(VecDeque<Entry<'a>>),
+}
+
+/// 정렬된 경로를 폴더의 나무로 묶음. `at`은 경로에서 이미 지난 폴더의 길이
+fn tree<'a>(
+    paths: &'a [String],
+    at: usize,
+    depth: usize,
+    deadline: Instant,
+) -> Option<VecDeque<Entry<'a>>> {
+    let mut out = VecDeque::new();
+    let mut start = 0;
+    while start < paths.len() {
+        if out.len() % 1024 == 0 && Instant::now() >= deadline {
+            return None;
+        }
+        let path = &paths[start];
+        let folder = path[at..]
+            .find('/')
+            .filter(|_| depth < MAX_SPREAD_DEPTH)
+            .map(|end| &path[..at + end + 1]);
+        let Some(folder) = folder else {
+            out.push_back(Entry::File(path));
+            start += 1;
+            continue;
+        };
+        let length = paths[start..]
+            .iter()
+            .take_while(|p| p.starts_with(folder))
+            .count();
+        let inside = &paths[start..start + length];
+        out.push_back(Entry::Folder(tree(
+            inside,
+            folder.len(),
+            depth + 1,
+            deadline,
+        )?));
+        start += length;
+    }
+    Some(out)
+}
+
+/// 다음 경로 하나. 남은 것이 있는 폴더만 줄의 뒤에 다시 세움
+fn next<'a>(queue: &mut VecDeque<Entry<'a>>) -> Option<&'a str> {
+    match queue.pop_front()? {
+        Entry::File(path) => Some(path),
+        Entry::Folder(mut inside) => {
+            let path = next(&mut inside);
+            if !inside.is_empty() {
+                queue.push_back(Entry::Folder(inside));
+            }
+            path
         }
     }
-    let total = groups.iter().map(|(_, g)| g.len()).sum();
-    let mut queues: Vec<_> = groups
-        .into_iter()
-        .map(|(folder, group)| match folder {
-            Some(_) => spread(group, depth + 1).into_iter(),
-            None => group.into_iter(),
-        })
-        .collect();
-    let mut out = Vec::with_capacity(total);
-    while out.len() < total {
-        out.extend(queues.iter_mut().filter_map(Iterator::next));
+}
+
+/// 폴더마다 돌아가며 하나씩, `limit`바이트까지 뽑음. 앞에서부터 자를 때 뒤의 폴더가 빠지지
+/// 않게 함. 마감이 지나면 `None`
+fn spread(paths: &[String], limit: usize, deadline: Instant) -> Option<Vec<&str>> {
+    let mut queue = tree(paths, 0, 0, deadline)?;
+    let mut out = Vec::new();
+    let mut size = 0;
+    while let Some(path) = next(&mut queue) {
+        size = path.len().saturating_add(size);
+        if size > limit {
+            break;
+        }
+        if out.len() % 1024 == 0 && Instant::now() >= deadline {
+            return None;
+        }
+        out.push(path);
     }
-    out
+    Some(out)
 }
 
 /// AI가 낸 검색어와 질문의 이름. 너무 짧거나 긴 것, 줄바꿈이 든 것은 뺌
@@ -641,15 +693,12 @@ fn think(
         deadline,
     };
     let repo = judge.repo().map_err(git_failure)?;
-    let mut files = Vec::new();
-    let mut size = 0;
-    for path in spread(repo.files(target).map_err(git_failure)?, 0) {
-        size += path.len();
-        if size > MAX_FILE_LIST {
-            break;
-        }
-        files.push(mask(&path));
-    }
+    let paths = repo.files(target).map_err(git_failure)?;
+    let Some(chosen) = spread(&paths, MAX_FILE_LIST, deadline) else {
+        outcome.stopped = Some("시간 상한에 닿음".to_owned());
+        return Ok(outcome);
+    };
+    let files: Vec<String> = chosen.into_iter().map(mask).collect();
 
     let system = format!(
         "코드 저장소에서 질문의 답이 있을 곳을 찾을 검색어를 냄. 검색은 글자 그대로 하므로 \
@@ -803,4 +852,60 @@ fn check(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spread;
+    use std::time::{Duration, Instant};
+
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    fn sorted(mut paths: Vec<String>) -> Vec<String> {
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn every_folder_takes_its_turn_until_the_bytes_are_full() {
+        let paths = sorted(
+            ["a/1", "a/2", "a/3", "b/x/1", "b/y/1", "b/y/2", "c"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        let got = spread(&paths, usize::MAX, later()).unwrap();
+        assert_eq!(got, ["a/1", "b/x/1", "c", "a/2", "b/y/1", "a/3", "b/y/2"]);
+        assert_eq!(spread(&paths, 9, later()).unwrap(), ["a/1", "b/x/1", "c"]);
+    }
+
+    /// 폴더가 많고 한 폴더에 파일이 몰려도 크기에 비례함. 제곱이면 몇 분이 걸림
+    #[test]
+    fn many_folders_beside_one_crowded_folder_take_linear_time() {
+        let n = 100_000;
+        let mut paths: Vec<String> = (0..n).map(|i| format!("a/{i:06}")).collect();
+        paths.extend((0..n).map(|i| format!("d{i:06}/f")));
+        let paths = sorted(paths);
+        let start = Instant::now();
+        assert_eq!(spread(&paths, usize::MAX, later()).unwrap().len(), 2 * n);
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_very_deep_path_does_not_run_out_of_stack() {
+        let paths = vec![format!("{}f", "d/".repeat(100_000))];
+        let got = spread(&paths, usize::MAX, later()).unwrap();
+        assert_eq!(got, [paths[0].as_str()]);
+    }
+
+    #[test]
+    fn a_passed_deadline_ends_the_work() {
+        let paths = vec!["a".to_owned()];
+        assert_eq!(spread(&paths, usize::MAX, Instant::now()), None);
+    }
 }
