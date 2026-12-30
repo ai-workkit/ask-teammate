@@ -129,49 +129,60 @@ fn evidence_is_not_masked() {
 }
 
 /// 글이 여덟 배가 될 때 시간이 제곱으로 늘지 않음
-#[test]
-fn takes_time_in_proportion_to_size() {
+/// 크기에 비례하는 시간을 볼 조각
+const PARTS: &[&str] = &[
+    "password=abcdefgh1 ",
+    "-----BEGIN PRIVATE KEY----- ",
+    "x://a:",
+    "sk-",
+    "eyJaaaaaaaa.",
+    "token=",
+    "a \\\n",
+    "Cookie: a=b ",
+    "secretsecretsecret",
+    "mysql ",
+    "docker login ",
+    "redis-cli x ",
+    "digest ",
+    "\"name\":\"",
+    "name: x\n",
+    "login x ",
+    "-u a:",
+    "cookie: a=",
+    "password: ",
+    "비밀번호는 ",
+    "| password ",
+    "bearer ",
+    "a.b.",
+    "secret=a.",
+    "eyJaaaaaaaa.eyJaaaa.",
+    "://a:b,",
+    "github_pat_",
+    "tokens=1 ",
+    "A_TOKEN",
+    // 넘기는 꼴이 글자 그대로의 줄바꿈으로 길게 이어지는 모양
+    "API_KEY=${X}\\n",
+    "password=$X\\n",
+    "token=a.b().",
+    "cookie: a=${X}\\n",
+    "\\n",
+    "\\\\\\\\",
+    concat!("AKIA", "A1A1A1A1A1A1A1A1"),
+    "curl -b 'a=b; ",
+    "curl x -su a:",
+    "비밀번호 ",
+    "\"auth\": \"aaaaaaaa\" ",
+    "signing",
+    "db_pass=a1",
+    "a91f03c 커밋 ",
+    "password=a.b(",
+    "os.getenv(",
+];
+
+/// `PARTS`를 넷으로 나눈 한 몫. 시험 넷이 함께 돎
+fn takes_linear_time(share: usize) {
     let r = Redactor::new(["first-secret-line\nsecond-secret-line"]);
-    let token = format!("AKIA{}", "A1".repeat(8));
-    for part in [
-        "password=abcdefgh1 ",
-        "-----BEGIN PRIVATE KEY----- ",
-        "x://a:",
-        "sk-",
-        "eyJaaaaaaaa.",
-        "token=",
-        "a \\\n",
-        "Cookie: a=b ",
-        "secretsecretsecret",
-        "mysql ",
-        "docker login ",
-        "redis-cli x ",
-        "digest ",
-        "\"name\":\"",
-        "name: x\n",
-        "login x ",
-        "-u a:",
-        "cookie: a=",
-        "password: ",
-        "비밀번호는 ",
-        "| password ",
-        "bearer ",
-        "a.b.",
-        "secret=a.",
-        "eyJaaaaaaaa.eyJaaaa.",
-        "://a:b,",
-        "github_pat_",
-        "tokens=1 ",
-        "A_TOKEN",
-        // 넘기는 꼴이 글자 그대로의 줄바꿈으로 길게 이어지는 모양
-        "API_KEY=${X}\\n",
-        "password=$X\\n",
-        "token=a.b().",
-        "cookie: a=${X}\\n",
-        "\\n",
-        "\\\\\\\\",
-        token.as_str(),
-    ] {
+    for part in PARTS.iter().skip(share).step_by(4) {
         let time = |bytes: usize| -> Duration {
             let doc = part.repeat(bytes / part.len());
             let once = || {
@@ -188,4 +199,24 @@ fn takes_time_in_proportion_to_size() {
             "{part:?}: {small:?}에서 {large:?}로 늘어남"
         );
     }
+}
+
+#[test]
+fn takes_time_in_proportion_to_size_0() {
+    takes_linear_time(0);
+}
+
+#[test]
+fn takes_time_in_proportion_to_size_1() {
+    takes_linear_time(1);
+}
+
+#[test]
+fn takes_time_in_proportion_to_size_2() {
+    takes_linear_time(2);
+}
+
+#[test]
+fn takes_time_in_proportion_to_size_3() {
+    takes_linear_time(3);
 }

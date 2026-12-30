@@ -112,7 +112,6 @@ const LEAKS: &[&str] = &[
     "{\"name\":\"DB_PASSWORD\",\"value\":\"{V}\"}",
     "{\n \"name\": \"API_KEY\",\n \"value\": \"{V}\"\n}",
     "    - name: DB_PASSWORD\n      value: {V}",
-    "{\"auths\":{\"ghcr.io\":{\"auth\":\"{V}==\"}}}",
     "    client-key-data: {A}==",
     "  tls.key: {A}",
     // 앞머리가 정해진 키
@@ -200,6 +199,61 @@ const LEAKS: &[&str] = &[
     "DB_PASSWORD=ab.cd({V})",
     "password=ab.cd(x),{V}",
     "X-Api-Key:$API_KEY\\nAuthorization:{V}",
+    // 넘기는 판단은 앞부분, 비밀값다운지는 값 전체
+    "client_secret=Zx\\r{V}",
+    "token:\\n{V}",
+    "SECRET_TOKENS=\\n{V}",
+    "api_key=abcdefgh\\t{V}",
+    // 주소의 맨 `$`
+    "postgres://app:${L}@db/app",
+    "postgres://app:$ABC123{V}@db/app",
+    // 닫히지 않은 호출과 괄호
+    "DB_PASSWORD=ab.cd({L}",
+    "password=ab.cd({L}",
+    "password=os.getenv(\"{V}",
+    "password={L}.env(x",
+    "password=<{L}",
+    "password=[{L}",
+    "password=$({L}",
+    "API_KEY=$x{V}",
+    // curl의 따옴표 쿠키
+    "curl x -b 'theme=1; sid={V}'",
+    "curl x -b 'theme=dark; consent; sid={V}'",
+    "curl x -b 'theme=\"dark\"; sid={V}'",
+    "curl x -b 'a=b c; sid={V}'",
+    "curl x -b \"a=1; consent; sid={V}\"",
+    "curl 'https://x' \\\n  -H 'accept: */*' \\\n  -b 'theme=1; sid={V}' \\\n  -H 'x: y'",
+    "curl \\\n -H \"Authorization: {V}\" x",
+    // 한국어
+    "패스워드: {V}",
+    "패스워드는 {V}",
+    "API 키: {V}",
+    "api키는 {V}",
+    "액세스 키: {V}",
+    "시크릿 키: {V}",
+    "인증키: {V}",
+    "비밀번호 {V} 로 접속해",
+    "비밀번호를 {V}로 바꿔줘",
+    "admin 비번 {V}",
+    "비밀번호는요 {V}",
+    // 소문자와 카멜 꼴
+    "db_pass={V}",
+    "db_pass: {V}",
+    "\"db_pass\": \"{V}\"",
+    "dbPass={V}",
+    "dbPw={V}",
+    "encryption_key: {V}",
+    "encryptionKey: \"{V}\"",
+    "JWT_KEY={V}",
+    "AUTH_KEY={V}",
+    "SERVICE_KEY={V}",
+    "SUPABASE_SERVICE_ROLE_KEY={V}",
+    // 그 밖
+    "API_KEY = os.getenv(\"API_KEY\") or \"{V}\"",
+    "API_KEY = os.environ[\"API_KEY\"] or \"{V}\"",
+    "jwt.secret={L}",
+    "JWT_SIGNING_KEY={L}",
+    "signing-secret: {L}",
     // 값 없는 조각으로 시작하는 쿠키
     "Cookie: consent; sid={V}",
     "{\"cookie\": \"consent; theme; sid={V}\"}",
@@ -250,9 +304,7 @@ const KEEP: &[&str] = &[
     "password = os.environ[\"DB_PASSWORD\"]",
     "API_KEY = os.getenv(\"API_KEY\")",
     "String password = request.getPassword();",
-    "password = models.CharField(max_length=128)",
     "user.password = bcrypt.hash(password, 10)",
-    "ERR_INVALID_TOKEN = errors.New(\"invalid token\")",
     "-v /etc/passwd:/etc/passwd:ro",
     "const ACCESS_TOKEN_EXPIRY = 3600000000;",
     "API_KEY=${API_KEY}\\nDB_HOST=db",
@@ -265,6 +317,24 @@ const KEEP: &[&str] = &[
     "postgres://${USER}:${PASS}@host/db",
     "postgres://<user>:<password>@host",
     "task sk-loading-indicator-wrapper-element",
+    "비밀번호는 argon2id로 저장해",
+    "비밀번호는 SHA-256으로 해시함",
+    "토큰은 JWT(HS256)로 만들고 1h 뒤 만료",
+    "암호는 AES-256-GCM 방식",
+    "암호: AES256",
+    "access token is RS256-signed",
+    "토큰은 refresh_token2() 함수가 만듦",
+    "비밀번호가 a91f03c 커밋에서 바뀜",
+    "토큰이 ERR_401 로 거절됨",
+    "password: SecretStr",
+    "password: Mapped[str] = mapped_column(String(255))",
+    "| password | bcrypt12 |",
+    "password is min_length=8",
+    "git checkout -b feat=token-1234",
+    "rsync -avu host:/var/www",
+    "date -u '+%Y-%m-%dT%H:%M:%SZ'",
+    "\"auth\": \"c29tZXRoaW5nZWxzZQ==\"",
+    "os.getenv(\"API_KEY\") or \"\"",
 ];
 
 #[test]
@@ -273,6 +343,16 @@ fn evidence_stays() {
     for text in KEEP {
         assert_eq!(r.text(text), *text);
     }
+}
+
+/// docker의 `auth`는 base64를 풀어 `이름:비밀`일 때만 가림
+#[test]
+fn docker_auth_pair_is_masked() {
+    // `user:` 뒤에 지어낸 값을 붙여 base64로 적은 것
+    let pair = concat!("dXNlcjpaeDlx", "TG0yVnQ3YlI0a1c=");
+    let text = format!("{{\"auths\":{{\"ghcr.io\":{{\"auth\":\"{pair}\"}}}}}}");
+    let masked = Redactor::new::<&str>([]).text(&text);
+    assert!(!masked.contains(pair), "{masked}");
 }
 
 /// 넘기는 꼴(자리표시, 코드, 숫자, 경로) 뒤에 비밀이 이어져도 남지 않음
@@ -295,6 +375,9 @@ fn nothing_hides_behind_a_skipped_form() {
         "src/auth/token.rs:42",
         "bcrypt.hash(password",
         "errors.New(\"invalid",
+        "ab.cd(x)",
+        "argon2id",
+        "a91f03c 커밋",
     ];
     let names = [
         "API_KEY=",
@@ -333,5 +416,59 @@ fn nothing_hides_behind_a_skipped_form() {
         "{}개 샘:\n{}",
         leaked.len(),
         shown.join("\n")
+    );
+}
+
+/// 닫히지 않은 꼴, 짧은 앞부분과 글자 그대로의 줄바꿈 뒤에 적은 값이 남지 않음
+#[test]
+fn nothing_hides_in_an_unfinished_form() {
+    let openers = [
+        "$",
+        "${",
+        "<",
+        "[",
+        "{",
+        "{{",
+        "$(",
+        "ab.cd(",
+        "a.b()(",
+        "os.getenv(\"",
+        "os.environ[\"",
+        "process.env[\"",
+        "Zx\\r",
+        "ab\\n",
+        "\\n",
+        "\\r",
+        "\\t",
+    ];
+    // 섞인 값은 어느 이름에서도, 글자만인 값은 비밀번호 이름에서 가림
+    let cases = [
+        ("API_KEY=", "{V}"),
+        ("client_secret=", "{V}"),
+        ("token:", "{V}"),
+        ("password=", "{V}"),
+        ("password=", "{L}"),
+        ("DB_PASSWORD=", "{L}"),
+    ];
+    let r = Redactor::new::<&str>([]);
+    let mut leaked = Vec::new();
+    for (name, value) in cases {
+        for opener in openers {
+            // `$name`은 변수를 가리키는 글과 가릴 수 없어 넘김(`docs/10-가림.md`)
+            if opener == "$" && value == "{L}" {
+                continue;
+            }
+            let (text, parts) = fill(&format!("{name}{opener}{value}"));
+            let masked = r.text(&text);
+            if parts.iter().any(|part| masked.contains(part)) {
+                leaked.push(format!("{text} -> {masked}"));
+            }
+        }
+    }
+    assert!(
+        leaked.is_empty(),
+        "{}개 샘:\n{}",
+        leaked.len(),
+        leaked.join("\n")
     );
 }

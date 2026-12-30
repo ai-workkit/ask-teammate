@@ -74,7 +74,8 @@ impl Redactor {
                 found.map(|(at, form)| (at..at + form.len(), None))
             });
             let found = shapes::find(&joined.text).into_iter().chain(known);
-            spans.extend(found.map(|(range, kind)| (joined.original(range), kind)));
+            let found = found.map(|(range, kind)| (joined.original(range), kind));
+            spans.extend(shapes::around_markers(&out, found.collect()));
         }
         let out = shapes::replace(&out, spans);
         // 가린 자리 바로 뒤는 새 토큰의 시작일 수 있음(`AKIA…sk-…`). 한 번만 더 찾음
