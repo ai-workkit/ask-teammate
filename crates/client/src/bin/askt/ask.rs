@@ -742,12 +742,12 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
             Found::Commit(m) => {
                 let shown = found.shown();
                 let subject = shown.lines().next().unwrap_or_default();
-                let _ = writeln!(
-                    out,
-                    " [{number}] 커밋 {} \"{}\"",
-                    short(&m.commit),
+                let subject = if o.full {
+                    clean_whole(subject)
+                } else {
                     clean(subject)
-                );
+                };
+                let _ = writeln!(out, " [{number}] 커밋 {} \"{subject}\"", short(&m.commit));
                 if o.full {
                     for line in shown.lines().skip(1) {
                         let _ =

@@ -1730,6 +1730,24 @@ fn the_full_view_does_not_cut_a_long_line() {
     let (_, full, _) = f.run(&ai, &["--fetched", "--full", QUESTION]);
     assert!(full.contains("aaa\\u{1b}[2J끝말"), "{full}");
     assert!(!full.contains('\u{1b}'), "{full:?}");
+
+    // 커밋 근거의 긴 제목과 긴 본문 줄
+    let message = format!(
+        "zzneedle {}제목끝\n\n{}본문끝",
+        "b".repeat(300),
+        "c".repeat(300)
+    );
+    f.commit("src/a.ts", "export const A = 1;\n", &message);
+    for n in 1..=2 {
+        let _ = fs::remove_file(f.log().join(format!("prompt-{n}")));
+    }
+    let ai = f.ai(&[
+        &[init(), result(json!({ "terms": ["zzneedle"] }))],
+        &[init(), claims(&[("zzneedle 이야기", &[1])])],
+    ]);
+    let (_, full, _) = f.run(&ai, &["--fetched", "--full", "값?"]);
+    assert!(full.contains("bbb제목끝\""), "{full}");
+    assert!(full.contains("ccc본문끝"), "{full}");
 }
 
 #[test]
