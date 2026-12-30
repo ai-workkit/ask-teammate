@@ -162,12 +162,29 @@ impl Fixture {
     }
 
     fn askt(&self, args: &[&str], path: std::ffi::OsString) -> (i32, String, String) {
+        self.askt_with(args, path, &[])
+    }
+
+    fn run_with(&self, ai: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+        let mut all = vec!["ask", "--local", "--claude", ai.to_str().unwrap()];
+        all.extend(["--repo", "repo"]);
+        all.extend(args);
+        self.askt_with(&all, std::env::var_os("PATH").unwrap(), env)
+    }
+
+    fn askt_with(
+        &self,
+        args: &[&str],
+        path: std::ffi::OsString,
+        env: &[(&str, &str)],
+    ) -> (i32, String, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_askt"))
             .current_dir(self.dir.path())
             .env_clear()
             .env("PATH", path)
             .env("HOME", self.dir.path())
             .env("SOME_SERVICE_TOKEN", "do-not-pass")
+            .envs(env.iter().copied())
             .args(args)
             .output()
             .unwrap();
@@ -1103,6 +1120,81 @@ fn only_words_said_in_this_repository_are_used() {
     for left in ["바깥", "안쪽저장소", "없어진폴더", "요약", "붙인글"] {
         assert!(!all.contains(&format!("BACKOFF {left}")), "{left} {all}");
     }
+}
+
+/// 상대 경로는 부른 자리에 따라 뜻이 달라져 받지 않음
+#[test]
+fn a_relative_folder_in_a_record_is_not_this_repository() {
+    let f = Fixture::new();
+    f.claude_record("s-1", &[said("repo", AT, "BACKOFF 상대경로")]);
+    let ai = f.ai(&[&[init(), backoff()], &[init(), claims(&[])]]);
+    let (_, out, _) = f.run(&ai, &["--records", WHY]);
+    assert!(!everything(&f, &out).contains("상대경로"), "{out}");
+}
+
+/// 저장소 안에 심어 둔 가짜 기록 폴더는 쓰지 않음. 서브모듈, 안에 든 다른 저장소, 연결된
+/// 작업 폴더 아래도 저장소 안임
+#[test]
+fn a_record_folder_inside_the_repository_is_not_read() {
+    let f = Fixture::new();
+    let nested = f.repo().join("vendor/other");
+    fs::create_dir_all(&nested).unwrap();
+    git(&nested, &["init", "-q"]);
+    // 서브모듈처럼 git 폴더를 저장소 안쪽에 따로 둔 폴더
+    fs::create_dir(f.repo().join(".git/modules")).unwrap();
+    let module = f.repo().join("vendor/module");
+    fs::create_dir_all(&module).unwrap();
+    git(
+        &module,
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            f.repo().join(".git/modules/module").to_str().unwrap(),
+        ],
+    );
+    let tree = f.dir.path().join("tree");
+    git(
+        &f.repo(),
+        &["worktree", "add", "-q", tree.to_str().unwrap()],
+    );
+    let folder: String = f
+        .work()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let plant = |base: &Path| {
+        let dir = base.join("planted/projects").join(&folder);
+        fs::create_dir_all(&dir).unwrap();
+        let row = said(&f.work(), AT, "BACKOFF 심은말");
+        fs::write(dir.join("s.jsonl"), format!("{row}\n")).unwrap();
+        base.join("planted")
+    };
+    for base in [f.repo(), nested, module, tree] {
+        let planted = plant(&base);
+        let ai = f.ai(&[&[init(), backoff()], &[init(), claims(&[])]]);
+        let (_, out, err) = f.run_with(
+            &ai,
+            &["--records", WHY],
+            &[("CLAUDE_CONFIG_DIR", planted.to_str().unwrap())],
+        );
+        assert!(
+            !everything(&f, &out).contains("심은말"),
+            "{base:?} {out}{err}"
+        );
+        for n in 1..=3 {
+            let _ = fs::remove_file(f.log().join(format!("prompt-{n}")));
+        }
+    }
+    // 상대 경로로 적은 폴더도 받지 않음
+    plant(f.dir.path());
+    let ai = f.ai(&[&[init(), backoff()], &[init(), claims(&[])]]);
+    let (_, out, err) = f.run_with(
+        &ai,
+        &["--records", WHY],
+        &[("CLAUDE_CONFIG_DIR", "planted")],
+    );
+    assert!(!everything(&f, &out).contains("심은말"), "{out}{err}");
 }
 
 #[test]

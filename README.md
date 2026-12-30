@@ -63,7 +63,7 @@ git -C ../shop fetch origin && askt verify --repo ../shop --fetched list.json
 
 ## askt ask --local
 
-질문에 이 저장소의 근거로 답함. git 2.45 이상과 로그인한 Claude Code가 필요함. 동료의 기록은 아직 보지 않음.
+질문에 이 저장소의 근거로 답함. git 2.45 이상과 로그인한 Claude Code가 필요함. 동료의 기록은 아직 보지 않음. 내 대화 기록은 `--records`를 줄 때만 봄.
 
 ```bash
 git -C ../shop fetch origin && askt ask --local --repo ../shop --fetched "결제 재시도는 몇 번까지야?"
@@ -86,6 +86,8 @@ origin/main dd3ea033c71d 기준
 AI가 쓴 답이며 사람이 확인하지 않음
 비용 $0.0083 (상한 $0.20), 4.2초
 ```
+
+`--records`를 주면 저장소로 답하지 못하거나 까닭을 물을 때, 이 저장소에서 한 내 Claude Code와 Codex 대화도 찾음. 사람과 AI의 글을 가린 뒤 조각만 AI에게 보냄. 기록에서 온 문장은 언제 한 말인지 적고 「확인 못 함」으로 냄. 읽는 범위와 한계는 [기술 설계](docs/05-기술-설계.md#내-기록-잇기--records)에 있음
 
 | 종료 코드 | 뜻 |
 |---|---|

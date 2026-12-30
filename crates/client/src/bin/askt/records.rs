@@ -48,15 +48,19 @@ pub struct Folders {
 impl Folders {
     /// 두 도구가 쓰는 자리. 저장소 안을 가리키면 쓰지 않음. 저장소가 지어 둔 것일 수 있음
     pub fn from_env(repo: &Repo) -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let folder = |variable: &str, default: &str, inside: &str| {
+        // 상대 경로는 부른 자리에 따라 뜻이 달라져 받지 않음
+        let absolute = |variable: &str| {
             std::env::var_os(variable)
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
+        };
+        let home = absolute("HOME").filter(|h| h.is_absolute());
+        let folder = |variable: &str, default: &str, inside: &str| {
+            absolute(variable)
                 .or_else(|| Some(home.as_ref()?.join(default)))
                 .map(|dir| dir.join(inside))
+                .filter(|dir| repo.is_apart(dir))
                 .and_then(|dir| dir.canonicalize().ok())
-                .filter(|dir| !repo.owns(dir))
         };
         Self {
             claude: folder("CLAUDE_CONFIG_DIR", ".claude", "projects"),
