@@ -11,6 +11,7 @@ mod shapes;
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 /// 아는 비밀값 자리에 넣는 글
 const REDACTED: &str = "***";
@@ -59,29 +60,102 @@ impl Redactor {
     /// 아는 값을 먼저 바꾸고 모양을 찾음. 모양을 먼저 바꾸면 값의 일부만 가려져 나머지를
     /// 찾지 못함
     pub fn text(&self, s: &str) -> String {
-        let mut out = s.to_string();
+        self.masked(s).text
+    }
+
+    /// [`Redactor::text`]와 같되 줄 수를 지킴. 가린 자리에 든 줄바꿈은 그 표시 뒤에 남김.
+    /// 줄바꿈을 빼면 `text`의 결과와 같음. 줄 번호로 글을 가리키는 쪽에서 씀
+    pub fn text_keeping_lines(&self, s: &str) -> String {
+        self.masked(s).with_lines()
+    }
+
+    fn masked(&self, s: &str) -> Masked {
+        let mut out = Masked {
+            text: s.to_string(),
+            lost: Vec::new(),
+        };
         for form in &self.forms {
-            out = out.replace(form.as_str(), REDACTED);
+            let found = out.text.match_indices(form.as_str());
+            let edits: Vec<_> = found
+                .map(|(at, found)| (at..at + found.len(), REDACTED.to_string()))
+                .collect();
+            out.apply(edits);
         }
         if !self.shapes {
             return out;
         }
         // 이미 가린 글을 다시 가려도 표시가 깨지지 않게 맞춤
-        let mut spans = shapes::around_markers(&out, shapes::find(&out));
+        let text = &out.text;
+        let mut spans = shapes::around_markers(text, shapes::find(text));
         // 셸의 줄 잇기(`\` 다음 줄바꿈)로 나뉜 값은 이은 글에서 찾음
-        if let Some(joined) = Joined::new(&out) {
+        if let Some(joined) = Joined::new(text) {
             let known = self.forms.iter().flat_map(|form| {
                 let found = joined.text.match_indices(form.as_str());
                 found.map(|(at, form)| (at..at + form.len(), None))
             });
             let found = shapes::find(&joined.text).into_iter().chain(known);
             let found = found.map(|(range, kind)| (joined.original(range), kind));
-            spans.extend(shapes::around_markers(&out, found.collect()));
+            spans.extend(shapes::around_markers(text, found.collect()));
         }
-        let out = shapes::replace(&out, spans);
+        out.apply(shapes::edits(spans));
         // 가린 자리 바로 뒤는 새 토큰의 시작일 수 있음(`AKIA…sk-…`). 한 번만 더 찾음
-        let spans = shapes::around_markers(&out, shapes::find(&out));
-        shapes::replace(&out, spans)
+        let text = &out.text;
+        let spans = shapes::around_markers(text, shapes::find(text));
+        out.apply(shapes::edits(spans));
+        out
+    }
+}
+
+/// 가린 글과, 가리면서 사라진 줄바꿈의 자리
+struct Masked {
+    text: String,
+    /// (`text`의 자리, 그 앞에서 사라진 줄바꿈 수). 자리 순
+    lost: Vec<(usize, usize)>,
+}
+
+impl Masked {
+    /// `edits`는 겹치지 않고 앞에서부터인 (바꿀 자리, 넣을 글). 넣을 글에는 줄바꿈이 없음
+    fn apply(&mut self, edits: Vec<(Range<usize>, String)>) {
+        if edits.is_empty() {
+            return;
+        }
+        let mut text = String::with_capacity(self.text.len());
+        let mut lost = Vec::with_capacity(self.lost.len() + edits.len());
+        let mut before = std::mem::take(&mut self.lost).into_iter().peekable();
+        let mut at = 0;
+        for (range, new) in edits {
+            // 바꾸는 자리 앞의 것은 밀린 만큼만 옮김
+            while let Some((p, n)) = before.next_if(|(p, _)| *p <= range.start) {
+                lost.push((text.len() + (p - at), n));
+            }
+            text.push_str(&self.text[at..range.start]);
+            text.push_str(&new);
+            // 바꾸는 자리 안의 것은 넣은 글 뒤로 옮김
+            let mut inside = self.text[range.clone()].matches('\n').count();
+            while let Some((_, n)) = before.next_if(|(p, _)| *p < range.end) {
+                inside += n;
+            }
+            if inside > 0 {
+                lost.push((text.len(), inside));
+            }
+            at = range.end;
+        }
+        lost.extend(before.map(|(p, n)| (text.len() + (p - at), n)));
+        text.push_str(&self.text[at..]);
+        self.text = text;
+        self.lost = lost;
+    }
+
+    fn with_lines(self) -> String {
+        let mut out = String::with_capacity(self.text.len());
+        let mut at = 0;
+        for (p, n) in self.lost {
+            out.push_str(&self.text[at..p]);
+            out.extend(std::iter::repeat_n('\n', n));
+            at = p;
+        }
+        out.push_str(&self.text[at..]);
+        out
     }
 }
 
@@ -112,7 +186,7 @@ impl Joined {
         Some(Joined { text, pieces })
     }
 
-    fn original(&self, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    fn original(&self, range: Range<usize>) -> Range<usize> {
         let back = |at: usize| {
             // 빈 조각이 같은 자리에 있으면 뒤의 것
             let i = self.pieces.partition_point(|(joined, _)| *joined <= at);

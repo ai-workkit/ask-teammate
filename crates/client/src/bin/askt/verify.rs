@@ -25,7 +25,7 @@ const FRESH: u8 = 0;
 /// 낡았거나 틀린 근거가 있음
 const STALE: u8 = 1;
 /// 판단하지 못한 것이 있음
-const UNDECIDED: u8 = 2;
+pub(super) const UNDECIDED: u8 = 2;
 /// 명령이나 입력이 잘못됨
 pub const INVALID: u8 = 3;
 
@@ -41,7 +41,8 @@ const TOTAL_SECONDS: u64 = 120;
 const SHOWN_CHARS: usize = 200;
 const SHOWN_RELATED: usize = 5;
 
-const MEANING: &str = "「근거 그대로」는 근거가 낡지 않았다는 뜻. 문장이 맞는지는 보지 않음";
+pub(super) const MEANING: &str =
+    "「근거 그대로」는 근거가 낡지 않았다는 뜻. 문장이 맞는지는 보지 않음";
 
 const USAGE: &str =
     "사용법: askt verify [--repo <폴더>] [--fetched] [--json] [--time-limit <초>] [<파일>|-]
@@ -80,22 +81,22 @@ struct InClaim {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InEvidence {
-    id: String,
-    kind: EvidenceKind,
-    commit: Option<String>,
-    path: Option<String>,
-    lines: Option<[u32; 2]>,
-    text: Option<String>,
-    command: Option<String>,
-    exit_code: Option<i32>,
+pub(super) struct InEvidence {
+    pub(super) id: String,
+    pub(super) kind: EvidenceKind,
+    pub(super) commit: Option<String>,
+    pub(super) path: Option<String>,
+    pub(super) lines: Option<[u32; 2]>,
+    pub(super) text: Option<String>,
+    pub(super) command: Option<String>,
+    pub(super) exit_code: Option<i32>,
     /// 앞서 낸 판정은 받고 버림. 늘 다시 판정함
     #[serde(default, rename = "state")]
-    _state: Option<IgnoredAny>,
+    pub(super) _state: Option<IgnoredAny>,
     #[serde(default, rename = "moved_to")]
-    _moved_to: Option<IgnoredAny>,
+    pub(super) _moved_to: Option<IgnoredAny>,
     #[serde(default, rename = "changed_by")]
-    _changed_by: Option<IgnoredAny>,
+    pub(super) _changed_by: Option<IgnoredAny>,
 }
 
 struct Options {
@@ -106,12 +107,12 @@ struct Options {
     time_limit: Duration,
 }
 
-struct Failure {
-    code: u8,
-    message: String,
+pub(super) struct Failure {
+    pub(super) code: u8,
+    pub(super) message: String,
 }
 
-fn invalid(message: impl Into<String>) -> Failure {
+pub(super) fn invalid(message: impl Into<String>) -> Failure {
     Failure {
         code: INVALID,
         message: message.into(),
@@ -119,7 +120,7 @@ fn invalid(message: impl Into<String>) -> Failure {
 }
 
 /// 저장소를 가리킨 것이 틀렸으면 입력 잘못, 나머지는 판단하지 못한 것
-fn git_failure(e: Error) -> Failure {
+pub(super) fn git_failure(e: Error) -> Failure {
     Failure {
         code: match e {
             Error::NotARepository(_) => INVALID,
@@ -256,7 +257,7 @@ fn claims_of(input: &mut Input) -> Result<Vec<InClaim>, Failure> {
     Ok(claims)
 }
 
-enum Checked {
+pub(super) enum Checked {
     Code(CodeRef, CodeCheck),
     Commit(CommitCheck),
     Test(TestCheck),
@@ -265,7 +266,7 @@ enum Checked {
 }
 
 impl Checked {
-    fn support(&self) -> Support<'_> {
+    pub(super) fn support(&self) -> Support<'_> {
         match self {
             Self::Code(_, c) => Support::Code(c),
             Self::Commit(c) => Support::Commit(c),
@@ -275,14 +276,14 @@ impl Checked {
     }
 }
 
-struct Judge {
-    dir: PathBuf,
-    deadline: Instant,
+pub(super) struct Judge {
+    pub(super) dir: PathBuf,
+    pub(super) deadline: Instant,
 }
 
 impl Judge {
     /// 남은 시간 안에서만 일하는 저장소
-    fn repo(&self) -> Result<Repo, Error> {
+    pub(super) fn repo(&self) -> Result<Repo, Error> {
         let mut limits = Limits::default();
         limits.time = limits
             .time
@@ -290,7 +291,11 @@ impl Judge {
         Ok(Repo::open(&self.dir)?.with_limits(limits))
     }
 
-    fn check(&self, target: &askt_evidence::CommitId, e: &InEvidence) -> Result<Checked, Failure> {
+    pub(super) fn check(
+        &self,
+        target: &askt_evidence::CommitId,
+        e: &InEvidence,
+    ) -> Result<Checked, Failure> {
         let need = |what: &str| invalid(format!("근거 {}에 {what} 항목이 필요함", e.id));
         let commit = || e.commit.clone().ok_or_else(|| need("commit"));
         let repo = self.repo().map_err(git_failure)?;
@@ -348,7 +353,7 @@ fn is_wrong(r: Unverifiable) -> bool {
 }
 
 /// 낸 결과의 근거 하나와, 낡았거나 틀렸는지
-fn report(e: &InEvidence, checked: &Checked) -> (Evidence, bool) {
+pub(super) fn report(e: &InEvidence, checked: &Checked) -> (Evidence, bool) {
     let mut extra = Extra::new();
     let mut moved_to = None;
     let mut changed_by = Vec::new();
@@ -526,7 +531,7 @@ fn verify(o: &Options) -> Result<(u8, String), Failure> {
 }
 
 /// 터미널을 움직이거나 글의 차례를 속이거나 보이지 않는 글자
-fn is_unsafe(c: char) -> bool {
+pub(super) fn is_unsafe(c: char) -> bool {
     c.is_control()
         || matches!(c,
             '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
@@ -535,7 +540,7 @@ fn is_unsafe(c: char) -> bool {
 }
 
 /// 화면에 낼 글 한 조각. 줄바꿈도 바꿔 한 줄에 둠
-fn clean(s: &str) -> String {
+pub(super) fn clean(s: &str) -> String {
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
         if i == SHOWN_CHARS {
@@ -567,7 +572,7 @@ fn escape_json(json: &str) -> String {
     out
 }
 
-fn label(status: &Status) -> &'static str {
+pub(super) fn label(status: &Status) -> &'static str {
     match status {
         Status::Confirmed => "근거 그대로",
         Status::Changed => "근거 바뀜",
@@ -576,7 +581,7 @@ fn label(status: &Status) -> &'static str {
     }
 }
 
-fn short(hash: &str) -> String {
+pub(super) fn short(hash: &str) -> String {
     clean(hash.get(..12).unwrap_or(hash))
 }
 

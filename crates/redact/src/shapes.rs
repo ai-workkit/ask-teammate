@@ -898,8 +898,8 @@ pub(crate) fn around_markers(text: &str, spans: Vec<Span>) -> Vec<Span> {
         .collect()
 }
 
-/// 겹치는 구간은 합치고 앞선 것의 종류를 남김
-pub(crate) fn replace(text: &str, mut spans: Vec<Span>) -> String {
+/// 겹치는 구간은 합치고 앞선 것의 종류를 남김. 바꿀 자리와 넣을 글을 앞에서부터 돌려줌
+pub(crate) fn edits(mut spans: Vec<Span>) -> Vec<(Range<usize>, String)> {
     spans.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
     let mut merged: Vec<Span> = Vec::with_capacity(spans.len());
     for (range, kind) in spans {
@@ -908,20 +908,11 @@ pub(crate) fn replace(text: &str, mut spans: Vec<Span>) -> String {
             _ => merged.push((range, kind)),
         }
     }
-    let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    for (range, kind) in merged {
-        out.push_str(&text[at..range.start]);
-        match kind {
-            Some(kind) => {
-                out.push_str("[가림:");
-                out.push_str(kind);
-                out.push(']');
-            }
-            None => out.push_str(crate::REDACTED),
-        }
-        at = range.end;
-    }
-    out.push_str(&text[at..]);
-    out
+    merged
+        .into_iter()
+        .map(|(range, kind)| match kind {
+            Some(kind) => (range, format!("[가림:{kind}]")),
+            None => (range, crate::REDACTED.to_owned()),
+        })
+        .collect()
 }
