@@ -1,6 +1,6 @@
 //! 전자우편과 전화번호. 주소와 번호는 지어낸 것
 
-use std::time::{Duration, Instant};
+mod common;
 
 use askt_redact::Redactor;
 
@@ -189,7 +189,7 @@ const KEEP: &[&str] = &[
     "src/a.rs:120-135 L10-L20 120:135",
     "550e8400-e29b-0101-2345-446655440000",
     "@@ -10,7 +10,8 @@ +1234 -5678",
-    "1735530000 1010234567890 0212345678",
+    "1735530000 10102345678900 0212345678",
     "02-2026-1231-1 100-2345-6789",
 ];
 
@@ -235,21 +235,185 @@ fn takes_time_in_proportion_to_size() {
         "010-2345-6789/",
         "a%40",
         "+1.1",
+        concat!("900101", "-"),
+        concat!("900101", "-1234567 "),
+        concat!("900101", "1"),
     ] {
-        let time = |bytes: usize| {
-            let doc = part.repeat(bytes / part.len());
-            let once = || {
-                let start = Instant::now();
-                std::hint::black_box(r.text(&doc));
-                start.elapsed()
-            };
-            (0..3).map(|_| once()).min().unwrap_or_default()
-        };
-        let (small, large) = (time(10_000), time(80_000));
-        // 선형이면 8배, 제곱이면 64배
-        assert!(
-            large < small * 24 + Duration::from_millis(50),
-            "{part:?}: {small:?}에서 {large:?}로 늘어남"
-        );
+        common::assert_linear(&r, part);
+    }
+}
+
+/// 진짜로 보일 수 있는 번호를 적지 않으려고 조각을 이어 만듦
+#[test]
+fn resident_ids() {
+    let r = Redactor::new::<&str>([]);
+    let id = |parts: &[&str]| parts.concat();
+    let birth = id(&["90", "01", "01"]);
+    let tail = id(&["1", "234", "567"]);
+    let stars = id(&["2", "******"]);
+    let mark = "[가림:resident-id]";
+    for (text, expected) in [
+        (format!("{birth}-{tail}"), mark.to_owned()),
+        (format!("{birth} - {tail}"), mark.to_owned()),
+        (format!("{birth}–{tail}"), mark.to_owned()),
+        (format!("{birth}{tail}"), mark.to_owned()),
+        (format!("{birth}-{stars}"), mark.to_owned()),
+        (format!("{birth}{stars}"), mark.to_owned()),
+        (
+            format!("번호는 {birth}-{tail}입니다"),
+            format!("번호는 {mark}입니다"),
+        ),
+        (format!("id={birth}{tail},"), format!("id={mark},")),
+        (format!("-{birth}-{tail}"), format!("-{mark}")),
+        (
+            format!("{birth}-{tail}/{birth}-{stars}"),
+            format!("{mark}/{mark}"),
+        ),
+        (id(&["00", "02", "29", "-8", "000000"]), mark.to_owned()),
+        // 2017~2033년 밀리초 시각과 겹치는 앞자리는 번호라고 적었을 때
+        (
+            id(&["주민번호 ", "18", "0101", "3", "000000"]),
+            format!("주민번호 {mark}"),
+        ),
+        (id(&["18", "0101", "-3", "000000"]), mark.to_owned()),
+    ] {
+        let masked = r.text(&text);
+        assert_eq!(masked, expected, "{text}");
+        assert_eq!(r.text(&masked), masked, "{text}");
+    }
+    for text in [
+        // 밀리초 시각, 주문 번호, ISBN, 날짜와 시각을 이은 번호
+        id(&["created_at=", "18", "0105", "1234567"]),
+        id(&["17", "0101", "3000000"]),
+        id(&["order ", "20261230", "00123"]),
+        "ISBN 9788968481475, 978-89-6848-147-5".to_owned(),
+        "20261230-191245 202612301912 20261230191245123".to_owned(),
+        // 해시와 긴 수의 일부, 소수
+        id(&["a3f", &birth, &tail]),
+        id(&[&birth, &tail, "9"]),
+        id(&["9", &birth, "-", &tail]),
+        id(&["0.", &birth, &tail]),
+        // 없는 날짜, 첫 자리가 0이나 9
+        id(&["90", "02", "30", "-", &tail]),
+        id(&["90", "13", "01", "-", &tail]),
+        id(&[&birth, "-9", "234567"]),
+        id(&[&birth, "-0", "234567"]),
+    ] {
+        assert_eq!(r.text(&text), text);
+    }
+}
+
+/// 번호 조각: 생년월일 여섯 자리와 일곱 자리
+fn birth_and_tail() -> (String, String) {
+    (["90", "01", "01"].concat(), ["1", "234", "567"].concat())
+}
+
+fn assert_masked(cases: &[(String, String)]) {
+    let r = Redactor::new::<&str>([]);
+    for (text, expected) in cases {
+        let masked = r.text(text);
+        assert_eq!(&masked, expected, "{text}");
+        assert_eq!(&r.text(&masked), expected, "{text}");
+    }
+}
+
+#[test]
+fn resident_id_split_by_one_space() {
+    let (birth, tail) = birth_and_tail();
+    let mark = "[가림:resident-id]";
+    assert_masked(&[
+        (format!("{birth} {tail}"), mark.to_owned()),
+        (
+            format!("주민번호 {birth} {tail}"),
+            format!("주민번호 {mark}"),
+        ),
+        (format!("{birth} 1******"), mark.to_owned()),
+    ]);
+}
+
+#[test]
+fn resident_id_hidden_tail() {
+    let (birth, _) = birth_and_tail();
+    let mark = "[가림:resident-id]";
+    let mut cases = Vec::new();
+    for hide in ["*", "＊", "●", "○", "•", "x", "X", "#"] {
+        cases.push((format!("{birth}-1{}", hide.repeat(6)), mark.to_owned()));
+        cases.push((format!("{birth}-{}", hide.repeat(7)), mark.to_owned()));
+    }
+    assert_masked(&cases);
+}
+
+/// 붙여 쓴 13자리의 예외는 `17`, `18`뿐
+#[test]
+fn resident_id_plain_exception_is_narrow() {
+    let tail = ["3", "234", "567"].concat();
+    let mark = "[가림:resident-id]";
+    let mut cases = Vec::new();
+    for year in ["15", "16", "19"] {
+        cases.push((format!("{year}{}{tail}", "0315"), mark.to_owned()));
+    }
+    for year in ["17", "18"] {
+        let plain = format!("{year}{}{tail}", "0315");
+        cases.push((plain.clone(), plain));
+    }
+    assert_masked(&cases);
+}
+
+#[test]
+fn resident_id_labels() {
+    let plain = ["17", "0315", "3", "234567"].concat();
+    let mark = "[가림:resident-id]";
+    let cases: Vec<(String, String)> = [
+        "residentNumber=",
+        "\"residentRegistrationNumber\":\"",
+        "resident_no=",
+        "residentId: ",
+        "jumin=",
+        "juminNo ",
+        "외국인번호 ",
+        "외국인 번호: ",
+        "foreignerNumber=",
+    ]
+    .iter()
+    .map(|label| (format!("{label}{plain}"), format!("{label}{mark}")))
+    .collect();
+    assert_masked(&cases);
+    // 미국의 번호 이름은 이름표로 치지 않음
+    let other = format!("ssn={plain}");
+    assert_masked(&[(other.clone(), other)]);
+}
+
+/// 문서 도구가 붙임표 자리에 넣는 빼기 기호(U+2212)
+#[test]
+fn minus_sign_splits_numbers() {
+    let (birth, tail) = birth_and_tail();
+    assert_masked(&[
+        (
+            format!("{birth}\u{2212}{tail}"),
+            "[가림:resident-id]".to_owned(),
+        ),
+        (
+            format!("{birth} \u{2212} {tail}"),
+            "[가림:resident-id]".to_owned(),
+        ),
+        (
+            "010\u{2212}2345\u{2212}6789".to_owned(),
+            "[가림:phone]".to_owned(),
+        ),
+        (
+            "+82 10\u{2212}2345\u{2212}6789".to_owned(),
+            "[가림:phone]".to_owned(),
+        ),
+    ]);
+    // 수식의 뺄셈은 남음
+    for text in [
+        "y = 1000 \u{2212} 234 \u{2212} 5678",
+        "f(x) = x^2 \u{2212} 4x \u{2212} 12",
+        "합계 1234567 \u{2212} 234567 = 1000000",
+        "v = 2026 \u{2212} 1990, d = +1 \u{2212} 2",
+        "-3.5 \u{2212} 0.25",
+    ] {
+        let same = text.to_owned();
+        assert_masked(&[(same.clone(), same)]);
     }
 }

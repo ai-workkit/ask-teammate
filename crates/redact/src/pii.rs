@@ -1,4 +1,4 @@
-//! 모양이 정해진 개인 정보: 전자우편, 전화번호(`docs/06`의 범위)
+//! 모양이 정해진 개인 정보: 전자우편, 전화번호(`docs/06`의 범위), 주민등록번호, 외국인등록번호
 
 use std::sync::LazyLock;
 
@@ -10,8 +10,8 @@ static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?P<local>[A-Za-z0-9._%+-]+)(?:@|%40)(?P<domain>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24})")
 });
 
-/// 붙임표와 긴 줄표
-const DASH: &str = "[-‐‑‒–—―－]";
+/// 붙임표, 긴 줄표, 빼기 기호(U+2212)
+const DASH: &str = "[-‐‑‒–—―－\u{2212}]";
 
 /// 모양이 정해진 번호: 휴대전화, 지역 번호, 070·080·050x
 static FIXED: LazyLock<Regex> = LazyLock::new(|| {
@@ -44,6 +44,15 @@ static DATE_OR_IP: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
+/// 주민등록번호, 외국인등록번호: 생년월일 여섯 자리와 1~8로 시작하는 일곱 자리. 사이는 붙임표나
+/// 빈칸 하나. 뒤를 가린 것(첫 자리만 남기거나 모두 가림)도 생년월일이 남음. 길이가 정해져 있음
+static RESIDENT: LazyLock<Regex> = LazyLock::new(|| {
+    let hide = "[*＊●○•xX#]";
+    re(&format!(
+        r"(?P<birth>[0-9]{{6}})(?P<cut> ?{DASH} ?| )?(?:[1-8](?:[0-9]{{6}}|{hide}{{6}})|{hide}{{7}})"
+    ))
+});
+
 pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
     for found in EMAIL.captures_iter(text) {
         let (Some(all), Some(local), Some(domain)) =
@@ -55,6 +64,13 @@ pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
             spans.push((all.range(), Some("email")));
         }
     }
+    scan(text, &RESIDENT, |start, end| {
+        let stands = resident(text, start, end);
+        if stands {
+            spans.push((start..end, Some("resident-id")));
+        }
+        stands
+    });
     // 국제 표기가 끝난 자리. 차례로 담겨 있음
     let mut abroad = Vec::new();
     for found in ABROAD.find_iter(text) {
@@ -66,7 +82,7 @@ pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
         }
     }
     let mut last = None;
-    phones(text, &FIXED, |start, end| {
+    scan(text, &FIXED, |start, end| {
         let listed = last == Some(start.wrapping_sub(1))
             || abroad.binary_search(&start.wrapping_sub(1)).is_ok();
         let stands = stands_alone(text, start, end, listed);
@@ -76,6 +92,60 @@ pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
         }
         stands
     });
+}
+
+/// 날짜가 맞고, 다른 수의 일부가 아님. 검증 번호는 2020년 10월 뒤의 발급분에 맞지 않아 보지 않음
+fn resident(text: &str, start: usize, end: usize) -> bool {
+    let number = &text[start..end];
+    let two = |at: usize| number[at..at + 2].parse::<u8>().unwrap_or_default();
+    let last = match two(2) {
+        2 => 29,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return false,
+    };
+    if !(1..=last).contains(&two(4)) {
+        return false;
+    }
+    let before = text[..start].chars().next_back();
+    let mut after = text[end..].chars();
+    let next = after.next();
+    // 붙임표 없이 적은 것은 낱말, 수, 소수의 일부가 아닐 때만
+    let plain = number.bytes().all(|b| b.is_ascii_digit());
+    if plain {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let decimal = before == Some('.')
+            && text[..start - 1].ends_with(|c: char| c.is_ascii_digit())
+            || next == Some('.') && after.next().is_some_and(|c| c.is_ascii_digit());
+        if before.is_some_and(word) || next.is_some_and(word) || decimal {
+            return false;
+        }
+        // `17`(2023~2024년), `18`(2027년 1~6월)의 밀리초 시각. 번호라고 적혀 있으면 가림
+        return !matches!(&number[..2], "17" | "18") || labelled(text, start);
+    }
+    !before.is_some_and(|c| c.is_ascii_digit()) && !next.is_some_and(|c| c.is_ascii_digit())
+}
+
+/// 바로 앞에 주민등록번호나 외국인등록번호라고 적음
+fn labelled(text: &str, at: usize) -> bool {
+    let mut from = at.saturating_sub(40);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    let head = text[from..at].to_ascii_lowercase();
+    [
+        "주민",
+        "외국인등록",
+        "외국인 등록",
+        "외국인번호",
+        "외국인 번호",
+        "rrn",
+        "resident",
+        "jumin",
+        "foreigner",
+    ]
+    .iter()
+    .any(|word| head.contains(word))
 }
 
 /// 국제 번호는 숫자가 9개 이상. 점으로만 끊은 것은 소수와 가리려고 점이 셋 이상
@@ -102,7 +172,7 @@ fn glued_before(text: &str, start: usize) -> bool {
 
 /// 맞는 자리를 차례로 봄. 받지 않은 자리는 통째로 넘기지 않고 바로 뒤에서 다시 찾음.
 /// 번호의 길이에 끝이 있어 글 길이에 비례함
-fn phones(text: &str, pattern: &Regex, mut take: impl FnMut(usize, usize) -> bool) {
+fn scan(text: &str, pattern: &Regex, mut take: impl FnMut(usize, usize) -> bool) {
     let mut from = 0;
     while let Some(found) = pattern.find_at(text, from) {
         from = if take(found.start(), found.end()) {

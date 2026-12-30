@@ -1,6 +1,6 @@
 //! 사람과 AI의 글, 명령, 경로에서 가릴 것과 남길 것.
 
-use std::time::{Duration, Instant};
+mod common;
 
 use askt_redact::Redactor;
 
@@ -197,21 +197,7 @@ const PARTS: &[&str] = &[
 fn takes_linear_time(share: usize) {
     let r = Redactor::new(["first-secret-line\nsecond-secret-line"]);
     for part in PARTS.iter().skip(share).step_by(4) {
-        let time = |bytes: usize| -> Duration {
-            let doc = part.repeat(bytes / part.len());
-            let once = || {
-                let start = Instant::now();
-                std::hint::black_box(r.text(&doc));
-                start.elapsed()
-            };
-            (0..3).map(|_| once()).min().unwrap_or_default()
-        };
-        let (small, large) = (time(10_000), time(80_000));
-        // 선형이면 8배, 제곱이면 64배
-        assert!(
-            large < small * 24 + Duration::from_millis(50),
-            "{part:?}: {small:?}에서 {large:?}로 늘어남"
-        );
+        common::assert_linear(&r, part);
     }
 }
 
