@@ -128,30 +128,51 @@ fn repo_roots(dir: &Path, git_dir: &Path) -> Vec<PathBuf> {
     roots
 }
 
-/// PATH의 절대 경로 항목에서 실행 파일 `git`을 찾아 링크를 푼 경로를 돌려줌.
-/// 그 경로와 PATH의 폴더, 그 윗 폴더 가운데 하나라도 저장소 안이면 버림
-fn find_git(path: &OsStr, roots: &[PathBuf]) -> Option<PathBuf> {
+/// 그 경로가 저장소 안이거나 저장소를 거치지 않으면 링크를 푼 경로. 링크는 한 단계씩 봄
+fn outside(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     let inside = |p: &Path| roots.iter().any(|root| p.starts_with(root));
+    let real = path.canonicalize().ok()?;
+    if inside(&real) {
+        return None;
+    }
+    let mut hop = path.to_owned();
+    for _ in 0..40 {
+        // 적힌 경로를 한 단계씩 풀어 봄. 저장소 안의 링크는 나중에 바뀔 수 있음
+        if hop
+            .ancestors()
+            .skip(1)
+            .any(|a| a.canonicalize().is_ok_and(|a| inside(&a)))
+        {
+            return None;
+        }
+        match std::fs::read_link(&hop) {
+            Ok(next) => hop = hop.parent()?.join(next),
+            Err(_) => return Some(real),
+        }
+    }
+    None
+}
+
+/// PATH의 절대 경로 항목에서 실행 파일을 찾아 링크를 푼 경로를 돌려줌.
+/// 그 경로와 PATH의 폴더, 그 윗 폴더 가운데 하나라도 저장소 안이면 버림
+fn find_program(name: &str, path: &OsStr, roots: &[PathBuf]) -> Option<PathBuf> {
     std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("git"))
-        .find_map(|git| {
-            let real = git.canonicalize().ok()?;
-            let meta = real.metadata().ok()?;
-            let executable = meta.is_file() && meta.permissions().mode() & 0o111 != 0;
-            // 적힌 경로를 한 단계씩 풀어 봄. 저장소 안의 링크는 나중에 바뀔 수 있음
-            let through_repo = git
-                .ancestors()
-                .skip(1)
-                .any(|a| a.canonicalize().is_ok_and(|a| inside(&a)));
-            (executable && !inside(&real) && !through_repo).then_some(real)
-        })
+        .find_map(|dir| executable(&dir.join(name), roots))
+}
+
+fn executable(file: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let real = outside(file, roots)?;
+    let meta = real.metadata().ok()?;
+    (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(real)
 }
 
 #[derive(Debug)]
 pub struct Repo {
     git_dir: PathBuf,
     git: PathBuf,
+    /// 저장소에 딸린 폴더
+    roots: Vec<PathBuf>,
     limits: Limits,
 }
 
@@ -175,12 +196,36 @@ impl Repo {
             return Err(fail());
         }
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let git = find_git(&path, &repo_roots(&dir, &git_dir)).ok_or(Error::GitNotFound)?;
+        let roots = repo_roots(&dir, &git_dir);
+        let git = find_program("git", &path, &roots).ok_or(Error::GitNotFound)?;
         Ok(Self {
             git_dir,
             git,
+            roots,
             limits: Limits::default(),
         })
+    }
+
+    /// `path`에서 실행 파일을 찾음. 저장소 안의 것은 git을 찾을 때와 같은 규칙으로 버림
+    pub fn find_program(&self, name: &str, path: &OsStr) -> Option<PathBuf> {
+        find_program(name, path, &self.roots)
+    }
+
+    /// 적어 준 실행 파일. 저장소 안이거나 저장소를 거치면 없음
+    pub fn program(&self, file: &Path) -> Option<PathBuf> {
+        executable(&std::path::absolute(file).ok()?, &self.roots)
+    }
+
+    /// 다른 프로그램에 넘길 PATH. 상대 경로와 저장소에 딸린 폴더를 뺌
+    pub fn outside_path(&self, path: &OsStr) -> std::ffi::OsString {
+        let outside = std::env::split_paths(path)
+            .filter(|dir| dir.is_absolute())
+            // 폴더 자체가 저장소인 것도 버리도록 그 안의 이름으로 물음
+            .filter_map(|dir| {
+                outside(&dir.join("."), &self.roots)?;
+                outside(&dir, &self.roots)
+            });
+        std::env::join_paths(outside).unwrap_or_default()
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -225,6 +270,15 @@ pub(crate) struct Session<'a> {
 }
 
 impl Session<'_> {
+    /// 마감 시각은 같고 읽을 바이트는 새로 센 묶음
+    pub(crate) fn with_fresh_bytes(&self) -> Self {
+        Session {
+            repo: self.repo,
+            deadline: self.deadline,
+            left: Cell::new(self.repo.limits.total_bytes),
+        }
+    }
+
     pub(crate) fn limits(&self) -> Limits {
         self.repo.limits
     }
