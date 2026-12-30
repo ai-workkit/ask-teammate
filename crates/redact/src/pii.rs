@@ -7,16 +7,25 @@ use regex::Regex;
 use crate::shapes::{Span, re};
 
 static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?P<local>[A-Za-z0-9._%+-]+)@(?P<domain>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24})")
+    re(r"(?P<local>[A-Za-z0-9._%+-]+)(?:@|%40)(?P<domain>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24})")
 });
 
-/// 휴대전화, 070, 지역 번호, `+`로 시작하는 국제 표기
+/// 휴대전화, 지역 번호, 070·080·050x, `+`로 시작하는 국제 표기
 static PHONE: LazyLock<Regex> = LazyLock::new(|| {
-    re(concat!(
-        r"01[016789](?:-\d{3,4}-|\.\d{3,4}\.| \d{3,4} )\d{4}|010\d{8}",
-        r"|(?:\((?:02|0[3-6][1-5]|070)\) ?|(?:02|0[3-6][1-5]|070)[- ])\d{3,4}[- ]\d{4}",
-        r"|\+[1-9]\d{0,2}(?:[- ]?\(\d{1,4}\))?(?:[- ]?\d{1,4}){2,5}",
-    ))
+    // 지역 번호와 앞자리
+    let code = r"(?:01[016789]|02|0[3-6][1-5]|0(?:70|80|50\d))";
+    // 붙임표와 긴 줄표(앞뒤 빈칸 하나까지), 또는 빈칸
+    let cut = r"(?: ?[-‐‑‒–—―－] ?| )";
+    re(&[
+        // `02)…`, `(010) …`
+        format!(r"\(?{code}\) ?\d{{3,4}}{cut}\d{{4}}"),
+        format!(r"{code}{cut}\d{{3,4}}{cut}\d{{4}}"),
+        r"01[016789]\.\d{3,4}\.\d{4}|010\d{8}".to_owned(),
+        format!(r"\+[1-9]\d{{0,2}}(?:{cut}?\(\d{{1,4}}\))?(?:{cut}?\d{{1,4}}){{2,5}}"),
+        // 점으로 끊은 국제 표기. 소수와 가리려고 점이 셋 이상
+        r"\+[1-9]\d{0,2}(?:\.\d{1,4}){3,5}".to_owned(),
+    ]
+    .join("|"))
 });
 
 pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
@@ -30,8 +39,10 @@ pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
             spans.push((all.range(), Some("email")));
         }
     }
+    let mut last = None;
     for found in PHONE.find_iter(text) {
-        if stands_alone(text, found.start(), found.end()) && long_enough(found.as_str()) {
+        if stands_alone(text, found.start(), found.end(), last) && long_enough(found.as_str()) {
+            last = Some(found.end());
             spans.push((found.range(), Some("phone")));
         }
     }
@@ -44,7 +55,8 @@ fn in_userinfo(before: &str) -> bool {
         from += 1;
     }
     let token = before[from..]
-        .rsplit(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        // 주소 뒤에 `,`나 `)`로 붙은 것은 다른 글
+        .rsplit(|c: char| c.is_whitespace() || "\"',)(<>`".contains(c))
         .next()
         .unwrap_or_default();
     token
@@ -52,11 +64,13 @@ fn in_userinfo(before: &str) -> bool {
         .is_some_and(|at| !token[at + 3..].contains(['/', '?', '#']))
 }
 
-/// 남기는 주소: 예약 도메인, noreply, `git@`, 패키지 `이름@버전`, `@2x.png` 같은 파일 이름
+/// 남기는 주소: 예약 도메인, 안쪽 호스트 이름, noreply, `git@`, 코틀린의 `this@`, 패키지 `이름@버전`,
+/// `@2x.png` 같은 파일 이름
 fn kept_address(local: &str, domain: &str) -> bool {
     static KEPT: LazyLock<Regex> = LazyLock::new(|| {
         re(concat!(
             r"(?i)^(?:(?:[a-z0-9-]+\.)*example\.(?:com|net|org)|(?:[a-z0-9-]+\.)+example",
+            r"|(?:[a-z0-9-]+\.)+(?:internal|local|service)|(?:[a-z0-9-]+\.)*compute\.amazonaws\.com",
             r"|(?:[a-z0-9-]+\.)*noreply\.(?:[a-z0-9-]+\.)*[a-z]+",
             r"|v?\d+\.\d+\..*|(?:[a-z0-9-]+\.)+(?:png|jpe?g|gif|svg|webp))$",
         ))
@@ -64,16 +78,25 @@ fn kept_address(local: &str, domain: &str) -> bool {
     let local = local.to_ascii_lowercase();
     matches!(
         local.as_str(),
-        "git" | "noreply" | "no-reply" | "donotreply" | "do-not-reply"
+        "git" | "this" | "super" | "noreply" | "no-reply" | "donotreply" | "do-not-reply"
     ) || KEPT.is_match(domain)
 }
 
-/// 다른 낱말이나 수의 일부가 아님
-fn stands_alone(text: &str, start: usize, end: usize) -> bool {
-    let before = text[..start].chars().next_back();
+/// 다른 낱말이나 수의 일부가 아님. `last`는 앞서 찾은 전화번호가 끝난 자리
+fn stands_alone(text: &str, start: usize, end: usize, last: Option<usize>) -> bool {
+    let number = &text[start..end];
+    let mut back = text[..start].chars().rev();
+    let before = back.next();
     let glued = |c: char| c.is_ascii_alphanumeric() || "_.-/+".contains(c);
-    if before.is_some_and(glued) {
-        return false;
+    // `(`로 여는 것은 `TEL(02)…`처럼 붙여 적음
+    if !number.starts_with('(') && before.is_some_and(glued) {
+        // `T.010-…`, `홍길동/010-…`, `02-…/010-…`: `.`이나 `/` 앞이 수가 아니거나 다른 전화번호
+        let mark = matches!(before, Some('.' | '/'));
+        let label = back.next().is_none_or(|c| !c.is_ascii_digit());
+        let listed = last == Some(start - 1);
+        if !(mark && (label || listed) && number.contains(['-', ')'])) {
+            return false;
+        }
     }
     let mut after = text[end..].chars();
     match after.next() {
