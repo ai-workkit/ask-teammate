@@ -785,3 +785,45 @@ fn masking_that_spans_lines_keeps_every_later_line_in_place() {
         }
     }
 }
+
+/// 이름표와 값 사이의 빈칸 종류
+#[test]
+fn blanks_after_a_label() {
+    let r = Redactor::new::<&str>([]);
+    let templates = [
+        "password:_{V}",
+        "password_=_{V}",
+        "API_KEY=_{V}",
+        "Authorization: Bearer_{V}",
+        "set-cookie:_sid={V}",
+        "tool --password_{V}",
+        "비밀번호는_{V}",
+        "비번_{V}",
+        "password is_{V}",
+        "|_password_|_{V} |",
+        "ENV_DB_PASSWORD_{V}",
+        "aws_secret_access_key =_{W}",
+    ];
+    let mut leaked = Vec::new();
+    for blank in ["\u{a0}", "\u{3000}", "\u{202f}", "\u{2009}", "\u{2007}"] {
+        for template in templates {
+            let (text, parts) = fill(
+                &template
+                    .replace('_', blank)
+                    .replace(&format!("API{blank}KEY"), "API_KEY"),
+            );
+            let text = text
+                .replace(&format!("DB{blank}PASSWORD"), "DB_PASSWORD")
+                .replace(
+                    &format!("aws{blank}secret{blank}access{blank}key"),
+                    "aws_secret_access_key",
+                );
+            let masked = r.text(&text);
+            if parts.iter().any(|part| masked.contains(part)) {
+                leaked.push(format!("{template} {blank:?}"));
+            }
+            assert_eq!(r.text(&masked), masked, "{template} {blank:?}");
+        }
+    }
+    assert!(leaked.is_empty(), "{leaked:#?}");
+}

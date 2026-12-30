@@ -469,18 +469,38 @@ fn other_blanks_split_numbers() {
     let id = "[가림:resident-id]".to_owned();
     let phone = "[가림:phone]".to_owned();
     let mut cases = Vec::new();
-    for blank in ["\t", "\u{a0}", "\u{3000}"] {
+    for blank in [
+        "\t", "\u{a0}", "\u{3000}", "\u{202f}", "\u{2009}", "\u{2007}",
+    ] {
         cases.push((format!("{birth}{blank}{tail}"), id.clone()));
         cases.push((format!("{birth}{blank}-{blank}{tail}"), id.clone()));
         cases.push((format!("010{blank}2345{blank}6789"), phone.clone()));
         cases.push((format!("010{blank}-{blank}2345-6789"), phone.clone()));
         cases.push((format!("(02){blank}345-6789"), phone.clone()));
-        cases.push((format!("+82{blank}10{blank}2345{blank}6789"), phone.clone()));
-        cases.push((format!("+1 415{blank}-{blank}555-2671"), phone.clone()));
+        // 국제 표기는 탭으로 잇지 않음
+        if blank != "\t" {
+            cases.push((format!("+82{blank}10{blank}2345{blank}6789"), phone.clone()));
+            cases.push((format!("+1 415{blank}-{blank}555-2671"), phone.clone()));
+        }
     }
     // diff로 더한 날짜와 IP는 뒤의 빈칸이 달라도 남음
     for text in ["+2026-12-30\u{a0}10:20:30", "+192.168.100.200\u{3000}8080"] {
         cases.push((text.to_owned(), text.to_owned()));
     }
+    assert_masked(&cases);
+}
+
+/// diff로 더한 줄의 탭은 열을 나눔. 날짜나 정수 열을 국제 번호로 잇지 않음
+#[test]
+fn tab_columns_are_not_an_international_number() {
+    let cases: Vec<(String, String)> = [
+        "+1969-12-29\t1",
+        "+1\t234\t567\t890",
+        "a\n+2026-12-30\t12\t345\n",
+        "+1969-12-29 1",
+    ]
+    .iter()
+    .map(|text| ((*text).to_owned(), (*text).to_owned()))
+    .collect();
     assert_masked(&cases);
 }

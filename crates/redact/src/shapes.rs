@@ -53,8 +53,9 @@ struct Rule {
 
 /// 토큰 앞머리의 가장 긴 길이(`github_pat_`)보다 김
 const PREFIX: usize = 12;
-/// 줄 안의 빈칸. 파이썬 `\s`처럼 \x1c~\x1f도 봄
-const SP: &str = r"[ \t\x0b\x0c\x1c-\x1f]";
+/// 줄 안의 빈칸. 파이썬 `\s`처럼 \x1c~\x1f도 봄. 문서에서 옮긴 빈칸(U+00A0, U+3000, U+202F,
+/// U+2009, U+2007)도
+const SP: &str = r"[ \t\x0b\x0c\x1c-\x1f\u{a0}\u{3000}\u{202f}\u{2009}\u{2007}]";
 /// 값의 한 글자. 셸의 `\$` 같은 이스케이프는 값에 넣고 `\"`에서는 멈춤
 const C: &str = r#"(?:[^\s'"`\\,;&\x1c-\x1f]|\\[^\s'"`])"#;
 /// 대입한 값의 한 글자. `,;&`도 값일 수 있음. `\"`와 글자 앞의 따옴표는 값에 넣고,
@@ -448,7 +449,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         // 도구마다 정해진 자리
         rule(
             "secret",
-            r"(?i)aws_?secret_?access_?key[\x22']?[ \t]*[:=][ \t]*[\x22']?(?P<v>[A-Za-z0-9/+]{40})".into(),
+            format!(r"(?i)aws_?secret_?access_?key[\x22']?{SP}*[:=]{SP}*[\x22']?(?P<v>[A-Za-z0-9/+]{{40}})"),
             Check::None,
         ),
         rule(
@@ -479,7 +480,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         ),
         rule(
             "password",
-            r"(?:(?-u:\b)ENV|(?-u:\b)set\s+-[A-Za-z]+)[ \t]+[A-Z0-9_]*(?:PASSWORD|SECRET|TOKEN|API_KEY)[A-Z0-9_]*[ \t]+(?P<v>[^\s\x22'=]{6,})".into(),
+            format!(r"(?:(?-u:\b)ENV|(?-u:\b)set\s+-[A-Za-z]+){SP}+[A-Z0-9_]*(?:PASSWORD|SECRET|TOKEN|API_KEY)[A-Z0-9_]*{SP}+(?P<v>[^\s\x22'=]{{6,}})"),
             Check::Value,
         ),
         rule(
