@@ -28,6 +28,8 @@ enum Check {
 
 struct Rule {
     kind: &'static str,
+    /// 이름과 `=`·`:`로 된 대입. 오른쪽이 코드면 값이 아니라고 봄
+    assignment: bool,
     /// 이름 붙인 `v`가 있으면 그 부분만, 없으면 전부 가림
     pattern: Regex,
     check: Check,
@@ -37,11 +39,11 @@ struct Rule {
 const PREFIX: usize = 12;
 /// 줄 안의 빈칸. 파이썬 `\s`처럼 \x1c~\x1f도 봄
 const SP: &str = r"[ \t\x0b\x0c\x1c-\x1f]";
-/// 값의 한 글자. 셸의 `\$` 같은 이스케이프는 값에 넣고 JSON의 `\"`, `\n`에서는 멈춤
-const C: &str = r#"(?:[^\s'"`\\,;&\x1c-\x1f]|\\[^\s'"`nrt\\])"#;
+/// 값의 한 글자. 셸의 `\$` 같은 이스케이프는 값에 넣고 `\"`에서는 멈춤
+const C: &str = r#"(?:[^\s'"`\\,;&\x1c-\x1f]|\\[^\s'"`])"#;
 /// 대입한 값의 한 글자. `,;&`도 값일 수 있음. `\"`와 글자 앞의 따옴표는 값에 넣고,
-/// 빈칸, 닫는 따옴표, JSON의 `\n` `\t` `\r`에서 멈춤
-const P: &str = r#"(?:\\ |\\[^nrt\s]|[\x22'][A-Za-z0-9]|[^\s'"`\\\x1c-\x1f])"#;
+/// 빈칸과 닫는 따옴표에서 멈춤. 글자 그대로의 `\n`도 값으로 봄
+const P: &str = r#"(?:\\ |\\[^\s]|[\x22'][A-Za-z0-9]|[^\s'"`\\\x1c-\x1f])"#;
 /// 대화와 표에 적은 값의 한 글자(따옴표, 백틱, `|`, 한글에서 멈춤)
 const T: &str = r"[\x21\x23-\x26\x28-\x5f\x61-\x7b\x7d\x7e]";
 /// 비밀이 들었다고 보는 이름
@@ -56,8 +58,13 @@ fn assign() -> String {
 static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     let rule = |kind, pattern: String, check| Rule {
         kind,
+        assignment: false,
         pattern: re(&pattern),
         check,
+    };
+    let assigned = |kind, pattern, check| Rule {
+        assignment: true,
+        ..rule(kind, pattern, check)
     };
     let assign = assign();
     let secret_names =
@@ -138,7 +145,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         rule(
             "cookie",
             format!(
-                r#"(?i)\b(?:set-)?cookie{SP}*:{SP}*(?P<v>[^\s'"=;,\\]+=(?:"[^"\r\n\\]*"|[^'"\r\n\\])+)"#
+                r#"(?i)\b(?:set-)?cookie{SP}*:{SP}*(?P<v>(?:[^\s'"=;,\\]+;{SP}*)*[^\s'"=;,\\]+=(?:"[^"\r\n\\]*"|[^'"\r\n\\])+)"#
             ),
             Check::Value,
         ),
@@ -146,19 +153,19 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         rule(
             "cookie",
             format!(
-                r#"(?i)cookie\\*["']?{SP}*[:=,]{SP}*\\*["'`](?P<v>[^\s'"`=;,\\]+=[^'"`\r\n\\]+)"#
+                r#"(?i)cookie\\*["']?{SP}*[:=,]{SP}*\\*["'`](?P<v>(?:[^\s'"`=;,\\]+;{SP}*)*[^\s'"`=;,\\]+=[^'"`\r\n\\]+)"#
             ),
             Check::Value,
         ),
         rule(
             "cookie",
             format!(
-                r#"(?:^|\s)(?:-b|--cookie)(?:={SP}*|{SP}*)["']?(?P<v>[^\s'"=;]+=[^\s'";]{{4,}}(?:;{SP}*[^\s'";=]+=[^\s'";]*)*)"#
+                r#"(?:^|\s)(?:-b|--cookie)(?:={SP}*|{SP}*)["']?(?P<v>(?:[^\s'"=;]+;{SP}*)*[^\s'"=;]+=[^\s'";]{{4,}}(?:;{SP}*[^\s'";=]+=[^\s'";]*)*)"#
             ),
             Check::Value,
         ),
         // 비밀번호는 모양을 따지지 않음
-        rule(
+        assigned(
             "password",
             format!(r"(?i)(?:password|passwd|pwd){assign}(?P<v>[^\s'`$<{{\[*:=/~.\x22\\\x1c-\x1f]{P}{{7,}})"),
             Check::None,
@@ -187,14 +194,14 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             Check::NotPath,
         ),
         // 환경 변수. `PWD`는 지금 폴더라 앞에 `_`가 있을 때만
-        rule(
+        assigned(
             "secret",
             format!(
                 r"[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|_PWD|APIKEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL)[A-Z0-9_]*{assign}(?P<v>{P}{{8,}})"
             ),
             Check::NotPath,
         ),
-        rule(
+        assigned(
             "secret",
             format!(r"(?i){secret_names}(?:[_-]?(?:key|value))?{assign}(?P<v>{P}{{8,}})"),
             Check::Mixed,
@@ -207,7 +214,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             Check::NotPath,
         ),
         // 뒤에 붙는 이름만. `CACHE_KEY` 같은 것은 남김
-        rule(
+        assigned(
             "secret",
             format!(
                 r"[A-Z0-9_]*(?:_PASS|_PW|_AUTH|(?:ENCRYPTION|SIGNING|APP|MASTER)_KEY){assign}(?P<v>{P}{{8,}})"
@@ -228,7 +235,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             Check::Mixed,
         ),
         // 대화와 마크다운: `비밀번호는 …`, `**password**: …`
-        rule(
+        assigned(
             "secret",
             format!(
                 r"(?i)(?:{spoken}){MARK}(?:{SP}*(?:[:=]|：)|(?:는|은|이|가)(?:{SP}*[:=])?{SP}|{SP}+is{SP}){SP}*{MARK}\(?(?P<v>{T}{{6,}})"
@@ -236,7 +243,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             Check::Spoken,
         ),
         // 표의 칸
-        rule(
+        assigned(
             "secret",
             format!(r"(?i)\|{SP}*{MARK}(?:{spoken}){MARK}{SP}*\|{SP}*{MARK}(?P<v>{T}{{6,}})"),
             Check::Spoken,
@@ -353,8 +360,9 @@ static EXAMPLE_HOST: LazyLock<Regex> = LazyLock::new(|| {
 
 /// 따옴표 없이 적은 오른쪽이 코드면 값이 아님
 static CODE: LazyLock<Regex> = LazyLock::new(|| {
+    // 호출은 숫자 없는 이름과 닫는 괄호까지 온전해야 함
     re(
-        r"^(?:process\.env\.|os\.environ|os\.getenv\(|[A-Za-z_]\w*(?:\.\w+)*\.\w+[(\[]|(?:[A-Za-z_]\w*::)+\w+\(|(?:Option|Vec|Result|Box|Arc)<)",
+        r"^(?:process\.env\.|os\.environ|os\.getenv\(|[A-Za-z_]+(?:\.[A-Za-z_]+)+\([^()\r\n]*\)(?:$|[\s,;.)\]}\x22']))",
     )
 });
 
@@ -410,7 +418,7 @@ pub(crate) fn find(text: &str) -> Vec<Span> {
             let Some(all) = found.get(0) else { break };
             let value = found.name("v").unwrap_or(all);
             let quoted = text[..value.start()].ends_with(['"', '\'', '`']);
-            let code = !quoted && CODE.is_match(head(&text[value.start()..]));
+            let code = rule.assignment && !quoted && CODE.is_match(head(&text[value.start()..]));
             // `MAX_TOKENS=200000000` 같은 수는 비밀이 아님
             let number = rule.kind == "secret"
                 && value.as_str().bytes().all(|b| b.is_ascii_digit())

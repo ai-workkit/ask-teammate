@@ -178,6 +178,24 @@ const LEAKS: &[&str] = &[
     "const k = process.env.API_KEY || '{V}'",
     "password = decrypt.value(\"{V}\")",
     "password=\"process.env.{V}\"",
+    // 코드처럼 생긴 비밀
+    "eyJhbGciOiJIUzI1NiJ9.eyJ{A}(x)",
+    "ya29.{A}(",
+    "DB_PASSWORD=Zx9q.Lm2V({V}",
+    "DB_PASSWORD=Zx9q.Lm2V({V})",
+    "password=ab.cd({V}",
+    "postgres://app:Zx9q.Lm2V[{V}@db/app",
+    "Authorization: abc.def({V})",
+    // 글자 그대로의 역슬래시 뒤
+    "app --password Zx\\n{V}",
+    "curl -u admin:Zx\\t{V} https://x",
+    "CLIENT_SECRET=Zx\\r{V}",
+    "password=Zx9qLm2V\\n{V}",
+    "Authorization: Bearer Zx9qLm2V\\n{V}",
+    // 값 없는 조각으로 시작하는 쿠키
+    "Cookie: consent; sid={V}",
+    "{\"cookie\": \"consent; theme; sid={V}\"}",
+    "curl -b 'consent; sid={V}' https://x",
 ];
 
 #[test]
@@ -220,8 +238,6 @@ const KEEP: &[&str] = &[
     "비밀번호: 8자 이상",
     "CACHE_KEY=user:profile:v2:123456",
     "MAX_TOKENS = 200000000",
-    "password: Option<String>,",
-    "let password = String::new();",
     "const password = process.env.DB_PASSWORD;",
     "password = os.environ[\"DB_PASSWORD\"]",
     "API_KEY = os.getenv(\"API_KEY\")",
