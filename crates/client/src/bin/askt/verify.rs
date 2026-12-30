@@ -62,7 +62,7 @@ struct Input {
     v: Option<u32>,
     claims: Option<Vec<InClaim>>,
     evidence: Vec<InEvidence>,
-    /// 이미 읽은 관련 커밋의 전체 해시
+    /// 이미 읽은 관련 변경. 커밋의 전체 해시이거나, 두 커밋의 차이면 `해시..해시`
     #[serde(default)]
     read: Vec<String>,
 }
@@ -96,6 +96,8 @@ struct InEvidence {
     _moved_to: Option<IgnoredAny>,
     #[serde(default, rename = "changed_by")]
     _changed_by: Option<IgnoredAny>,
+    #[serde(default, rename = "merged_at")]
+    _merged_at: Option<IgnoredAny>,
 }
 
 struct Options {
@@ -247,15 +249,24 @@ fn claims_of(input: &mut Input) -> Result<Vec<InClaim>, Failure> {
     if used.len() != ids.len() {
         return Err(invalid("어느 문장도 가리키지 않는 근거가 있음"));
     }
-    let full = |h: &String| {
+    let full = |h: &str| {
         matches!(h.len(), 40 | 64) && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     };
-    if !input.read.iter().all(full) {
-        return Err(invalid("read에는 커밋의 전체 해시(소문자)를 적음"));
+    // `해시..해시`는 두 커밋의 차이를 읽었다는 뜻
+    let named = |r: &String| match r.split_once("..") {
+        Some((a, b)) => full(a) && full(b),
+        None => full(r),
+    };
+    if !input.read.iter().all(named) {
+        return Err(invalid(
+            "read에는 커밋의 전체 해시(소문자)나 `해시..해시`를 적음",
+        ));
     }
     Ok(claims)
 }
 
+// 근거는 100개까지라 가장 큰 갈래의 크기는 문제가 되지 않음
+#[allow(clippy::large_enum_variant)]
 enum Checked {
     Code(CodeRef, CodeCheck),
     Commit(CommitCheck),
@@ -355,6 +366,9 @@ fn report(e: &InEvidence, checked: &Checked) -> (Evidence, bool) {
     let mut reason = None;
     let (state, wrong) = match checked {
         Checked::Code(_, c) => {
+            if let Some(a) = &c.anchor {
+                extra.insert("merged_at".into(), a.merged.clone().into());
+            }
             moved_to = c.moved_to.clone();
             changed_by = c.changed_by.clone();
             reason = c.reason;
@@ -580,6 +594,14 @@ fn short(hash: &str) -> String {
     clean(hash.get(..12).unwrap_or(hash))
 }
 
+/// 관련 변경의 이름. 두 커밋의 차이는 그대로 `git diff`에 줄 수 있는 모양
+fn change_name(name: &str) -> String {
+    match name.split_once("..") {
+        Some((a, b)) => format!("git diff {}..{}", short(a), short(b)),
+        None => short(name),
+    }
+}
+
 fn reason_text(reason: &str) -> &str {
     match reason {
         "bad_path" => "저장소 안의 경로가 아님",
@@ -630,6 +652,9 @@ fn evidence_line(e: &Evidence) -> String {
         (_, why) => format!("판정 못 함: {}", reason_text(why.unwrap_or("까닭 없음"))),
     };
     let _ = write!(out, "  {state}");
+    if let Some(merged) = e.extra.get("merged_at").and_then(Value::as_str) {
+        let _ = write!(out, " (근거 커밋 대신 {} 기준)", short(merged));
+    }
     if !e.changed_by.is_empty() {
         let by: Vec<String> = e
             .changed_by
@@ -684,7 +709,7 @@ fn text(at: &CheckedAt, fetched: bool, claims: &[Claim], evidence: &[Evidence]) 
                 let _ = writeln!(
                     out,
                     "    {}  {}",
-                    short(r["commit"].as_str().unwrap_or("")),
+                    change_name(r["commit"].as_str().unwrap_or("")),
                     clean(&matched.join(", "))
                 );
             }

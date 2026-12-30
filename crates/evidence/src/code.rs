@@ -2,12 +2,12 @@
 
 use crate::enclosing::{Enclosing, enclosing};
 use crate::git::{Blob, CommitId, Error, Repo, Session, is_repo_path};
-use crate::history::{Step, follow};
+use crate::history::{Step, follow, renamed_from, touching};
 use askt_proto::{EvidenceState, Location};
 
 /// 근거로 삼는 줄의 수 상한(시작값)
 const MAX_LINES: u32 = 200;
-/// `changed_by`를 찾을 때 파일을 다시 읽는 커밋 수 상한
+/// `changed_by`와 근거 줄을 넣은 커밋을 찾을 때 파일을 다시 읽는 커밋 수 상한
 const MAX_STEPS: usize = 200;
 
 /// 기록에 적힌 코드 근거. 모든 값이 믿지 못할 입력
@@ -41,6 +41,15 @@ pub enum Unverifiable {
     NotOnTarget,
 }
 
+/// 근거 커밋이 기본 브랜치에 없을 때 대신 삼은 자리. 둘 다 전체 해시
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Anchor {
+    /// 근거 커밋
+    pub read: String,
+    /// 같은 줄이 있는 기본 브랜치의 커밋. `read`와의 차이도 읽을 관련 변경
+    pub merged: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct CodeCheck {
     pub state: EvidenceState,
@@ -57,6 +66,8 @@ pub struct CodeCheck {
     pub cited: Vec<String>,
     /// 근거 줄을 감싼 정의의 이름. 이것도 반대 증거를 찾는 데 씀
     pub(crate) enclosing: Enclosing,
+    /// 근거 커밋은 기본 브랜치에 없지만 같은 줄을 기본 브랜치에서 하나로 짚었음
+    pub anchor: Option<Anchor>,
 }
 
 impl CodeCheck {
@@ -70,6 +81,7 @@ impl CodeCheck {
             changed_by: Vec::new(),
             cited: Vec::new(),
             enclosing: Enclosing::default(),
+            anchor: None,
         }
     }
 
@@ -234,6 +246,8 @@ fn judge(repo: &Session, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Er
         )?);
     }
 
+    // 근거 커밋과 지금 파일 모두에서 줄이 한 곳일 때의 지금 경로
+    let mut single = None;
     let mut check = match found {
         Some((path, at, same_blob)) => {
             let twins = match &original {
@@ -247,6 +261,9 @@ fn judge(repo: &Session, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Er
             } else {
                 None
             };
+            if at.len() == 1 && twins == 1 {
+                single = Some(path.clone());
+            }
             match line {
                 Some(line) => {
                     let start = line as usize - 1;
@@ -285,24 +302,128 @@ fn judge(repo: &Session, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Er
     if let Some(c) = &commit {
         check.commit_found = true;
         check.on_target = repo.is_ancestor(c, target)?;
+        if !check.on_target
+            && let Some(path) = single
+        {
+            // 못 정하면 그대로 낮게 둠. 상한에 닿아도 줄의 판정은 남김
+            check.anchor = match anchor(repo, c, target, &r.path, &path, &snippet) {
+                Ok(anchor) => anchor,
+                Err(Error::OutputTooLarge | Error::Timeout | Error::Git(_)) => None,
+                Err(e) => return Err(e),
+            };
+        }
     }
     Ok(check)
 }
 
+/// `commit`의 `path`에 `snippet`이 있는 곳의 수
+fn count(repo: &Session, commit: &str, path: &str, snippet: &[&[u8]]) -> Result<usize, Error> {
+    match repo.file(commit, path)? {
+        Some(b) => Ok(matches(repo, &b.content, snippet)?.len()),
+        None => Ok(0),
+    }
+}
+
+/// squash처럼 근거 커밋 `read`가 기본 브랜치에 없을 때 대신 삼을 커밋.
+///
+/// 기본 브랜치에 그 줄을 넣은 커밋을 고름. 근거 커밋이 갈라지기 전에 이미 있던 줄이면
+/// 갈라진 자리를 고름. 어느 것이든 `read`와의 차이와 그 뒤의 커밋을 함께 살펴야 함
+fn anchor(
+    repo: &Session,
+    read: &CommitId,
+    target: &CommitId,
+    old_path: &str,
+    path: &str,
+    snippet: &[&[u8]],
+) -> Result<Option<Anchor>, Error> {
+    // 잘린 이력에서는 넣은 커밋처럼 보이는 것이 잘린 자리일 수 있음
+    if repo.is_shallow()? {
+        return Ok(None);
+    }
+    // 이어지지 않은 이력이거나 갈라진 자리가 여럿이면 정하지 않음
+    let Some(base) = repo.merge_base(read, target)? else {
+        return Ok(None);
+    };
+    let Some(put) = put_in(repo, target, path, snippet)? else {
+        return Ok(None);
+    };
+    let Some(put) = repo.resolve_commit(&put)? else {
+        return Ok(None);
+    };
+    let merged = if repo.is_ancestor(&put, read)? {
+        if count(repo, base.as_str(), old_path, snippet)? != 1 {
+            return Ok(None);
+        }
+        base
+    } else {
+        put
+    };
+    Ok(Some(Anchor {
+        read: read.as_str().to_owned(),
+        merged: merged.as_str().to_owned(),
+    }))
+}
+
+/// `target`의 본선에서 `snippet`을 마지막으로 넣은 커밋.
+///
+/// 그 뒤로 지금까지 늘 한 곳이어야 함. 두 곳이 된 적이 있으면 지금 남은 것이 어느 것인지
+/// 알 수 없어 `None`
+fn put_in(
+    repo: &Session,
+    target: &CommitId,
+    path: &str,
+    snippet: &[&[u8]],
+) -> Result<Option<String>, Error> {
+    let mut path = path.to_owned();
+    let mut tip = target.as_str().to_owned();
+    let mut left = MAX_STEPS;
+    loop {
+        let commits = touching(repo, &tip, &path, left)?;
+        let mut renamed = None;
+        for commit in commits {
+            left -= 1;
+            if count(repo, &commit, &path, snippet)? != 1 {
+                return Ok(None);
+            }
+            let parents = repo.run(&["rev-list", "--parents", "-n", "1", &commit])?;
+            // 첫 커밋
+            if String::from_utf8_lossy(&parents).split_whitespace().count() < 2 {
+                return Ok(Some(commit));
+            }
+            let parent = format!("{commit}^");
+            let existed = repo.file(&parent, &path)?.is_some();
+            match count(repo, &parent, &path, snippet)? {
+                1 => continue,
+                0 if !existed => match renamed_from(repo, &commit, &path)? {
+                    Some(old) => match count(repo, &parent, &old, snippet)? {
+                        0 => return Ok(Some(commit)),
+                        1 => {
+                            renamed = Some((parent, old));
+                            break;
+                        }
+                        _ => return Ok(None),
+                    },
+                    None => return Ok(Some(commit)),
+                },
+                0 => return Ok(Some(commit)),
+                _ => return Ok(None),
+            }
+        }
+        match renamed {
+            Some((parent, old)) if left > 0 => (tip, path) = (parent, old),
+            _ => return Ok(None),
+        }
+    }
+}
+
 /// 근거 줄의 수를 줄인 커밋. 못 찾으면 파일을 건드린 커밋 모두
 fn changed_by(repo: &Session, steps: &[Step], snippet: &[&[u8]]) -> Result<Vec<String>, Error> {
-    let count = |rev: &str, path: &str| -> Result<usize, Error> {
-        match repo.file(rev, path)? {
-            Some(b) => Ok(matches(repo, &b.content, snippet)?.len()),
-            None => Ok(0),
-        }
-    };
     let mut out = Vec::new();
     let skipped = steps.len().saturating_sub(MAX_STEPS);
     for step in &steps[skipped..] {
-        let before = count(&format!("{}^", step.commit), &step.before)?;
+        let before = count(repo, &format!("{}^", step.commit), &step.before, snippet)?;
         let after = match &step.after {
-            Some(path) => count(&step.commit, path)?,
+            Some(path) => count(repo, &step.commit, path, snippet)?,
             None => 0,
         };
         if after < before {

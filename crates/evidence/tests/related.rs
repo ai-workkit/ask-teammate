@@ -291,16 +291,14 @@ fn an_oversized_claim_or_too_many_names_cannot_confirm() {
     }
 }
 
-/// 합쳐 넣기(squash) 뒤에도 가지의 커밋이 남아 있는 경우. 줄은 같아도 기본 브랜치의 커밋이 아님
+/// 기본 브랜치와 이어지지 않은 커밋. 줄은 같아도 대신 삼을 커밋이 없음
 #[test]
 fn a_commit_outside_the_default_branch_cannot_confirm() {
     let (f, _) = setup();
-    f.git(&["switch", "-q", "-c", "feat"]);
-    f.write("note", "x\n");
+    f.git(&["switch", "-q", "--orphan", "feat"]);
+    f.write(FILE, "export const MAX_RETRY = 3;\n");
     let on_branch = f.commit("가지의 커밋");
     f.git(&["switch", "-q", "main"]);
-    f.git(&["merge", "-q", "--squash", "feat"]);
-    f.commit("squash");
     let r = CodeRef {
         commit: on_branch,
         path: FILE.into(),
@@ -309,6 +307,7 @@ fn a_commit_outside_the_default_branch_cannot_confirm() {
     };
     let (check, search) = judge(&f.path(), &r, CLAIM);
     assert_eq!(check.state, EvidenceState::Same);
+    assert!(check.anchor.is_none());
     assert!(!search.complete);
     let read: Vec<&str> = commits(&search);
     let (got, caveats) = status(&check, &search, &read, true);
@@ -821,4 +820,221 @@ fn a_very_long_korean_word_and_many_names_end_soon() {
     assert_eq!(got.related.len(), 1, "{got:?}");
     assert!(got.complete, "{got:?}");
     assert!(took.as_secs() < 4, "{took:?}");
+}
+
+/// 흔한 이름이 아주 많은 긴 줄도 줄 길이에 비례해 끝나고, 넓게 걸림
+#[test]
+fn a_very_long_line_of_common_names_ends_soon() {
+    for unit in ["name,", "x name; "] {
+        let line = unit.repeat(20_000);
+        let started = std::time::Instant::now();
+        let (got, search) = changed_elsewhere(
+            &[("a.py", "send_payload(name)\n"), ("b.py", "\n")],
+            ("a.py", 1),
+            "b.py",
+            &format!("{line}\n"),
+        );
+        let took = started.elapsed();
+        println!("흔한 이름의 긴 줄 {unit:?}: {took:?}");
+        assert_eq!(search.related.len(), 1, "{unit}");
+        assert_eq!(got, Status::RecordOnly, "{unit}");
+        assert!(took.as_secs() < 4, "{unit} {took:?}");
+    }
+}
+
+/// 가지에서 `files`를 커밋하고, `review`로 고친 뒤 main에 squash함.
+/// 돌려주는 것은 가지의 첫 커밋(세션이 읽은 것)과 squash 커밋
+fn squashed(f: &Fixture, files: &[(&str, &str)], review: &[(&str, &str)]) -> (String, String) {
+    f.git(&["switch", "-q", "-c", "feat"]);
+    for (p, c) in files {
+        f.write(p, c);
+    }
+    let read = f.commit("가지의 커밋");
+    for (p, c) in review {
+        f.write(p, c);
+    }
+    f.commit("리뷰 반영");
+    f.git(&["switch", "-q", "main"]);
+    f.git(&["merge", "-q", "--squash", "feat"]);
+    (read, f.commit("squash"))
+}
+
+fn cite(commit: &str, path: &str, line: u32) -> CodeRef {
+    CodeRef {
+        commit: commit.into(),
+        path: path.into(),
+        lines: [line, line],
+        text: None,
+    }
+}
+
+fn base_repo() -> Fixture {
+    let f = Fixture::new();
+    f.write("README", "x\n");
+    f.commit("처음");
+    f
+}
+
+/// 리뷰에서 고친 값은 근거 커밋과의 차이를 읽어야 함
+#[test]
+fn a_value_fixed_in_review_is_not_confirmed_until_the_difference_is_read() {
+    for (cited, before, after) in [
+        ("limit = BASE * 2\n", "BASE = 3\n", "BASE = 9\n"),
+        ("send_payload(status)\n", "status = 3\n", "status = 9\n"),
+    ] {
+        // 정의가 같은 파일에 있을 때와 다른 파일에 있을 때
+        for same_file in [true, false] {
+            let f = base_repo();
+            type Files = Vec<(&'static str, String)>;
+            let (first, fixed): (Files, Files) = if same_file {
+                (
+                    vec![("a.py", format!("{cited}{before}"))],
+                    vec![("a.py", format!("{cited}{after}"))],
+                )
+            } else {
+                (
+                    vec![("a.py", cited.into()), ("b.py", before.into())],
+                    vec![("b.py", after.into())],
+                )
+            };
+            fn borrow<'a>(v: &'a [(&'static str, String)]) -> Vec<(&'a str, &'a str)> {
+                v.iter().map(|(p, c)| (*p, c.as_str())).collect()
+            }
+            let (read, merged) = squashed(&f, &borrow(&first), &borrow(&fixed));
+            let r = cite(&read, "a.py", 1);
+            let (check, search) = judge(&f.path(), &r, CLAIM);
+            let difference = format!("{read}..{merged}");
+            assert_eq!(
+                commits(&search),
+                [difference.as_str()],
+                "{cited}{same_file}"
+            );
+            assert!(search.complete);
+            assert_eq!(
+                status(&check, &search, &[], true),
+                (Status::RecordOnly, vec![Caveat::Unread(1)])
+            );
+            // squash 커밋을 읽은 것은 차이를 읽은 것이 아님
+            assert_eq!(
+                status(&check, &search, &[&merged, &read], true).0,
+                Status::RecordOnly
+            );
+            assert_eq!(
+                status(&check, &search, &[&difference], true),
+                (Status::Confirmed, vec![])
+            );
+        }
+    }
+}
+
+#[test]
+fn a_squash_without_a_change_is_confirmed_and_later_commits_are_still_searched() {
+    let f = base_repo();
+    let (read, _) = squashed(&f, &[("a.py", "max_limit = 3\n")], &[]);
+    let r = cite(&read, "a.py", 1);
+    let (check, search) = judge(&f.path(), &r, CLAIM);
+    assert!(search.complete && search.related.is_empty(), "{search:?}");
+    assert_eq!(status(&check, &search, &[], true).0, Status::Confirmed);
+
+    f.write("b.py", "run(max_limit + 1)\n");
+    let later = f.commit("늘림");
+    let (check, search) = judge(&f.path(), &r, CLAIM);
+    assert_eq!(commits(&search), [later.as_str()]);
+    assert_eq!(status(&check, &search, &[], true).0, Status::RecordOnly);
+}
+
+/// 넣은 커밋 뒤에 파일 이름이 바뀌어도 찾음
+#[test]
+fn the_commit_that_put_the_line_is_found_through_a_rename() {
+    let f = base_repo();
+    let (read, merged) = squashed(&f, &[("a.py", "max_limit = 3\n")], &[]);
+    f.git(&["mv", "a.py", "c.py"]);
+    f.commit("이름 바꿈");
+    let (check, _) = judge(&f.path(), &cite(&read, "a.py", 1), CLAIM);
+    assert_eq!(check.anchor.expect("anchor").merged, merged);
+}
+
+#[test]
+fn a_line_that_cannot_be_told_apart_stays_low() {
+    // 지금 두 곳
+    let f = base_repo();
+    let (read, _) = squashed(&f, &[("a.py", "max_limit = 3\n")], &[]);
+    f.write("a.py", "max_limit = 3\nother = 1\nmax_limit = 3\n");
+    f.commit("한 번 더");
+    // 먼저 것을 지워 한 곳이 됐지만 남은 것이 어느 것인지 알 수 없음
+    let after_removal = |f: &Fixture| {
+        f.write("a.py", "other = 1\nmax_limit = 3\n");
+        f.commit("앞의 것을 지움");
+    };
+    for step in [false, true] {
+        if step {
+            after_removal(&f);
+        }
+        let (check, search) = judge(&f.path(), &cite(&read, "a.py", 1), CLAIM);
+        assert!(check.anchor.is_none(), "{step}");
+        assert_ne!(status(&check, &search, &[], true).0, Status::Confirmed);
+    }
+}
+
+/// 근거 줄이 가지를 따기 전부터 있으면 갈라진 자리를 기준으로, 가지의 변경은 차이로 봄
+#[test]
+fn an_old_line_read_on_an_unmerged_branch_is_compared_from_the_fork() {
+    let f = base_repo();
+    f.write("a.py", "limit = BASE * 2\n");
+    f.write("b.py", "BASE = 3\n");
+    let fork = f.commit("원래 있던 줄");
+    f.git(&["switch", "-q", "-c", "feat"]);
+    f.write("b.py", "BASE = 9\n");
+    let read = f.commit("가지에서만 9");
+    f.git(&["switch", "-q", "main"]);
+    let (check, search) = judge(&f.path(), &cite(&read, "a.py", 1), CLAIM);
+    assert_eq!(check.anchor.as_ref().expect("anchor").merged, fork);
+    assert_eq!(commits(&search), [format!("{read}..{fork}")]);
+    assert_eq!(status(&check, &search, &[], true).0, Status::RecordOnly);
+}
+
+/// 근거 줄에 다른 이름이 있으면 흔한 이름은 정의하거나 값을 넣는 곳만 걸림
+#[test]
+fn a_common_name_beside_a_specific_one_matches_only_where_it_is_set() {
+    let related = |after: &str| {
+        changed_elsewhere(
+            &[("a.py", "send_payload(status)\n"), ("b.py", "\n")],
+            ("a.py", 1),
+            "b.py",
+            after,
+        )
+        .1
+        .related
+        .len()
+    };
+    for after in [
+        "status = 9\n",
+        "status += 1\n",
+        "status: 9\n",
+        "{\"status\": 9}\n",
+        "status := 9\n",
+        "value, status = load()\n",
+        "status, err = load()\n",
+        "const status\n",
+        "def status():\n",
+        "self.status = 9\n",
+        "Status string\nstatus string\n",
+    ] {
+        assert_eq!(related(after), 1, "{after}");
+    }
+    for after in ["print(x.status)\n", "if status == 1:\n", "return status\n"] {
+        assert_eq!(related(after), 0, "{after}");
+    }
+}
+
+/// 흔한 이름뿐인 줄은 쓰는 곳도 걸림
+#[test]
+fn a_line_of_only_common_names_is_searched_widely() {
+    let (_, search) = changed_elsewhere(
+        &[("a.py", "log(status)\n"), ("b.py", "\n")],
+        ("a.py", 1),
+        "b.py",
+        "return status\n",
+    );
+    assert_eq!(search.related.len(), 1);
 }

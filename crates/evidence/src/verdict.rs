@@ -23,7 +23,7 @@ pub enum Caveat {
     SearchIncomplete,
     /// 원격을 방금 받지 못함
     StaleTarget,
-    /// 근거 커밋이 기본 브랜치의 조상이 아님
+    /// 근거 커밋이 기본 브랜치의 조상이 아니고 대신 삼을 커밋도 정하지 못함
     NotOnTarget,
 }
 
@@ -39,7 +39,9 @@ fn unverified(reason: Option<Unverifiable>) -> Status {
 fn of(support: Support) -> Status {
     match support {
         Support::Code(c) => match c.state {
-            EvidenceState::Same if c.commit_found && c.on_target => Status::Confirmed,
+            EvidenceState::Same if c.commit_found && (c.on_target || c.anchor.is_some()) => {
+                Status::Confirmed
+            }
             EvidenceState::Same | EvidenceState::Ambiguous => Status::RecordOnly,
             EvidenceState::Changed | EvidenceState::Gone => Status::Changed,
             EvidenceState::Unverifiable => unverified(c.reason),
@@ -80,10 +82,9 @@ pub fn claim_status(
     if needs_search && !search.complete {
         caveats.push(Caveat::SearchIncomplete);
     }
-    if supports
-        .iter()
-        .any(|s| matches!(s, Support::Code(c) if c.commit_found && !c.on_target))
-    {
+    if supports.iter().any(
+        |s| matches!(s, Support::Code(c) if c.commit_found && !c.on_target && c.anchor.is_none()),
+    ) {
         caveats.push(Caveat::NotOnTarget);
     }
     let unread = search.unread(read);

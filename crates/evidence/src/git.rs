@@ -388,6 +388,26 @@ impl Session<'_> {
         }
     }
 
+    /// 두 커밋이 갈라진 자리가 하나뿐이면 그 커밋
+    pub(crate) fn merge_base(&self, a: &CommitId, b: &CommitId) -> Result<Option<CommitId>, Error> {
+        let out = self.output(&["merge-base", "--all", a.as_str(), b.as_str()])?;
+        match out.status.code() {
+            // 이어진 이력이 없음
+            Some(1) => Ok(None),
+            Some(0) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut bases = text.split_whitespace();
+                Ok(match (bases.next(), bases.next()) {
+                    (Some(base), None) => Some(CommitId(base.to_owned())),
+                    _ => None,
+                })
+            }
+            _ => Err(Error::Git(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            )),
+        }
+    }
+
     /// 이력이 잘린 저장소(`--depth` 복제)
     pub(crate) fn is_shallow(&self) -> Result<bool, Error> {
         let out = self.run(&["rev-parse", "--is-shallow-repository"])?;

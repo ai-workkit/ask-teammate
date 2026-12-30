@@ -10,6 +10,65 @@ pub(crate) struct Step {
     pub after: Option<String>,
 }
 
+/// `from`의 본선에서 `path`를 바꾼 커밋. 새것부터 `limit`개까지
+pub(crate) fn touching(
+    repo: &Session,
+    from: &str,
+    path: &str,
+    limit: usize,
+) -> Result<Vec<String>, Error> {
+    let count = format!("--max-count={limit}");
+    let out = repo.run(&[
+        "log",
+        "--first-parent",
+        "--diff-merges=first-parent",
+        "--no-renames",
+        "--format=%H",
+        "--no-patch",
+        &count,
+        "--end-of-options",
+        from,
+        "--",
+        path,
+    ])?;
+    Ok(String::from_utf8_lossy(&out)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// `commit`이 다른 이름의 파일을 `path`로 옮겼으면 옛 이름
+pub(crate) fn renamed_from(
+    repo: &Session,
+    commit: &str,
+    path: &str,
+) -> Result<Option<String>, Error> {
+    let parent = format!("{commit}^");
+    let out = repo.run(&[
+        "diff-tree",
+        "-r",
+        "-z",
+        "-M",
+        "--name-status",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--end-of-options",
+        &parent,
+        commit,
+    ])?;
+    let mut tokens = out.split(|b| *b == 0).map(String::from_utf8_lossy);
+    while let Some(status) = tokens.next() {
+        let Some(old) = tokens.next() else { break };
+        if status.starts_with('R') || status.starts_with('C') {
+            let Some(new) = tokens.next() else { break };
+            if status.starts_with('R') && *new == *path {
+                return Ok(Some(old.into_owned()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// `path`를 `from`부터 `to`까지 이름 바꿈을 따라가며 모음. 오래된 것부터
 pub(crate) fn follow(
     repo: &Session,

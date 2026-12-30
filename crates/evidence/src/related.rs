@@ -6,7 +6,7 @@
 
 use crate::git::{CommitId, Error, Repo, Session};
 use crate::matcher::Matcher;
-use crate::{CodeCheck, CodeRef};
+use crate::{Anchor, CodeCheck, CodeRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -29,6 +29,182 @@ const PARTICLES: &[&str] = &[
     "은", "는", "이", "가", "을", "를", "의", "에", "도", "로", "와", "과", "만", "으로", "에서",
     "부터", "까지",
 ];
+
+/// 어느 저장소에나 흔한 이름. 근거 줄에 다른 이름이 함께 있으면, 이 이름은 바뀐 줄에서
+/// 정의하거나 값을 넣는 곳만 관련 변경으로 봄. 소문자로 견줌
+const GENERIC: &[&str] = &[
+    "append",
+    "arg",
+    "args",
+    "assert",
+    "assert_eq",
+    "base",
+    "body",
+    "clone",
+    "code",
+    "collect",
+    "config",
+    "console",
+    "context",
+    "count",
+    "ctx",
+    "data",
+    "default",
+    "err",
+    "error",
+    "errorf",
+    "errors",
+    "expect",
+    "fatalf",
+    "file",
+    "filter",
+    "find",
+    "fmt",
+    "format",
+    "get",
+    "index",
+    "info",
+    "input",
+    "insert",
+    "item",
+    "items",
+    "iter",
+    "join",
+    "json",
+    "key",
+    "keys",
+    "len",
+    "length",
+    "line",
+    "lines",
+    "list",
+    "log",
+    "map",
+    "message",
+    "msg",
+    "name",
+    "number",
+    "object",
+    "ok",
+    "option",
+    "options",
+    "out",
+    "output",
+    "package",
+    "parse",
+    "path",
+    "println",
+    "push",
+    "read",
+    "req",
+    "request",
+    "res",
+    "response",
+    "result",
+    "run",
+    "runs",
+    "send",
+    "set",
+    "size",
+    "some",
+    "split",
+    "src",
+    "start",
+    "state",
+    "status",
+    "stringify",
+    "test",
+    "text",
+    "time",
+    "to_string",
+    "trim",
+    "undefined",
+    "unwrap",
+    "url",
+    "usize",
+    "value",
+    "values",
+    "vec",
+    "write",
+];
+
+/// 이름을 선언하는 낱말
+const DECLARES: &[&str] = &[
+    "class",
+    "const",
+    "def",
+    "define",
+    "enum",
+    "export",
+    "fn",
+    "func",
+    "function",
+    "interface",
+    "let",
+    "static",
+    "struct",
+    "trait",
+    "type",
+    "val",
+    "var",
+];
+
+fn is_generic(name: &str) -> bool {
+    GENERIC
+        .iter()
+        .any(|g| g.eq_ignore_ascii_case(name.trim_start_matches('$')))
+}
+
+/// 정의인지 볼 때 이름의 앞과 뒤에서 읽는 바이트
+const AROUND: usize = 256;
+
+/// `line[at..at + len]`의 이름을 이 줄이 정의하거나 값을 넣는지와, 읽은 바이트.
+/// 애매하면 참이고, 앞뒤 `AROUND` 안에서 끝까지 볼 수 없어도 참.
+///
+/// `braced`는 줄이 `{`로 끝나는 것. 걸린 이름마다 줄 전체를 보지 않게 부르는 쪽이 한 번만 봄
+fn defines(line: &str, at: usize, len: usize, braced: bool) -> (bool, usize) {
+    // 첫 글자 `+`, `-`, 빈칸은 차이의 표시
+    if at > AROUND + 1 {
+        return (true, 0);
+    }
+    let before = line[..at].get(1..).unwrap_or_default();
+    let full = &line[at + len..];
+    let mut end = full.len().min(AROUND);
+    while !full.is_char_boundary(end) {
+        end -= 1;
+    }
+    let rest = &full[..end];
+    let read = before.len() + rest.len();
+
+    let mut after = rest.trim_start_matches(['"', '\'', '`', ']', '?', '!', ' ', '\t']);
+    // `status, err := …`, `let (name, id) = …`
+    while let Some(next) = after.strip_prefix(',') {
+        after = next
+            .trim_start()
+            .trim_start_matches(is_word)
+            .trim_start_matches([')', '}', ']', ' ']);
+    }
+    after = after.trim_start_matches([')', '}', ' ']);
+    let assigns = |s: &str| s.starts_with('=') && !s.starts_with("==") && !s.starts_with("=>");
+    // `+=`, `:=`, `||=`
+    let operator = after.trim_start_matches(['+', '-', '*', '/', '%', '|', '&', '^', ':']);
+    let found = (end < full.len() && operator.is_empty())
+        || assigns(after)
+        || (operator.len() < after.len() && assigns(operator))
+        || (after.starts_with(':') && !after.starts_with("::"))
+        || before
+            .split(|c: char| !is_word(c))
+            .any(|w| DECLARES.contains(&w))
+        // `name(…) {`
+        || (after.starts_with('(') && braced && !before.ends_with('.'))
+        // Go의 `Name string`처럼 이름과 타입만 적는 필드
+        || (before.trim().is_empty()
+            && rest.starts_with([' ', '\t'])
+            && rest
+                .trim_start()
+                .starts_with(|c: char| c.is_alphabetic() || matches!(c, '*' | '[')));
+    (found, read)
+}
 
 /// 검색에 쓰지 않는 흔한 낱말
 const COMMON: &[&str] = &[
@@ -168,7 +344,8 @@ fn mentioned<'a>(
     line: &'a str,
     names: &HashSet<&str>,
     meter: &mut Meter,
-    mut hit: impl FnMut(&'a str),
+    // 걸린 이름을 두고 더 읽은 바이트를 돌려줌
+    mut hit: impl FnMut(&'a str) -> usize,
 ) -> Result<(), Error> {
     let joint = |c: char| matches!(c, '.' | '/' | '-');
     for token in line.split(|c: char| !(is_word(c) || joint(c))) {
@@ -189,11 +366,11 @@ fn mentioned<'a>(
                 meter.add(end - start)?;
                 let part = &token[start..end];
                 if names.contains(part) {
-                    hit(part);
+                    meter.add(hit(part))?;
                 }
                 for piece in part.split('$') {
                     if piece != part && names.contains(piece) {
-                        hit(piece);
+                        meter.add(hit(piece))?;
                     }
                 }
             }
@@ -293,8 +470,10 @@ fn quoted_names(claim: &str) -> HashSet<String> {
 #[derive(Default)]
 struct Wanted {
     names: HashSet<String>,
-    /// 문장의 글에만 있는 ASCII가 아닌 낱말. 바뀐 줄에 홀로 선 곳만 걸림
+    /// 문장의 글에만 있는 ASCII가 아닌 낱말. 문서와 주석 줄에서는 홀로 선 곳만 걸림
     loose: HashSet<String>,
+    /// `names` 가운데 바뀐 줄에서 정의하거나 값을 넣는 곳만 걸리는 흔한 이름
+    narrow: HashSet<String>,
     paths: BTreeSet<String>,
 }
 
@@ -321,6 +500,9 @@ fn wanted(claim: &str, evidence: &[(&CodeRef, &CodeCheck)]) -> (Wanted, bool) {
     let mut names = BTreeSet::new();
     let mut loose = BTreeSet::new();
     let mut paths = BTreeSet::new();
+    let mut narrow = BTreeSet::new();
+    // 근거 하나라도 넓게 찾아야 하는 이름
+    let mut wide = BTreeSet::new();
     if claim.len() > MAX_TEXT {
         complete = false;
     } else {
@@ -337,20 +519,38 @@ fn wanted(claim: &str, evidence: &[(&CodeRef, &CodeCheck)]) -> (Wanted, bool) {
     let mut nameless = false;
     for (r, check) in evidence {
         let cited = check.cited.join("\n");
-        if cited.len() > MAX_TEXT {
+        let found = if cited.len() > MAX_TEXT {
             complete = false;
+            Vec::new()
         } else {
-            names.extend(names_in(&cited));
+            names_in(&cited)
+        };
+        // 흔한 이름뿐인 줄은 그 이름으로 넓게 찾음
+        let specific = !check.enclosing.names.is_empty()
+            || found.iter().any(|n| n.is_ascii() && !is_generic(n));
+        for name in found {
+            if specific && is_generic(&name) {
+                narrow.insert(name.clone());
+            } else {
+                wide.insert(name.clone());
+            }
+            names.insert(name);
         }
         // 근거 줄에 찾을 ASCII 이름이 없으면(`return 3;`) 호출하는 곳이 바뀌어도 알 수 없음.
         // ASCII가 아닌 낱말은 이름인지 주석의 글인지 가리지 못해 세지 않음
         nameless |= !names_in(&cited).iter().any(|n| n.is_ascii());
         names.extend(check.enclosing.names.iter().cloned());
+        wide.extend(check.enclosing.names.iter().cloned());
         complete &= !check.enclosing.unsearchable;
         paths.insert(r.path.clone());
         paths.extend(check.moved_to.iter().map(|m| m.path.clone()));
     }
     loose.retain(|n| !names.contains(n));
+    // 문장에 적은 이름은 좁히지 않음
+    if claim.len() <= MAX_TEXT {
+        wide.extend(names_in(claim));
+    }
+    narrow.retain(|n| !wide.contains(n));
 
     let mut all = names.iter().chain(&loose);
     if nameless || names.len() + loose.len() > MAX_NAMES || all.any(|n| n.len() >= MAX_TOKEN) {
@@ -362,6 +562,7 @@ fn wanted(claim: &str, evidence: &[(&CodeRef, &CodeCheck)]) -> (Wanted, bool) {
         Wanted {
             names,
             loose,
+            narrow: narrow.into_iter().collect(),
             paths,
         },
         complete,
@@ -373,6 +574,8 @@ fn wanted(claim: &str, evidence: &[(&CodeRef, &CodeCheck)]) -> (Wanted, bool) {
 struct Hit {
     /// 설명과 바뀐 줄의 이름
     names: BTreeSet<String>,
+    /// 흔한 이름 가운데 바뀐 줄이 정의하거나 값을 넣은 것
+    defined: BTreeSet<String>,
     /// 바뀐 줄에 홀로 선 ASCII가 아닌 이름
     alone: BTreeSet<String>,
     /// 코드의 줄이나 경로에 든 ASCII가 아닌 이름. 다른 글자가 붙은 꼴을 포함
@@ -381,6 +584,24 @@ struct Hit {
     paths: BTreeSet<String>,
     /// 바뀐 서브모듈. 이름과 관계없이 관련 변경
     submodules: BTreeSet<String>,
+}
+
+/// 한 번에 읽는 범위
+enum Range {
+    /// 커밋 뒤부터 대상까지의 커밋들
+    Since(CommitId),
+    /// 두 커밋의 차이를 커밋 하나처럼 봄
+    Diff(Anchor),
+}
+
+impl Range {
+    /// 보관하는 이름. 차이는 읽었다고 알릴 때 쓰는 이름이기도 함
+    fn key(&self) -> String {
+        match self {
+            Self::Since(c) => c.as_str().to_owned(),
+            Self::Diff(a) => format!("{}..{}", a.read, a.merged),
+        }
+    }
 }
 
 /// 범위 하나를 끝까지 읽어 찾은 것
@@ -405,7 +626,11 @@ impl Scan {
             .filter(|commit| seen.insert(commit.as_str()))
             .filter_map(|commit| {
                 let hit = self.hits.get(commit)?;
-                let names = hit.names.iter().filter(|n| wanted.names.contains(*n));
+                let names = hit
+                    .names
+                    .iter()
+                    .filter(|n| wanted.names.contains(*n) && !wanted.narrow.contains(*n));
+                let defined = hit.defined.iter().filter(|n| wanted.narrow.contains(*n));
                 let alone = hit.alone.iter().filter(|n| wanted.loose.contains(*n));
                 let in_code = hit
                     .in_code
@@ -418,6 +643,7 @@ impl Scan {
                 });
                 let matched: BTreeSet<String> = names
                     .chain(alone)
+                    .chain(defined)
                     .chain(in_code)
                     .chain(paths)
                     .chain(&hit.submodules)
@@ -436,7 +662,7 @@ pub struct History {
     target: CommitId,
     /// 미리 알려 준 문장들의 이름과 경로
     expected: Wanted,
-    /// git dir과 근거 커밋마다
+    /// git dir과 범위마다
     kept: HashMap<(PathBuf, String), Scan>,
     /// 보관한 것이 나온 git 출력의 합. 읽는 바이트의 상한까지만 보관함
     held: u64,
@@ -490,7 +716,7 @@ impl History {
         let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut order = Vec::new();
         let mut scanned = HashSet::new();
-        for (r, _) in evidence {
+        for (r, check) in evidence {
             let since = match repo.resolve_commit(&r.commit) {
                 Ok(Some(since)) => since,
                 Ok(None) | Err(Error::Timeout | Error::OutputTooLarge) => {
@@ -499,26 +725,44 @@ impl History {
                 }
                 Err(e) => return Err(e),
             };
-            // 조상이 아니면 그 뒤의 커밋이라는 말이 성립하지 않음
-            if !matches!(repo.is_ancestor(&since, &self.target), Ok(true)) {
-                complete = false;
-            }
-            if !scanned.insert(since.as_str().to_owned()) {
-                continue;
-            }
-            match self.hits(repo, &since, &wanted) {
-                Ok((hits, all)) => {
-                    complete &= all;
-                    for (commit, matched) in hits {
-                        if !found.contains_key(&commit) {
-                            order.push(commit.clone());
-                        }
-                        found.entry(commit).or_default().extend(matched);
-                    }
+            // 대신 삼은 커밋이 있으면 근거 커밋과의 차이를 보고 그 뒤를 봄
+            let anchor = check.anchor.as_ref().filter(|a| a.read == since.as_str());
+            let merged = match anchor {
+                Some(a) => match repo.resolve_commit(&a.merged) {
+                    Ok(merged) => merged,
+                    Err(Error::Timeout | Error::OutputTooLarge) => None,
+                    Err(e) => return Err(e),
+                },
+                None => None,
+            };
+            let ranges = match (anchor, merged) {
+                (Some(a), Some(merged)) => vec![Range::Diff(a.clone()), Range::Since(merged)],
+                _ => vec![Range::Since(since)],
+            };
+            for range in ranges {
+                // 조상이 아니면 그 뒤의 커밋이라는 말이 성립하지 않음
+                if let Range::Since(c) = &range
+                    && !matches!(repo.is_ancestor(c, &self.target), Ok(true))
+                {
+                    complete = false;
                 }
-                // 다 읽지 못함. 「확인됨」을 주지 않게 표시만 남김
-                Err(Error::OutputTooLarge | Error::Timeout | Error::Git(_)) => complete = false,
-                Err(e) => return Err(e),
+                if !scanned.insert(range.key()) {
+                    continue;
+                }
+                match self.hits(repo, &range, &wanted) {
+                    Ok((hits, all)) => {
+                        complete &= all;
+                        for (commit, matched) in hits {
+                            if !found.contains_key(&commit) {
+                                order.push(commit.clone());
+                            }
+                            found.entry(commit).or_default().extend(matched);
+                        }
+                    }
+                    // 다 읽지 못함. 「확인됨」을 주지 않게 표시만 남김
+                    Err(Error::OutputTooLarge | Error::Timeout | Error::Git(_)) => complete = false,
+                    Err(e) => return Err(e),
+                }
             }
         }
         // 잘린 이력에서는 빠진 커밋이 있을 수 있음
@@ -537,14 +781,14 @@ impl History {
         })
     }
 
-    /// `since` 뒤에서 `wanted`에 걸리는 커밋과, 건너뛴 것이 없는지
+    /// `range`에서 `wanted`에 걸리는 커밋과, 건너뛴 것이 없는지
     fn hits(
         &mut self,
         repo: &Session,
-        since: &CommitId,
+        range: &Range,
         wanted: &Wanted,
     ) -> Result<(Hits, bool), Error> {
-        let key = (repo.git_dir().to_owned(), since.as_str().to_owned());
+        let key = (repo.git_dir().to_owned(), range.key());
         if let Some(scan) = self.kept.get(&key).filter(|s| s.wanted.covers(wanted)) {
             // 다시 읽었을 때와 같이 셈. 마감이 지났거나 남은 바이트가 모자라면 실패
             for bytes in scan.bytes {
@@ -560,7 +804,7 @@ impl History {
         {
             self.reads += 1;
         }
-        let scan = scan(repo, since, &self.target, all)?;
+        let scan = scan(repo, range, &self.target, all)?;
         let out = (scan.pick(wanted), scan.all);
         let size: u64 = scan.bytes.iter().sum();
         if self.held + size <= repo.limits().total_bytes {
@@ -583,18 +827,18 @@ pub fn related_to_claim(
 
 type Hits = Vec<(String, BTreeSet<String>)>;
 
-fn scan(
-    repo: &Session,
-    since: &CommitId,
-    target: &CommitId,
-    wanted: Wanted,
-) -> Result<Scan, Error> {
-    let range = format!("{}..{}", since.as_str(), target.as_str());
-    // 병합 커밋은 부모마다 견줌. 한쪽을 그대로 고른 병합도 드러남
+fn scan(repo: &Session, range: &Range, target: &CommitId, wanted: Wanted) -> Result<Scan, Error> {
+    let (command, ends) = match range {
+        // 병합 커밋은 부모마다 견줌. 한쪽을 그대로 고른 병합도 드러남
+        Range::Since(since) => (
+            ["log", "--diff-merges=separate"],
+            vec![format!("{}..{}", since.as_str(), target.as_str())],
+        ),
+        Range::Diff(a) => (["diff-tree", "-r"], vec![a.read.clone(), a.merged.clone()]),
+    };
     let log = |extra: &[&str]| {
-        let mut args = vec![
-            "log",
-            "--diff-merges=separate",
+        let mut args = command.to_vec();
+        args.extend_from_slice(&[
             "--no-renames",
             "--no-ext-diff",
             "--no-textconv",
@@ -604,9 +848,10 @@ fn scan(
             "--no-color",
             "--encoding=UTF-8",
             "-O/dev/null",
-        ];
+        ]);
         args.extend_from_slice(extra);
-        args.extend_from_slice(&["--end-of-options", &range]);
+        args.push("--end-of-options");
+        args.extend(ends.iter().map(String::as_str));
         repo.run(&args)
     };
     let names: HashSet<&str> = wanted
@@ -625,10 +870,17 @@ fn scan(
     let mut all = true;
 
     // 커밋 설명과 건드린 경로. `--raw`는 서브모듈을 모드로 알려 줌
-    let out = log(&["-z", "--format=%x01%H%x00%B", "--raw"])?;
+    // 두 커밋의 차이에는 커밋 머리가 없음
+    let (format, mut commit): (&[&str], _) = match range {
+        Range::Since(_) => (&["--format=%x01%H%x00%B"], String::new()),
+        Range::Diff(_) => (&[], range.key()),
+    };
+    if !commit.is_empty() {
+        order.push(commit.clone());
+    }
+    let out = log(&[&["-z", "--raw"], format].concat())?;
     let mut bytes = [out.len() as u64, 0];
     let mut tokens = out.split(|b| *b == 0).map(String::from_utf8_lossy);
-    let mut commit = String::new();
     while let Some(token) = tokens.next() {
         let token = token.trim_start_matches('\n');
         if let Some(hash) = token.strip_prefix('\u{1}') {
@@ -637,6 +889,7 @@ fn scan(
             let message = tokens.next().unwrap_or_default();
             mentioned(&message, &names, &mut meter, |n| {
                 keep(&mut hits, &commit, n, |h| &mut h.names);
+                0
             })?;
         } else if !token.is_empty() {
             let Some(path) = tokens.next() else { break };
@@ -674,9 +927,12 @@ fn scan(
     }
 
     // 바뀐 줄. `--text`로 저장소 속성이 차이를 숨기지 못하게 함
-    let out = log(&["-p", "--text", "-U0", "--format=%x01%H"])?;
+    let (format, mut commit): (&[&str], _) = match range {
+        Range::Since(_) => (&["--format=%x01%H"], String::new()),
+        Range::Diff(_) => (&[], range.key()),
+    };
+    let out = log(&[&["-p", "--text", "-U0"], format].concat())?;
     bytes[1] = out.len() as u64;
-    let mut commit = String::new();
     // 지금 읽는 파일의 확장자와, `@@` 앞의 머리인지
     let mut kind = String::new();
     let mut header = true;
@@ -691,8 +947,20 @@ fn scan(
             header = false;
         } else if matches!(line.first(), Some(b'+' | b'-' | b' ')) {
             let line = String::from_utf8_lossy(line);
+            let braced = line.trim_end().ends_with('{');
             mentioned(&line, &names, &mut meter, |n| {
                 keep(&mut hits, &commit, n, |h| &mut h.names);
+                // 이 커밋에서 이미 정의로 적은 이름은 다시 보지 않음
+                let known = hits.get(&commit).is_some_and(|h| h.defined.contains(n));
+                if known || !is_generic(n) {
+                    return 0;
+                }
+                let at = n.as_ptr() as usize - line.as_ptr() as usize;
+                let (found, read) = defines(&line, at, n.len(), braced);
+                if found {
+                    keep(&mut hits, &commit, n, |h| &mut h.defined);
+                }
+                read
             })?;
             let code = !header && !is_prose(&kind) && !is_comment(&kind, &line[1..]);
             mentioned_foreign(&line, &names, &mut foreign, code, &mut meter, |n, found| {
@@ -953,7 +1221,7 @@ mod tests {
             bytes: 0,
         };
         let line = "word ".repeat(100_000);
-        let got = mentioned(&line, &HashSet::new(), &mut meter, |_| {});
+        let got = mentioned(&line, &HashSet::new(), &mut meter, |_| 0);
         assert!(matches!(got, Err(Error::Timeout)), "{got:?}");
     }
 
