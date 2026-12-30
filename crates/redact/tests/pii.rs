@@ -302,3 +302,83 @@ fn resident_ids() {
         assert_eq!(r.text(&text), text);
     }
 }
+
+/// 번호 조각: 생년월일 여섯 자리와 일곱 자리
+fn birth_and_tail() -> (String, String) {
+    (["90", "01", "01"].concat(), ["1", "234", "567"].concat())
+}
+
+fn assert_masked(cases: &[(String, String)]) {
+    let r = Redactor::new::<&str>([]);
+    for (text, expected) in cases {
+        let masked = r.text(text);
+        assert_eq!(&masked, expected, "{text}");
+        assert_eq!(&r.text(&masked), expected, "{text}");
+    }
+}
+
+#[test]
+fn resident_id_split_by_one_space() {
+    let (birth, tail) = birth_and_tail();
+    let mark = "[가림:resident-id]";
+    assert_masked(&[
+        (format!("{birth} {tail}"), mark.to_owned()),
+        (
+            format!("주민번호 {birth} {tail}"),
+            format!("주민번호 {mark}"),
+        ),
+        (format!("{birth} 1******"), mark.to_owned()),
+    ]);
+}
+
+#[test]
+fn resident_id_hidden_tail() {
+    let (birth, _) = birth_and_tail();
+    let mark = "[가림:resident-id]";
+    let mut cases = Vec::new();
+    for hide in ["*", "＊", "●", "○", "•", "x", "X", "#"] {
+        cases.push((format!("{birth}-1{}", hide.repeat(6)), mark.to_owned()));
+        cases.push((format!("{birth}-{}", hide.repeat(7)), mark.to_owned()));
+    }
+    assert_masked(&cases);
+}
+
+/// 붙여 쓴 13자리의 예외는 `17`, `18`뿐
+#[test]
+fn resident_id_plain_exception_is_narrow() {
+    let tail = ["3", "234", "567"].concat();
+    let mark = "[가림:resident-id]";
+    let mut cases = Vec::new();
+    for year in ["15", "16", "19"] {
+        cases.push((format!("{year}{}{tail}", "0315"), mark.to_owned()));
+    }
+    for year in ["17", "18"] {
+        let plain = format!("{year}{}{tail}", "0315");
+        cases.push((plain.clone(), plain));
+    }
+    assert_masked(&cases);
+}
+
+#[test]
+fn resident_id_labels() {
+    let plain = ["17", "0315", "3", "234567"].concat();
+    let mark = "[가림:resident-id]";
+    let cases: Vec<(String, String)> = [
+        "residentNumber=",
+        "\"residentRegistrationNumber\":\"",
+        "resident_no=",
+        "residentId: ",
+        "jumin=",
+        "juminNo ",
+        "외국인번호 ",
+        "외국인 번호: ",
+        "foreignerNumber=",
+    ]
+    .iter()
+    .map(|label| (format!("{label}{plain}"), format!("{label}{mark}")))
+    .collect();
+    assert_masked(&cases);
+    // 미국의 번호 이름은 이름표로 치지 않음
+    let other = format!("ssn={plain}");
+    assert_masked(&[(other.clone(), other)]);
+}
