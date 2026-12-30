@@ -36,8 +36,8 @@ fn unverified(reason: Option<Unverifiable>) -> Status {
     }
 }
 
-fn of(support: Support) -> Option<Status> {
-    Some(match support {
+fn of(support: Support) -> Status {
+    match support {
         Support::Code(c) => match c.state {
             EvidenceState::Same if c.commit_found && c.on_target => Status::Confirmed,
             EvidenceState::Same | EvidenceState::Ambiguous => Status::RecordOnly,
@@ -51,10 +51,10 @@ fn of(support: Support) -> Option<Status> {
             EvidenceState::Changed => Status::Changed,
             _ => unverified(c.reason),
         },
-        // 지난 실행 결과는 상태를 올리지도 내리지도 않음
-        Support::Test(_) => return None,
+        // 지난 실행은 지금 통과하는지 말해 주지 않아 확인됨이 아님
+        Support::Test(t) => t.reason.map_or(Status::RecordOnly, |r| unverified(Some(r))),
         Support::Record => Status::RecordOnly,
-    })
+    }
 }
 
 /// 문장의 상태. 근거들 가운데 가장 낮은 것을 따르고, 근거가 없으면 모름.
@@ -69,12 +69,8 @@ pub fn claim_status(
     if supports.is_empty() {
         return (Status::Unknown, Vec::new());
     }
-    let statuses: Vec<Status> = supports.iter().filter_map(|s| of(*s)).collect();
-    let mut status = if statuses.is_empty() {
-        Status::RecordOnly
-    } else {
-        Status::lowest(&statuses)
-    };
+    let statuses: Vec<Status> = supports.iter().map(|s| of(*s)).collect();
+    let mut status = Status::lowest(&statuses);
 
     let mut caveats = Vec::new();
     if !fresh {

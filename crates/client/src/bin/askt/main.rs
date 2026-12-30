@@ -1,0 +1,29 @@
+//! `askt` 명령. 하위 명령마다 파일 하나
+
+mod verify;
+
+use std::io::Write;
+use std::process::ExitCode;
+
+const USAGE: &str = "사용법: askt <명령>
+
+  verify   근거 목록이 지금 코드에서도 맞는지 판정함. `askt verify --help`
+";
+
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.first().and_then(|a| a.to_str()) {
+        Some("verify") => verify::run(&args[1..]),
+        Some("-h" | "--help") => say(USAGE),
+        Some("-V" | "--version") => say(concat!("askt ", env!("CARGO_PKG_VERSION"), "\n")),
+        _ => {
+            let _ = std::io::stderr().write_all(USAGE.as_bytes());
+            ExitCode::from(verify::INVALID)
+        }
+    }
+}
+
+fn say(text: &str) -> ExitCode {
+    let _ = std::io::stdout().write_all(text.as_bytes());
+    ExitCode::SUCCESS
+}

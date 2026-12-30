@@ -13,6 +13,13 @@ dependencies = [
 [[package]]
 name = "askt-client"
 version = "0.0.0"
+dependencies = [
+ "askt-evidence",
+ "askt-proto",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "askt-evidence"

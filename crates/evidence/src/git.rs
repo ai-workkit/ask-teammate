@@ -57,7 +57,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotARepository(p) => write!(f, "git 저장소의 맨 위 폴더가 아님: {}", p.display()),
-            Self::NoDefaultBranch => write!(f, "origin의 기본 브랜치를 알 수 없음"),
+            Self::NoDefaultBranch => write!(
+                f,
+                "origin의 기본 브랜치를 알 수 없음. `git remote set-head origin -a`로 정함"
+            ),
             Self::GitNotFound => write!(f, "PATH의 절대 경로에서 git을 찾지 못함"),
             Self::Spawn(e) => write!(f, "git을 실행하지 못함: {e}"),
             Self::Git(s) => write!(f, "git 실패: {s}"),
