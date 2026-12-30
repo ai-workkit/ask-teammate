@@ -46,9 +46,9 @@ const SECRET_WORDS: [&str; 6] = [
 
 /// 위 낱말이 든 이름이라도 남기는 소스와 문서의 확장자. 내용은 가림을 거침.
 /// 셸 스크립트와 자료 파일은 값을 적어 두기 쉬워 넣지 않음
-const SOURCE: [&str; 21] = [
+const SOURCE: [&str; 25] = [
     "c", "cc", "cjs", "cpp", "cs", "go", "h", "java", "js", "jsx", "kt", "md", "mjs", "php", "py",
-    "rb", "rs", "swift", "ts", "tsx", "vue",
+    "rb", "rs", "swift", "ts", "tsx", "vue", "scala", "dart", "html", "sql",
 ];
 
 /// 비밀값이 든 파일의 정해진 이름
@@ -61,7 +61,7 @@ const SECRET_FILES: [&str; 14] = [
     ".s3cfg",
     ".secret",
     ".secrets",
-    "env",
+    "wp-config.php",
     "auth.json",
     "key.properties",
     "keystore.properties",
@@ -128,14 +128,19 @@ pub fn is_secret_path(path: &str) -> bool {
     let source = file
         .rsplit_once('.')
         .is_some_and(|(_, extension)| SOURCE.contains(&extension));
-    format!("/{path}").ends_with("/.config/gh/hosts.yml")
+    let whole = format!("/{path}");
+    ["/.config/gh/hosts.yml", "/.m2/settings.xml"]
+        .iter()
+        .any(|end| whole.ends_with(end))
+        // `env`라는 폴더에는 소스가 흔해 파일 이름일 때만 뺌
+        || file == "env"
+        || file.starts_with("env.") && !source
         || path.split('/').any(|part| {
             let part = part.trim_end_matches('~');
             let mut pieces = part.split('.');
             let stem = pieces.next().unwrap_or_default();
             let starts = [
                 ".env",
-                "env.",
                 ".vault",
                 ".docker.",
                 "id_rsa",
@@ -144,7 +149,7 @@ pub fn is_secret_path(path: &str) -> bool {
                 "id_ed25519",
             ];
             pieces.any(|p| SECRET_EXTENSIONS.contains(&p))
-                || (starts.iter().any(|s| part.starts_with(s)) && !(source && stem == "env"))
+                || starts.iter().any(|s| part.starts_with(s))
                 || SECRET_FILES.contains(&part)
                 || stem == "kubeconfig"
                 || part.ends_with("_rsa")
@@ -483,6 +488,11 @@ mod tests {
             "secrets.sh",
             "service-account.json",
             "gcp/service-account-prod.yaml",
+            "wp-config.php",
+            "site/WP-Config.php",
+            ".m2/settings.xml",
+            "home/.m2/settings.xml",
+            "config/env",
             ".npmrc",
             "a/.netrc",
             ".pypirc.bak",
@@ -515,6 +525,14 @@ mod tests {
             "config/environment.yml",
             "tokenizer.json",
             "src/keyboard.ts",
+            "src/env/server.ts",
+            "env/README.txt",
+            "env.d/base.yml",
+            "maven/settings.xml",
+            "app/Secrets.scala",
+            "lib/credentials.dart",
+            "web/password.html",
+            "db/password_reset.sql",
             "src/key.rs",
             "environment.md",
             "src/monkey.rs",

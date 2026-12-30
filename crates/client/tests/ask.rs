@@ -749,6 +749,21 @@ fn the_file_list_takes_from_every_folder() {
 }
 
 #[test]
+fn lines_of_a_crlf_file_are_shown_without_the_carriage_return() {
+    let f = Fixture::new();
+    f.commit(
+        "src/retry.ts",
+        "// 값\r\nexport const MAX_RETRY = 3;\r\n",
+        "CRLF",
+    );
+    let ai = f.answering(claims(&[RIGHT]));
+    let (code, out, _) = f.run(&ai, &["--fetched", QUESTION]);
+    assert_eq!(code, OK, "{out}");
+    assert!(out.contains("| export const MAX_RETRY = 3;\n"), "{out:?}");
+    assert!(!out.contains("\\u{d}"), "{out}");
+}
+
+#[test]
 fn a_wrong_command_is_refused_before_any_ai_call() {
     let f = Fixture::new();
     let ai = f.answering(claims(&[RIGHT]));
