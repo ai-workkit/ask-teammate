@@ -841,7 +841,7 @@ fn a_very_long_korean_word_and_many_names_end_soon() {
     for round in 1..=10 {
         fast = fast.min(time(&small));
         slow = slow.min(time(&large));
-        if round >= 3 && slow < fast * 24 {
+        if round >= 3 && slow < fast * 16 {
             println!("긴 낱말과 이름: {fast:?}에서 {slow:?}");
             return;
         }
@@ -1257,4 +1257,34 @@ fn a_file_removed_added_again_and_moved_is_still_followed() {
     let (check, _) = judge(&f.path(), &r, CLAIM);
     assert_eq!(check.state, EvidenceState::Same);
     assert_eq!(check.moved_to.expect("옮긴 곳").path, "n.ts");
+}
+
+/// 갈라진 자리에 같은 줄이 두 곳이면, 지금 남은 것이 근거의 줄인지 알 수 없어 대신 삼지 않음
+#[test]
+fn a_fork_point_with_the_line_twice_has_no_anchor() {
+    let one = "top();\ngoHome(LIMIT);\nmid();\nend();\n";
+    let two = "top();\ngoHome(LIMIT);\nmid();\ngoHome(LIMIT);\nend();\n";
+    // 가지에서 뒤의 것과 앞의 것 가운데 어느 쪽을 남겨도 같음
+    for (kept, line) in [(one, 2), ("top();\nmid();\ngoHome(LIMIT);\nend();\n", 3)] {
+        let f = Fixture::new();
+        f.write("a.ts", one);
+        f.commit("처음");
+        f.git(&["switch", "-q", "-c", "side"]);
+        f.write("a.ts", two);
+        let side = f.commit("두 곳");
+        f.git(&["switch", "-q", "main"]);
+        f.write("z", "2");
+        f.commit("z");
+        f.git(&["merge", "-q", "--no-commit", "--no-ff", &side]);
+        f.write("a.ts", one);
+        f.commit("한 곳만 남긴 병합");
+        f.git(&["switch", "-q", "-c", "feat", &side]);
+        f.write("a.ts", kept);
+        let read = f.commit("가지에서 하나를 지움");
+        f.git(&["switch", "-q", "main"]);
+        let (check, search) = judge(&f.path(), &cite(&read, "a.ts", line), CLAIM);
+        assert_eq!(check.state, EvidenceState::Same, "{line}");
+        assert!(check.anchor.is_none(), "{line} {:?}", check.anchor);
+        assert_eq!(status_after_reading(&check, &search), Status::RecordOnly);
+    }
 }
