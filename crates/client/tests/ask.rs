@@ -623,6 +623,91 @@ fn lines_of_a_crlf_file_are_shown_without_the_carriage_return() {
     assert!(!out.contains("\\u{d}"), "{out}");
 }
 
+/// 설정 파일에 흔한 모양의 지어낸 비밀값이 AI 입력과 화면에 없고, 가린 뒤에도 줄 번호가 원문과 같음
+#[test]
+fn made_up_secrets_in_config_files_are_masked_and_lines_still_match() {
+    let f = Fixture::new();
+    let fake = |n: u8| format!("Zq7mFake{n}Kd41xy");
+    let files = [
+        (
+            "element.xml",
+            format!(
+                "<db>\n  <password>\n    {}\n  </password>\n  <note>password end</note>\n</db>\n",
+                fake(1)
+            ),
+        ),
+        (
+            "attribute.xml",
+            format!("<add key=\"password\" value=\"{}\" />\n", fake(2)),
+        ),
+        (
+            "strings.xml",
+            format!("<string name=\"db_password\">{}</string>\n", fake(3)),
+        ),
+        (
+            "Info.plist",
+            format!("<key>password</key>\n<string>{}</string>\n", fake(4)),
+        ),
+        (
+            "settings.php",
+            format!(
+                "<?php\ndefine('DB_PASSWORD', '{}');\n// password end\n",
+                fake(5)
+            ),
+        ),
+        (
+            "database.php",
+            format!("'password' => env('DB_PASSWORD', '{}'),\n", fake(6)),
+        ),
+    ];
+    for (name, content) in &files {
+        f.commit(name, content, "설정 추가");
+    }
+    let all: Vec<u64> = (1..=files.len() as u64).collect();
+    let answer = claims(&[("password 설정이 있어요.", &all)]);
+    let ai = f.ai(&[
+        &[init(), result(json!({"terms": ["password"]}))],
+        &[init(), answer],
+    ]);
+    let (_, out, err) = f.run(&ai, &["--fetched", "password?"]);
+    let sent = f.read("prompt-2");
+    for n in 1..=files.len() as u8 {
+        assert!(!sent.contains(&fake(n)), "{n} {sent}");
+        assert!(!out.contains(&fake(n)), "{n} {out}");
+    }
+    for (name, _) in &files {
+        assert!(
+            out.contains(&format!("{name}:")),
+            "{name}이 화면에 없음 {out}{err}"
+        );
+    }
+    let sent = data(&f, 2);
+    let items = sent["evidence"].as_array().unwrap();
+    for (name, content) in &files {
+        let item = items
+            .iter()
+            .find(|i| i["path"] == *name)
+            .unwrap_or_else(|| panic!("{name}이 근거에 없음 {out}{err}"));
+        let shown = item["text"].as_str().unwrap();
+        assert!(shown.contains("가림"), "{name} {shown}");
+        let first = item["lines"][0].as_u64().unwrap() as usize;
+        let last = item["lines"][1].as_u64().unwrap() as usize;
+        let original: Vec<&str> = content
+            .lines()
+            .skip(first - 1)
+            .take(last - first + 1)
+            .collect();
+        let shown: Vec<&str> = shown.lines().collect();
+        assert_eq!(shown.len(), original.len(), "{name} {shown:?}");
+        // 비밀값이 없는 줄은 같은 번호에 그대로 있음
+        for (shown, original) in shown.iter().zip(original) {
+            if !original.contains("Zq7mFake") {
+                assert_eq!(*shown, original, "{name}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_wrong_command_is_refused_before_any_ai_call() {
     let f = Fixture::new();
