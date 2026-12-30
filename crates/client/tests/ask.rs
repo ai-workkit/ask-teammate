@@ -205,10 +205,8 @@ fn a_claim_backed_by_the_current_code_is_shown_with_its_lines_and_the_cost() {
     let (code, out, err) = f.run(&ai, &["--fetched", QUESTION]);
     assert_eq!(code, OK, "{out}{err}");
     assert!(out.contains("MAX_RETRY 값은 3이에요."), "{out}");
-    assert!(
-        out.contains("\n    근거 줄은 있음, 문장이 맞는지는 확인하지 않음 [1]\n"),
-        "{out}"
-    );
+    assert!(out.contains("\n  MAX_RETRY 값은 3이에요. [1]\n"), "{out}");
+    assert!(out.contains("문장이 맞는지는 확인하지 않음"), "{out}");
     assert!(!out.contains("근거 그대로"), "{out}");
     assert!(out.contains("src/retry.ts:1-1"), "{out}");
     assert!(out.contains("| export const MAX_RETRY = 3;"), "{out}");
@@ -224,8 +222,11 @@ fn without_a_fresh_fetch_no_claim_is_marked_unchanged() {
     let ai = f.answering(claims(&[RIGHT]));
     let (code, out, _) = f.run(&ai, &[QUESTION]);
     assert_eq!(code, UNDECIDED, "{out}");
-    assert!(out.contains("확인 못 함 [1]"), "{out}");
-    assert!(!out.contains("근거 줄은 있음"), "{out}");
+    assert!(
+        out.contains("원격을 방금 받지 않아 지금도 맞는지는 확인 못 함"),
+        "{out}"
+    );
+    assert!(!out.contains("근거 그대로"), "{out}");
 }
 
 #[test]
@@ -1261,6 +1262,93 @@ fn a_search_term_too_common_to_read_is_named_on_the_screen() {
     );
     assert!(
         out.contains("모름: 너무 흔한 검색어를 빼서 근거를 찾지 못함"),
+        "{out}"
+    );
+}
+
+/// 주의는 답에 한 번만 적고, 상태가 다른 문장만 따로 표시함
+#[test]
+fn the_caution_is_written_once_and_only_a_different_sentence_is_marked() {
+    let f = Fixture::new();
+    let two = claims(&[RIGHT, ("MAX_RETRY는 3이에요.", &[1])]);
+    for fetched in [true, false] {
+        let ai = f.answering(two.clone());
+        let args: &[&str] = if fetched {
+            &["--fetched", QUESTION]
+        } else {
+            &[QUESTION]
+        };
+        let (code, out, _) = f.run(&ai, args);
+        assert_eq!(code, if fetched { OK } else { UNDECIDED }, "{out}");
+        assert!(
+            out.contains("\n  MAX_RETRY 값은 3이에요. [1]\n  MAX_RETRY는 3이에요. [1]\n"),
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("문장이 맞는지는 확인하지 않음").count(),
+            1,
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("확인 못 함").count(),
+            usize::from(!fetched),
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("--fetched").count(),
+            usize::from(!fetched),
+            "{out}"
+        );
+        for n in 1..=2 {
+            let _ = fs::remove_file(f.log().join(format!("prompt-{n}")));
+        }
+    }
+}
+
+/// 조각은 문장의 낱말이 든 줄 둘레만 보이고 `--full`로 다 봄
+#[test]
+fn evidence_is_cut_short_around_the_words_of_the_answer() {
+    let f = Fixture::new();
+    let filler: String = (1..=4).map(|n| format!("// 앞줄 {n}\n")).collect();
+    let after: String = (1..=4).map(|n| format!("// 뒷줄 {n}\n")).collect();
+    f.commit(
+        "src/retry.ts",
+        &format!("{filler}export const MAX_RETRY = 3;\n{after}"),
+        "긴 파일",
+    );
+    let ai = f.answering(claims(&[RIGHT]));
+    let (_, short, _) = f.run(&ai, &["--fetched", QUESTION]);
+    assert!(
+        short.contains("| // 앞줄 4\n      | export const MAX_RETRY = 3;\n      | // 뒷줄 1\n"),
+        "{short}"
+    );
+    assert!(
+        !short.contains("앞줄 3") && !short.contains("뒷줄 2"),
+        "{short}"
+    );
+    assert!(short.contains("줄 더(`--full`)"), "{short}");
+    for n in 1..=2 {
+        let _ = fs::remove_file(f.log().join(format!("prompt-{n}")));
+    }
+    let (_, full, _) = f.run(&ai, &["--fetched", "--full", QUESTION]);
+    assert!(full.contains("앞줄 2") && full.contains("뒷줄 3"), "{full}");
+    assert!(!full.contains("줄 더("), "{full}");
+}
+
+/// 뺀 문장은 걸린 까닭의 종류마다 셈
+#[test]
+fn dropped_sentences_are_counted_by_why_they_were_dropped() {
+    let f = Fixture::new();
+    let ai = f.answering(claims(&[
+        RIGHT,
+        ("MAX_RETRY 값은 7이에요.", &[1]),
+        ("MAX_DELAY 값이 있어요.", &[1]),
+        ("MAX_WAIT 값이 있어요.", &[1]),
+        ("MAX_RETRY 값이 있어요.", &[9]),
+    ]));
+    let (_, out, _) = f.run(&ai, &["--fetched", QUESTION]);
+    assert!(
+        out.contains("뺀 문장 4개(근거에 없는 숫자 1, 근거에 없는 이름 2, 없는 근거 번호 1)"),
         "{out}"
     );
 }
