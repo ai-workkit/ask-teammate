@@ -322,3 +322,21 @@ fn a_commit_outside_the_default_branch_cannot_confirm() {
     };
     assert_eq!(status(&check, &complete, &[], true).0, Status::RecordOnly);
 }
+
+#[test]
+fn a_huge_single_line_or_a_very_deep_path_is_not_read_to_the_end() {
+    // 낱말 하나가 600KB인 한 줄, 폴더가 100겹인 경로
+    let deep = format!("{}end.ts", "d/".repeat(100));
+    let long = "a/".repeat(300_000);
+    for (path, content) in [("big.txt", long.as_str()), (deep.as_str(), "x\n")] {
+        let (f, r) = setup();
+        f.write(path, content);
+        f.commit("큰 것");
+        let started = std::time::Instant::now();
+        let (check, search) = judge(&f.path(), &r, CLAIM);
+        println!("{}: {:?}", &path[..3], started.elapsed());
+        assert!(!search.complete, "{}", &path[..3]);
+        let read: Vec<&str> = commits(&search);
+        assert_ne!(status(&check, &search, &read, true).0, Status::Confirmed);
+    }
+}
