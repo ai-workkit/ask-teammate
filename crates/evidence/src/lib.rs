@@ -4,6 +4,7 @@ mod code;
 mod enclosing;
 mod git;
 mod history;
+mod matcher;
 mod other;
 mod related;
 mod verdict;

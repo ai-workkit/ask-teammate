@@ -147,6 +147,8 @@ fn classify(line: &str, top: bool) -> Definition<'_> {
                 }
                 return Definition::Function(name);
             }
+            // 키워드마다 줄을 다시 훑지 않게 처음 것만 봄. 이름이 없으면 아래의 모양으로 판단
+            break;
         }
         if CONTAINER.contains(&word) {
             let mut names = Vec::new();
@@ -172,6 +174,7 @@ fn classify(line: &str, top: bool) -> Definition<'_> {
             if !names.is_empty() {
                 return Definition::Container(names);
             }
+            break;
         }
         if VALUE.contains(&word)
             && let Some(&(_, name)) = all.get(i + 1)

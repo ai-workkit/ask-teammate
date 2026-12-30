@@ -5,6 +5,7 @@
 //! 다 찾았다고 말할 수 없으면 `complete`가 거짓
 
 use crate::git::{CommitId, Error, Repo, Session};
+use crate::matcher::Matcher;
 use crate::{CodeCheck, CodeRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -17,6 +18,9 @@ const MAX_PARTS: usize = 8;
 /// 찾는 이름은 이보다 짧음. 경로의 길이와 깊이 상한이기도 함(시작값)
 const MAX_TOKEN: usize = 4096;
 const MAX_DEPTH: usize = 64;
+/// 나눠 쓰는 이력에 미리 합치는 이름의 수와 바이트 상한(시작값)
+const MAX_SHARED_NAMES: usize = 10_000;
+const MAX_SHARED_BYTES: usize = 256 * 1024;
 /// 이만큼 처리할 때마다 마감 시각을 봄
 const TIME_CHECK_BYTES: usize = 64 * 1024;
 
@@ -216,7 +220,7 @@ enum Found {
 fn mentioned_foreign(
     line: &str,
     names: &HashSet<&str>,
-    foreign: &[&str],
+    foreign: &mut Matcher,
     code: bool,
     meter: &mut Meter,
     mut hit: impl FnMut(&str, Found),
@@ -239,12 +243,7 @@ fn mentioned_foreign(
             }
         }
         if code {
-            for name in foreign {
-                meter.add(name.len())?;
-                if word.contains(name) {
-                    hit(name, Found::Code);
-                }
-            }
+            foreign.find(word, |n| meter.add(n), |name| hit(name, Found::Code))?;
         }
     }
     Ok(())
@@ -458,9 +457,24 @@ impl History {
         }
     }
 
-    /// 뒤에 물을 문장과 근거를 미리 알려 줌. 알리지 않아도 결과는 같고 다시 읽을 뿐임
+    /// 뒤에 물을 문장과 근거를 미리 알려 줌. 알리지 않아도 결과는 같고 다시 읽을 뿐임.
+    ///
+    /// 합친 이름이 상한을 넘게 되는 문장은 담지 않음. 그 문장은 제 이름만으로 따로 읽음
     pub fn expect(&mut self, claim: &str, evidence: &[(&CodeRef, &CodeCheck)]) {
-        self.expected.add(&wanted(claim, evidence).0);
+        let more = wanted(claim, evidence).0;
+        let (mut count, mut bytes) = (0, 0);
+        let new_names = more.names.difference(&self.expected.names);
+        for name in new_names.chain(more.loose.difference(&self.expected.loose)) {
+            count += 1;
+            bytes += name.len();
+        }
+        for name in self.expected.names.iter().chain(&self.expected.loose) {
+            count += 1;
+            bytes += name.len();
+        }
+        if count <= MAX_SHARED_NAMES && bytes <= MAX_SHARED_BYTES {
+            self.expected.add(&more);
+        }
     }
 
     /// 한 문장의 근거들에 대한 반대 증거. `claim`은 답의 문장
@@ -601,11 +615,9 @@ fn scan(
         .chain(&wanted.loose)
         .map(String::as_str)
         .collect();
-    let foreign: Vec<&str> = names
-        .iter()
-        .copied()
-        .filter(|n| n.chars().all(is_foreign))
-        .collect();
+    let mut foreign = Matcher::new(names.iter().copied().filter(|n| n.chars().all(is_foreign)));
+    // 이름이 많으면 만드는 데도 시간이 듦
+    repo.check_time()?;
     let mut hits: HashMap<String, Hit> = HashMap::new();
     let mut order = Vec::new();
 
@@ -643,12 +655,11 @@ fn scan(
             }
             // 붙은 꼴의 파일 이름(`최대횟수설정.py`). 문서의 이름은 글월로 봄
             if !path.is_ascii() && !is_prose(extension(&path)) {
-                for name in &foreign {
-                    meter.add(name.len())?;
-                    if path.contains(name) {
-                        keep(&mut hits, &commit, name, |h| &mut h.in_code);
-                    }
-                }
+                foreign.find(
+                    &path,
+                    |n| meter.add(n),
+                    |name| keep(&mut hits, &commit, name, |h| &mut h.in_code),
+                )?;
             }
             // 경로 전체와 `/` 뒤의 끝부분들
             let tails =
@@ -684,7 +695,7 @@ fn scan(
                 keep(&mut hits, &commit, n, |h| &mut h.names);
             })?;
             let code = !header && !is_prose(&kind) && !is_comment(&kind, &line[1..]);
-            mentioned_foreign(&line, &names, &foreign, code, &mut meter, |n, found| {
+            mentioned_foreign(&line, &names, &mut foreign, code, &mut meter, |n, found| {
                 let of: fn(&mut Hit) -> &mut BTreeSet<String> = match found {
                     Found::Word => |h| &mut h.names,
                     Found::Alone => |h| &mut h.alone,
@@ -1036,6 +1047,22 @@ mod tests {
             assert_eq!(got.related.len(), usize::from(i == 0), "{i}");
         }
         assert_eq!(history.reads, 1);
+    }
+
+    /// 미리 알려 합치는 이름에는 상한이 있고, 담지 못한 문장도 같은 결과가 나옴
+    #[test]
+    fn the_names_announced_together_are_capped() {
+        let s = Shared::new();
+        let mut history = History::new(s.target.clone());
+        let (_, r, check) = &s.claims[0];
+        for i in 0..40 {
+            let claim: String = (0..900).map(|j| format!("name_{i}_{j} ")).collect();
+            history.expect(&claim, &[(r, check)]);
+        }
+        assert!(history.expected.names.len() <= MAX_SHARED_NAMES);
+        for i in 0..3 {
+            assert_eq!(s.ask(&mut history, i, Limits::default()), s.alone(i), "{i}");
+        }
     }
 
     /// 보관 합계가 읽는 바이트의 상한을 넘으면 더 보관하지 않고 다시 읽음. 결과는 같음

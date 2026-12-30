@@ -802,3 +802,23 @@ fn a_korean_word_attached_to_others_in_prose_is_passed_over() {
         );
     }
 }
+
+/// 아주 긴 한글 낱말과 많은 이름이 만나도 낱말 길이에 비례해 끝남
+#[test]
+fn a_very_long_korean_word_and_many_names_end_soon() {
+    // 조사로 끝나지 않는 두 글자 이름 900개와, 그 첫 글자만 이어진 긴 낱말
+    let names: Vec<String> = (0..900)
+        .map(|i| {
+            let second = char::from_u32('똠' as u32 + i).unwrap();
+            format!("갂{second}")
+        })
+        .collect();
+    let long = format!("{}{}", "갂".repeat(1_000_000), names[899]);
+    let started = std::time::Instant::now();
+    let got = after_change(&names.join(" "), "b.py", &format!("{long}\n"));
+    let took = started.elapsed();
+    println!("긴 낱말과 이름 900개: {took:?}");
+    assert_eq!(got.related.len(), 1, "{got:?}");
+    assert!(got.complete, "{got:?}");
+    assert!(took.as_secs() < 4, "{took:?}");
+}
