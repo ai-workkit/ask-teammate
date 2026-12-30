@@ -16,8 +16,6 @@ const DASH: &str = "[-‐‑‒–—―－\u{2212}]";
 /// 번호를 띄우는 빈칸: 보통 빈칸, 탭, 줄바꿈 없는 빈칸(U+00A0, U+202F, U+2007), 전각 빈칸(U+3000),
 /// 좁은 빈칸(U+2009)
 const BLANK: &str = "[ \t\u{a0}\u{3000}\u{202f}\u{2009}\u{2007}]";
-/// 국제 표기의 빈칸. 탭은 빼서 diff로 더한 줄의 날짜나 정수 열을 잇지 않음
-const ABROAD_BLANK: &str = "[ \u{a0}\u{3000}\u{202f}\u{2009}\u{2007}]";
 
 /// 모양이 정해진 번호: 휴대전화, 지역 번호, 070·080·050x
 static FIXED: LazyLock<Regex> = LazyLock::new(|| {
@@ -38,7 +36,7 @@ static FIXED: LazyLock<Regex> = LazyLock::new(|| {
 /// 나누지 않고 함께 가림
 static ABROAD: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"\+[1-9](?:(?:{ABROAD_BLANK}?{DASH}{ABROAD_BLANK}?|{ABROAD_BLANK}|\.)?(?:\(\d{{1,4}}\)|\d))+"
+        r"\+[1-9](?:(?:{BLANK}?{DASH}{BLANK}?|{BLANK}|\.)?(?:\(\d{{1,4}}\)|\d))+"
     ))
 });
 
@@ -81,7 +79,8 @@ pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
     let mut abroad = Vec::new();
     for found in ABROAD.find_iter(text) {
         let start = found.start();
-        let data = at_line_start(text, start) && DATE_OR_IP.is_match(found.as_str());
+        let data = at_line_start(text, start)
+            && (DATE_OR_IP.is_match(found.as_str()) || integer_columns(found.as_str()));
         if !data && international(found.as_str()) && !glued_before(text, start) {
             abroad.push(found.end());
             spans.push((found.range(), Some("phone")));
@@ -152,6 +151,13 @@ fn labelled(text: &str, at: usize) -> bool {
     ]
     .iter()
     .any(|word| head.contains(word))
+}
+
+/// 탭으로만 나뉜 정수 열. 전화번호에는 나라 번호 뒤에 한 자리 묶음이 둘 이상 나오지 않음
+fn integer_columns(found: &str) -> bool {
+    let cells = found[1..].split('\t');
+    found[1..].bytes().all(|b| b == b'\t' || b.is_ascii_digit())
+        && cells.skip(1).filter(|cell| cell.len() == 1).count() >= 2
 }
 
 /// 국제 번호는 숫자가 9개 이상. 점으로만 끊은 것은 소수와 가리려고 점이 셋 이상

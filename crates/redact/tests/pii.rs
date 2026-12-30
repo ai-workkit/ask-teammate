@@ -477,11 +477,8 @@ fn other_blanks_split_numbers() {
         cases.push((format!("010{blank}2345{blank}6789"), phone.clone()));
         cases.push((format!("010{blank}-{blank}2345-6789"), phone.clone()));
         cases.push((format!("(02){blank}345-6789"), phone.clone()));
-        // 국제 표기는 탭으로 잇지 않음
-        if blank != "\t" {
-            cases.push((format!("+82{blank}10{blank}2345{blank}6789"), phone.clone()));
-            cases.push((format!("+1 415{blank}-{blank}555-2671"), phone.clone()));
-        }
+        cases.push((format!("+82{blank}10{blank}2345{blank}6789"), phone.clone()));
+        cases.push((format!("+1 415{blank}-{blank}555-2671"), phone.clone()));
     }
     // diff로 더한 날짜와 IP는 뒤의 빈칸이 달라도 남음
     for text in ["+2026-12-30\u{a0}10:20:30", "+192.168.100.200\u{3000}8080"] {
@@ -490,17 +487,39 @@ fn other_blanks_split_numbers() {
     assert_masked(&cases);
 }
 
-/// diff로 더한 줄의 탭은 열을 나눔. 날짜나 정수 열을 국제 번호로 잇지 않음
+/// diff로 더한 줄의 날짜와 정수 열은 남음. 정수 열은 탭으로만 나뉘고 한 자리 칸이 둘 이상인 것
 #[test]
-fn tab_columns_are_not_an_international_number() {
+fn added_date_and_integer_columns_stay() {
     let cases: Vec<(String, String)> = [
         "+1969-12-29\t1",
-        "+1\t234\t567\t890",
-        "a\n+2026-12-30\t12\t345\n",
         "+1969-12-29 1",
+        "a\n+2026-12-30\t12\t345\n",
+        "+1\t0\t3\t4500\t12000",
+        "a\n+12\t345\t6\t7\t890\n",
     ]
     .iter()
     .map(|text| ((*text).to_owned(), (*text).to_owned()))
     .collect();
     assert_masked(&cases);
+}
+
+/// 탭으로 띄워도 전화번호 꼴이면 가림. 정수 열과 구분되지 않으면 가리는 쪽
+#[test]
+fn tabbed_international_numbers_are_masked() {
+    let phone = "[가림:phone]";
+    assert_masked(&[
+        ("+82\t10-2345-6789".to_owned(), phone.to_owned()),
+        ("+82\t10\t2345\t6789".to_owned(), phone.to_owned()),
+        ("a\n+82\t10\t2345\t6789".to_owned(), format!("a\n{phone}")),
+        ("+33\t1\t23\t45\t67\t89".to_owned(), phone.to_owned()),
+        ("+1\t234\t567\t890".to_owned(), phone.to_owned()),
+        (
+            "이름\t+82\t10\t2345\t6789".to_owned(),
+            format!("이름\t{phone}"),
+        ),
+        // 줄 가운데에서는 정수 열 예외를 쓰지 않음
+        ("x +1\t0\t3\t4500\t12000".to_owned(), format!("x {phone}")),
+        // 한 자리 칸이 있어도 다른 구분자가 섞이면 번호
+        ("+1\t2\t3\t456-7890".to_owned(), phone.to_owned()),
+    ]);
 }
