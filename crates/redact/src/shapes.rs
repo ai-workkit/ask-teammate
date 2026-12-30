@@ -32,6 +32,12 @@ enum Check {
     BasicAuth,
     /// 뒤의 주소가 문서용 예시가 아님
     Url,
+    /// 설정 파일과 호출에 적은 값. 빈칸과 나중에 채우는 자리가 아니면 글자만이어도 가림
+    Literal,
+    /// `define`, `env` 기본값, `set…`에 넣은 값. `Literal`이면서 한글 문구도 가림
+    Given,
+    /// 그 밖의 호출에 넣은 값. 글자와 숫자나 기호가 섞였거나 길 때만
+    LiteralMixed,
 }
 
 struct Rule {
@@ -58,6 +64,12 @@ const P: &str = r#"(?:\\ |\\[^\s]|[\x22'][A-Za-z0-9]|[^\s'"`\\\x1c-\x1f])"#;
 const T: &str = r"[\x21\x23-\x26\x28-\x5f\x61-\x7b\x7d\x7e]";
 /// 비밀이 들었다고 보는 이름
 const NAMED: &str = "(?:password|passwd|secret|token|api_?key|(?:access|api|secret|private|encryption|signing|app|master)_?key|_pass|_pw)";
+/// 설정 파일의 요소, 속성, 호출에서 비밀값을 담는 이름의 끝. `password-policy` 같은 것은 아님
+const HOLDS: &str = concat!(
+    "(?:password|passwd|passphrase|pwd|secret|token|credentials?|api[_.-]?key",
+    "|(?:access|secret|private|encryption|signing|app|master|auth)[_.-]?key",
+    "|(?:auth|logged_in|nonce)[_-](?:key|salt)|[_.-](?:pass|pw)|(?-i:[a-z](?:Pass|Pw)))",
+);
 /// 마크다운의 굵게, 백틱과 따옴표
 const MARK: &str = r"[*_`\x22'\\]*";
 /// 키와 값 사이. JSON 안의 JSON(`\"키\": \"값\"`)도 봄
@@ -86,9 +98,59 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         "(?:secret|token|apikey|api[_-]key|access[_-]?key|private[_-]?key|credential|passphrase)";
     // 대화에서 쓰는 이름. `PASS`는 시험 결과라 소문자 `pass`만
     let spoken = r"비밀\s?번호|비번|패스워드|암호|(?:API|액세스|시크릿|인증)\s?키|토큰|비밀\s?키|시크릿|(?:api|secret|access)[ _-]?(?:key|token)|secret[ _-]access[ _-]key(?:[ \t]*\[[^\]\r\n]*\])?|password|passwd|(?-u:\b)pw(?-u:\b)|(?-i:(?-u:\b)[Pp]ass(?-u:\b))|client[ _-]secret";
+    // 설정 파일과 호출. 값 자리가 정해진 곳이라 글자만인 값도 가림(`literal`).
+    // 화면 문구나 다른 뜻으로도 흔한 자리는 글자와 숫자가 섞인 값만(`mixed`)
+    // 요소의 본문. 다음 줄, CDATA도 봄
+    let body = r"\s*(?:<!\[CDATA\[\s*)?(?P<v>[^<\s][^<\r\n]*?)\s*(?:\]\]>)?\s*</";
+    // 닫는 태그도 비밀 이름이어야 함. `Promise<Token> … </b>` 같은 코드를 남김
+    let closed = format!(r"[\w.:-]*?{HOLDS}\s*>");
+    // 이름을 담은 속성. `android:name`처럼 접두어가 붙어도 됨
+    let named = format!(r#"(?-u:\b)(?:[\w-]+:)?(?:name|key)\s*=\s*\\*["'][\w.:-]*?{HOLDS}\\*["']"#);
+    let mut literal = vec![
+        // `<password>…</password>`
+        format!(r"(?i)<[\w.:-]*?{HOLDS}(?:\s[^<>]*)?>{body}{closed}"),
+        // `<property name="password">…`, `<setting name="ApiKey"><value>…`
+        format!(
+            r"(?i)<(?:property|prop|entry|setting|item|arg)\s[^<>]*?{named}[^<>]*>(?:\s*<value>)?{body}"
+        ),
+        // `<key>API_KEY</key><string>…`, `<param-name>`·`<param-value>`, `<name>`·`<value>`
+        format!(
+            r"(?i)<(?:key|name|param-name|env-entry-name)>\s*[\w.:/-]*?{HOLDS}\s*</[\w-]+>\s*(?:<env-entry-type>[^<]*</env-entry-type>\s*)?<(?:string|value|param-value|env-entry-value)>{body}"
+        ),
+    ];
+    let mut mixed = vec![format!(r"(?i)<string\s[^<>]*?{named}[^<>]*>{body}")];
+    // 기본값이나 값을 넣는 호출
+    let takes = r"(?:define|env(?:\.str)?|getenv\w*|envor|getproperty|getordefault|environ\.get|config|fetch|set(?:property|env|default|environmentvariable|header)?)";
+    // 값을 넣는 것이 분명한 이름
+    let adds = r"(?:put|append|add|addheader|setrequestheader|header|queryparam|param|field)";
+    let mut given = Vec::new();
+    for q in ['"', '\''] {
+        let value = format!(r"\\*{q}(?P<v>[^{q}\r\n]*?[^{q}\\\r\n])\\*{q}");
+        let key = format!(r#"\\*["'][\w.-]*?{HOLDS}\\*["']"#);
+        let others = r#"(?:[\w:-]+\s*=\s*\\*["'][^"'<>\r\n]*["']\s+)*?"#;
+        // 속성 짝(순서 무관)
+        literal.push(format!(
+            r"(?i){named}\s+{others}(?:[\w-]+:)?value\s*=\s*{value}"
+        ));
+        literal.push(format!(
+            r"(?i)(?-u:\b)value\s*=\s*{value}\s+{others}{named}"
+        ));
+        // `define('DB_PASSWORD', '…')`, `config('SECRET_KEY', default='…')`
+        given.push(format!(
+            r"(?i)(?-u:\b){takes}\(\s*{key}\s*,\s*(?:default\s*=\s*)?{value}"
+        ));
+        literal.push(format!(r"(?i)(?-u:\b){adds}\(\s*{key}\s*,\s*{value}"));
+        // `env('X') ?: '…'`, `$_ENV['X'] ?? '…'`, `os.environ['X'] = '…'`, `ENV.fetch("X") {{ "…" }}`
+        given.push(format!(
+            r"(?i)(?:(?:env|getenv|environ\.get|config|fetch)\(\s*{key}\s*\)|(?:env|environ)\[\s*{key}\s*\])\s*(?:\?:|\?\?|\|\||or(?-u:\b)|=|\{{)\s*{value}"
+        ));
+        given.push(format!(r"(?i)(?-u:\b)set\w*?{HOLDS}\(\s*{value}"));
+        // 그 밖의 두 인자 호출
+        mixed.push(format!(r"(?i)\w\(\s*{key}\s*,\s*{value}"));
+    }
     // `토큰값`, `비밀번호(운영)`
     let suffix = r"(?:값)?(?:\([^()\r\n]{0,16}\))?";
-    vec![
+    let mut rules = vec![
         rule(
             "private-key",
             r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\z)".into(),
@@ -427,7 +489,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         ),
         rule(
             "url-password",
-            r#"(?i)[a-z][a-z0-9+.-]*://[^\s/:@]*:(?P<v>[^\s/'"`]{3,})@"#.into(),
+            r#"(?i)[a-z][a-z0-9+.-]*://[^\s/:]*:(?P<v>[^\s/'"`]{3,})@"#.into(),
             Check::Url,
         ),
         // 사용자 자리에 토큰만 적은 주소
@@ -436,7 +498,17 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             r"(?i)https?://(?P<v>[a-z0-9_-]{20,})@".into(),
             Check::None,
         ),
-    ]
+    ];
+    let literal = literal.into_iter().map(|p| (p, Check::Literal));
+    let given = given.into_iter().map(|p| (p, Check::Given));
+    let mixed = mixed.into_iter().map(|p| (p, Check::LiteralMixed));
+    rules.extend(
+        literal
+            .chain(given)
+            .chain(mixed)
+            .map(|(pattern, check)| rule("secret", pattern, check)),
+    );
+    rules
 });
 
 /// 자격 증명 뒤에 와도 넘기는 문서용 예시 도메인. 로컬 주소는 터널로 운영 값이 적힐 수 있어 가림
@@ -462,6 +534,28 @@ static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
 /// 접속 주소의 비밀번호 자리. 맨 `$…`는 비밀번호일 수 있어 넣지 않음
 static URL_PLACEHOLDER: LazyLock<Regex> =
     LazyLock::new(|| re(r"^(?:\$\{[A-Za-z_][\w.]*\}|<[A-Za-z_ .:-]*>|\{\{[A-Za-z_ .]*\}\}|\*+)$"));
+
+/// 설정 파일과 호출의 값 자리에서 값이 아닌 것
+static FILLED_LATER: LazyLock<Regex> = LazyLock::new(|| {
+    // 변수 이름 꼴: 대문자 상수이거나 글자로만 된 낱말
+    let name = r"(?:[A-Z_][A-Z0-9_]*|[A-Za-z]+(?:[._-][A-Za-z]+)*)";
+    // 안에 값을 적지 않은 식: 이름, 점, 이름을 넣은 대괄호, 빈 괄호 호출
+    let path = r#"\s*\.?[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[\s*\\*["']?[A-Za-z_][\w.]*\\*["']?\s*\]|\(\))*\s*"#;
+    re(&[
+        r"^(?:(?i:true|false|null|none)|\*+".to_owned(),
+        // `${X}`, `${env:X}`, `${X:-}`, `$NAME`(대문자만)
+        r"\$\{(?:env:)?[A-Za-z_][\w.]*(?::-)?\}|\$[A-Z_][A-Z0-9_]*".to_owned(),
+        // `%X%`, `%env(X)%`, `@x@`, `__X__`
+        format!(r"%(?:env\([\w.:]+\)|{name})%|@{name}@|__{name}__"),
+        // `#{…}`, `{{ … }}`, `{x}`
+        format!(r"#\{{{path}\}}#?|\{{\{{{path}\}}\}}|\{{[A-Za-z_.]+\}})?$"),
+    ]
+    .join("|"))
+});
+
+/// 화면 문구: 한글, 빈칸, 기본 문장부호로만 된 값
+static PROSE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^[\s.,?!…·()\[\]]*[가-힣][가-힣\s.,?!…·()\[\]]*$"));
 
 /// 따옴표 없이 적은 오른쪽의 코드. 닫힌 것만 넘기고, 호출의 인자는 비었거나 숫자 없는 짧은 이름과
 /// 세 자리까지의 수만
@@ -590,15 +684,32 @@ fn looks_secret(check: Check, value: &str) -> bool {
     let symbol = value.bytes().any(|b| b"!@#$%^&*+=?~".contains(&b));
     match check {
         Check::Mixed | Check::Bare => digit && alpha,
+        // `.`, `_`, `-`는 이름에도 쓰여 기호로 치지 않음
+        Check::LiteralMixed => {
+            let symbol = |b: u8| b.is_ascii_punctuation() && !b"._-".contains(&b);
+            (digit && alpha) || value.bytes().any(symbol) || value.len() >= 20
+        }
         Check::Spoken | Check::Talk => alpha && (digit || symbol),
         Check::BasicAuth => !decodes_to_plain_word(value),
-        Check::None | Check::Value | Check::NotPath | Check::NotLocal | Check::Url => true,
+        Check::None
+        | Check::Value
+        | Check::NotPath
+        | Check::NotLocal
+        | Check::Url
+        | Check::Literal
+        | Check::Given => true,
     }
 }
 
 /// 넘기는 예외 전부. 값의 일부만 맞으면 넘기지 않음
 fn skipped(rule: &Rule, text: &str, all: Range<usize>, value: Range<usize>) -> bool {
     let check = rule.check;
+    if matches!(check, Check::Literal | Check::Given | Check::LiteralMixed) {
+        // 값 전체로 봄. 나중에 채우는 자리, 참·거짓, 한글로 적은 화면 문구만 넘김
+        let value = text[value].trim();
+        let prose = !matches!(check, Check::Given) && PROSE.is_match(value);
+        return prose || FILLED_LATER.is_match(value);
+    }
     let quoted = text[..value.start].ends_with(['"', '\'', '`']);
     // 글자 그대로의 줄바꿈이 있으면 그 앞부분으로 봄
     let head = judged(&text[value.clone()]);
@@ -620,7 +731,13 @@ fn skipped(rule: &Rule, text: &str, all: Range<usize>, value: Range<usize>) -> b
     let path = match check {
         Check::NotPath | Check::Mixed | Check::Spoken | Check::Talk | Check::Bare => true,
         Check::NotLocal => head.starts_with(['/', '.', '~']),
-        Check::None | Check::Value | Check::Url | Check::BasicAuth => false,
+        Check::None
+        | Check::Value
+        | Check::Url
+        | Check::BasicAuth
+        | Check::Literal
+        | Check::Given
+        | Check::LiteralMixed => false,
     };
     // `/`로 시작해도 `+`가 있으면 base64로 적은 비밀값
     let base64 = head.starts_with('/') && head.contains('+');
