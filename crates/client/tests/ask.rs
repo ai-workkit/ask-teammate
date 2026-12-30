@@ -943,10 +943,12 @@ impl Fixture {
         fs::write(dir.join(format!("{name}.jsonl")), body).unwrap();
     }
 
-    fn codex_record(&self, id: &str, base: Option<(&str, u64)>, words: &[(u64, &str)]) {
+    /// Codex의 파일 모양 그대로: 되감아도 세션 번호는 같고 파일 이름 뒤에 `_<새 번호>`가 붙음
+    fn codex_record(&self, name: &str, base: Option<(&str, u64)>, words: &[(u64, &str)]) {
+        let session = name.split('_').next().unwrap();
         let dir = self.dir.path().join(".codex/sessions/2026/12/01");
         fs::create_dir_all(&dir).unwrap();
-        let mut meta = json!({"id": id, "cli_version": "0.179.0", "cwd": self.work()});
+        let mut meta = json!({"id": session, "cli_version": "0.179.0", "cwd": self.work()});
         if let Some((thread, end)) = base {
             meta["history_base"] = json!({"thread_id": thread, "end_ordinal_exclusive": end});
         }
@@ -961,7 +963,7 @@ impl Fixture {
             body.push_str(&format!("{}\n", row(*ordinal, "event_msg", item)));
         }
         fs::write(
-            dir.join(format!("rollout-2026-12-01T10-00-00-{id}.jsonl")),
+            dir.join(format!("rollout-2026-12-01T10-00-00-{name}.jsonl")),
             body,
         )
         .unwrap();
@@ -1198,6 +1200,15 @@ fn a_record_folder_inside_the_repository_is_not_read() {
     assert!(!everything(&f, &out).contains("심은말"), "{out}{err}");
 }
 
+/// 기록을 켜고 물어 AI와 화면에 간 것을 돌려줌
+fn asked_with_records(f: &Fixture) -> (String, String) {
+    let ai = f.ai(&[&[init(), backoff()], &[init(), claims(&[])]]);
+    let (_, out, _) = f.run(&ai, &["--records", WHY]);
+    (everything(f, &out), out)
+}
+
+const BROKEN: &str = "되감은 자리를 알 수 없어 뺀 Codex 기록 파일";
+
 #[test]
 fn words_rewound_away_in_codex_are_left_out() {
     let f = Fixture::new();
@@ -1206,12 +1217,92 @@ fn words_rewound_away_in_codex_are_left_out() {
         None,
         &[(1, "BACKOFF 남는말"), (5, "BACKOFF 버린말")],
     );
-    f.codex_record("bbbb", Some(("aaaa", 3)), &[(6, "BACKOFF 새말")]);
-    let ai = f.ai(&[&[init(), backoff()], &[init(), claims(&[])]]);
-    let (_, out, err) = f.run(&ai, &["--records", WHY]);
-    let all = everything(&f, &out);
-    assert!(all.contains("남는말") && all.contains("새말"), "{all}{err}");
-    assert!(!all.contains("버린말"), "{all}");
+    f.codex_record("aaaa_bbbb", Some(("aaaa", 3)), &[(6, "BACKOFF 새말")]);
+    let (all, out) = asked_with_records(&f);
+    assert!(all.contains("남는말") && all.contains("새말"), "{all}");
+    assert!(!all.contains("버린말") && !out.contains(BROKEN), "{all}");
+}
+
+/// 같은 세션에서는 마지막 파일에서 이어지는 사슬만 씀
+#[test]
+fn a_second_codex_rewind_to_an_earlier_point_drops_the_first_branch() {
+    let f = Fixture::new();
+    f.codex_record(
+        "aaaa",
+        None,
+        &[(1, "BACKOFF 남는말"), (3, "BACKOFF 버린말하나")],
+    );
+    f.codex_record("aaaa_bbbb", Some(("aaaa", 5)), &[(6, "BACKOFF 버린말둘")]);
+    f.codex_record("aaaa_cccc", Some(("aaaa", 2)), &[(3, "BACKOFF 새말")]);
+    let (all, out) = asked_with_records(&f);
+    assert!(all.contains("남는말") && all.contains("새말"), "{all}");
+    assert!(!all.contains("버린말") && !out.contains(BROKEN), "{all}");
+}
+
+#[test]
+fn a_codex_rewind_before_the_first_turn_drops_the_old_file() {
+    let f = Fixture::new();
+    f.codex_record("aaaa", None, &[(1, "BACKOFF 버린말")]);
+    f.codex_record("aaaa_bbbb", None, &[(1, "BACKOFF 새말")]);
+    let (all, _) = asked_with_records(&f);
+    assert!(all.contains("새말") && !all.contains("버린말"), "{all}");
+}
+
+/// 가운데 파일이 없으면 그 앞이 어디까지인지 알 수 없음
+#[test]
+fn a_broken_codex_chain_revives_nothing_and_is_said_on_the_screen() {
+    let f = Fixture::new();
+    f.codex_record("aaaa", None, &[(1, "BACKOFF 옛말")]);
+    f.codex_record("aaaa_cccc", Some(("bbbb", 4)), &[(5, "BACKOFF 새말")]);
+    let (all, out) = asked_with_records(&f);
+    assert!(all.contains("새말") && !all.contains("옛말"), "{all}");
+    assert!(out.contains(&format!("{BROKEN} 1개")), "{out}");
+}
+
+/// 마지막 파일이 압축돼 읽지 못하면 앞 파일의 어느 말이 남았는지 알 수 없음
+#[test]
+fn an_unreadable_last_codex_file_leaves_the_whole_session_out() {
+    let f = Fixture::new();
+    f.codex_record("aaaa", None, &[(1, "BACKOFF 옛말")]);
+    let dir = f.dir.path().join(".codex/sessions/2026/12/01");
+    fs::write(
+        dir.join("rollout-2026-12-01T11-00-00-aaaa_bbbb.jsonl.zst"),
+        "z",
+    )
+    .unwrap();
+    let (all, out) = asked_with_records(&f);
+    assert!(!all.contains("옛말"), "{all}");
+    assert!(out.contains(&format!("{BROKEN} 1개")), "{out}");
+}
+
+/// 복사한 세션은 세션 번호가 달라 원래 세션의 말을 자르지 않음
+#[test]
+fn a_forked_codex_session_does_not_cut_the_one_it_came_from() {
+    let f = Fixture::new();
+    f.codex_record("aaaa", None, &[(1, "BACKOFF 처음말"), (5, "BACKOFF 뒷말")]);
+    f.codex_record("dddd", Some(("aaaa", 3)), &[(6, "BACKOFF 복사말")]);
+    let (all, out) = asked_with_records(&f);
+    for word in ["처음말", "뒷말", "복사말"] {
+        assert!(all.contains(word), "{word} {all}");
+    }
+    assert!(!out.contains(BROKEN), "{out}");
+}
+
+/// 긴 한 줄에서도 조각에 찾은 낱말이 있고 상한을 넘지 않음
+#[test]
+fn an_excerpt_of_a_long_line_holds_the_word_it_was_found_by() {
+    let pad = |n: usize| "간격을 벌려야 해요. ".repeat(n);
+    for (before, after) in [(0, 60), (30, 30), (60, 0), (20, 1)] {
+        let f = Fixture::new();
+        let line = format!("{}BACKOFF는 지수로 정했어요. {}", pad(before), pad(after));
+        f.claude_record("s-1", &[answered(&f.work(), AT, &line)]);
+        asked_with_records(&f);
+        let sent = data(&f, 2);
+        let text = sent["evidence"][0]["text"].as_str().unwrap();
+        assert!(text.contains("BACKOFF"), "{before} {after} {text}");
+        assert!(text.len() <= 600, "{}", text.len());
+        assert!(line.contains(text), "{text}");
+    }
 }
 
 #[test]

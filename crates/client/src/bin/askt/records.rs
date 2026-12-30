@@ -35,6 +35,8 @@ pub struct Search {
     pub read: usize,
     /// 모르는 모양, 상한, 마감으로 읽지 못한 파일 수
     pub unread: usize,
+    /// 되감은 자리를 알 수 없어 뺀 Codex 파일 수
+    pub unplaced: usize,
     /// 개인 키 머리말이 있어 뺀 말의 수
     pub keyed: usize,
 }
@@ -124,81 +126,155 @@ fn claude_files(root: &Path, repo: &Repo) -> Vec<File> {
         .collect()
 }
 
-/// 첫 줄만 보고 이 저장소에서 시작한 세션을 고름. 되감아 버린 자리는 모든 파일의 첫 줄에서 모음
-fn codex_files(root: &Path, repo: &Repo, deadline: Instant, unread: &mut usize) -> Vec<File> {
+/// Codex의 파일 이름 `rollout-<때>-<세션>[_<새 번호>].jsonl[.zst]`. 되감으면(`thread/revert`)
+/// 세션 번호는 그대로 두고 새 번호를 붙인 파일을 만듦. 되감지 않은 파일의 번호는 세션 번호
+struct Name {
+    at: String,
+    session: String,
+    rollout: String,
+}
+
+fn rollout_name(path: &Path) -> Option<Name> {
+    let name = path.file_name()?.to_str()?;
+    let name = name.strip_suffix(".zst").unwrap_or(name);
+    let core = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    let at = core.get(..19)?;
+    let ids = core.get(19..)?.strip_prefix('-')?;
+    let (session, rollout) = ids.split_once('_').unwrap_or((ids, ids));
+    Some(Name {
+        at: at.to_owned(),
+        session: session.to_owned(),
+        rollout: rollout.to_owned(),
+    })
+}
+
+struct Rollout {
+    name: Name,
+    path: PathBuf,
+    /// 압축돼 있거나 첫 줄을 모르면 없음
+    head: Option<codex::Head>,
+}
+
+/// 첫 줄만 보고 이 저장소에서 시작한 세션을 고름. 세션마다 마지막 파일에서 이어지는 사슬만 씀.
+/// 사슬 밖의 파일은 되감아 버린 것
+fn codex_files(root: &Path, repo: &Repo, deadline: Instant, search: &mut Search) -> Vec<File> {
     let mut paths = vec![root.to_owned()];
     // 연, 월, 일 아래의 파일
     for _ in 0..4 {
         paths = paths.iter().flat_map(|d| entries(d)).collect();
     }
-    let mut heads = Vec::new();
+    let mine = |head: &codex::Head| repo.owns(Path::new(&head.cwd));
+    let mut rollouts = Vec::new();
     for path in paths {
         if Instant::now() >= deadline {
             // 되감은 자리를 다 모으지 못하면 어느 것도 믿지 않음
-            *unread += 1;
+            search.unread += 1;
             return Vec::new();
         }
-        if path.extension().is_none_or(|e| e != "jsonl") {
+        let plain = path.extension().is_some_and(|e| e == "jsonl");
+        let head = if plain {
+            let head = codex::head(root, &path, Limits::default()).ok();
+            search.unread += usize::from(head.is_none());
+            head
+        } else {
+            None
+        };
+        match rollout_name(&path) {
+            Some(name) => rollouts.push(Rollout { name, path, head }),
+            // 이름의 모양을 모르면 어느 세션의 어느 자리인지 알 수 없음
+            None => search.unplaced += usize::from(head.as_ref().is_some_and(mine)),
+        }
+    }
+    let by_id: HashMap<&str, usize> = rollouts
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.name.rollout.as_str(), i))
+        .collect();
+    let mut sessions: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, r) in rollouts.iter().enumerate() {
+        sessions.entry(&r.name.session).or_default().push(i);
+    }
+    let mut files = Vec::new();
+    for (session, members) in sessions {
+        let owned: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|&i| rollouts[i].head.as_ref().is_some_and(mine))
+            .collect();
+        // 때가 같으면 새 번호(UUIDv7)가 뒤인 것. Codex가 마지막 파일을 고르는 방법
+        let Some(last) = members
+            .iter()
+            .copied()
+            .max_by_key(|&i| (&rollouts[i].name.at, &rollouts[i].name.rollout))
+        else {
+            continue;
+        };
+        if owned.is_empty() {
             continue;
         }
-        match codex::head(root, &path, Limits::default()) {
-            Ok(head) => heads.push((path, head)),
-            Err(_) => *unread += 1,
+        let (chain, whole) = chain(&rollouts, &by_id, session, last);
+        if !whole {
+            search.unplaced += owned
+                .iter()
+                .filter(|&&i| chain.iter().all(|(used, _)| *used != i))
+                .count();
+        }
+        for (i, cut) in chain {
+            if !owned.contains(&i) {
+                continue;
+            }
+            if let Some(mut file) = file(Tool::Codex, rollouts[i].path.clone()) {
+                file.cut = cut;
+                files.push(file);
+            }
         }
     }
-    let cuts = cuts(&heads);
-    heads
-        .into_iter()
-        .filter(|(_, head)| repo.owns(Path::new(&head.cwd)))
-        .filter_map(|(path, head)| {
-            let cut = cut_of(&cuts, &path, &head.session_id);
-            let mut file = file(Tool::Codex, path)?;
-            file.cut = cut;
-            Some(file)
-        })
-        .collect()
+    files
 }
 
-/// 이어 받힌 파일의 번호와 그 자리. 여럿이면 가장 앞의 것
-fn cuts(heads: &[(PathBuf, codex::Head)]) -> HashMap<String, HistoryBase> {
-    let mut cuts: HashMap<String, HistoryBase> = HashMap::new();
-    let base_of = |id: &str| {
-        heads
-            .iter()
-            .find(|(path, head)| is_rollout(path, &head.session_id, id))
-            .and_then(|(_, head)| head.history_base.as_ref())
-    };
-    let earliest = |a: Option<u64>, b: Option<u64>| a.into_iter().chain(b).min();
-    for (_, head) in heads {
-        let mut base = head.history_base.as_ref();
-        let mut ordinal = None;
-        let mut seen = HashSet::new();
-        while let Some(b) = base.filter(|b| seen.insert(b.rollout_id.clone())) {
-            // 더 앞으로 되감았으면 그 앞의 파일도 거기까지임
-            ordinal = earliest(ordinal, b.end_ordinal_exclusive);
-            let cut = cuts
-                .entry(b.rollout_id.clone())
-                .or_insert_with(|| b.clone());
-            cut.end_ordinal_exclusive = earliest(cut.end_ordinal_exclusive, ordinal);
-            cut.end_byte_offset = earliest(cut.end_byte_offset, b.end_byte_offset);
-            base = base_of(&b.rollout_id);
+/// 마지막 파일에서 `history_base`를 따라간 파일과 각자 읽을 끝. 사슬을 끝까지 알면 `true`
+fn chain(
+    rollouts: &[Rollout],
+    by_id: &HashMap<&str, usize>,
+    session: &str,
+    last: usize,
+) -> (Vec<(usize, Option<HistoryBase>)>, bool) {
+    let mut chain: Vec<(usize, Option<HistoryBase>)> = Vec::new();
+    let mut next = (last, None);
+    let mut until = None;
+    loop {
+        let (i, cut) = next;
+        let Some(head) = rollouts[i]
+            .head
+            .as_ref()
+            .filter(|h| h.session_id == session)
+        else {
+            return (chain, false);
+        };
+        chain.push((i, cut));
+        let Some(base) = &head.history_base else {
+            return (chain, true);
+        };
+        let Some(&before) = by_id.get(base.rollout_id.as_str()) else {
+            return (chain, false);
+        };
+        // 복사해 온 세션의 파일은 그 세션의 사슬로 읽음
+        if rollouts[before].name.session != session {
+            return (chain, true);
         }
+        let Some(end) = base.end_ordinal_exclusive else {
+            return (chain, false);
+        };
+        if chain.iter().any(|(used, _)| *used == before) {
+            return (chain, false);
+        }
+        // 더 앞으로 되감았으면 그 앞의 파일도 거기까지임
+        let end = until.map_or(end, |u: u64| u.min(end));
+        until = Some(end);
+        let mut cut = base.clone();
+        cut.end_ordinal_exclusive = Some(end);
+        next = (before, Some(cut));
     }
-    cuts
-}
-
-/// `rollout-<때>-<번호>.jsonl`이거나 세션 번호가 그것인 파일
-fn is_rollout(path: &Path, session: &str, id: &str) -> bool {
-    session == id
-        || path
-            .file_stem()
-            .is_some_and(|s| s.to_string_lossy().ends_with(id))
-}
-
-fn cut_of(cuts: &HashMap<String, HistoryBase>, path: &Path, session: &str) -> Option<HistoryBase> {
-    cuts.iter()
-        .find(|(id, _)| is_rollout(path, session, id))
-        .map(|(_, cut)| cut.clone())
 }
 
 fn read(folders: &Folders, file: &File) -> Option<Result<Record, Error>> {
@@ -231,7 +307,7 @@ pub fn search(
         None => Vec::new(),
     };
     if let Some(root) = &folders.codex {
-        files.extend(codex_files(root, repo, deadline, &mut search.unread));
+        files.extend(codex_files(root, repo, deadline, &mut search));
     }
     files.sort_by(|a, b| b.changed.cmp(&a.changed).then_with(|| a.path.cmp(&b.path)));
     let terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
@@ -321,38 +397,40 @@ fn words_of(event: &Event) -> Option<(&'static str, &str)> {
     }
 }
 
-/// 낱말이 처음 나온 줄의 둘레
+/// 낱말이 처음 나온 줄의 둘레. 상한을 넘으면 낱말이 남도록 자름
 fn excerpt(text: &str, terms: &[String]) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let (at, column) = lines
         .iter()
         .enumerate()
-        .find_map(|(i, line)| {
-            let lower = line.to_lowercase();
-            let column = terms.iter().filter_map(|t| lower.find(t.as_str())).min()?;
-            Some((i, column))
-        })
+        .find_map(|(i, line)| Some((i, column_of(line, terms)?)))
         .unwrap_or_default();
-    // 긴 줄은 낱말 둘레만 남김
-    let near = |line: &str, column: usize| {
-        let mut start = column.saturating_sub(EXCERPT_BYTES / 3).min(line.len());
-        while !line.is_char_boundary(start) {
+    let first = at.saturating_sub(2);
+    let window = lines[first..lines.len().min(at + EXCERPT_LINES - 2)].join("\n");
+    let mut start = 0;
+    if window.len() > EXCERPT_BYTES {
+        let line_start: usize = lines[first..at].iter().map(|l| l.len() + 1).sum();
+        // 앞줄이 길면 낱말이 든 줄부터, 그 줄도 길면 낱말의 조금 앞부터
+        start = line_start + column.saturating_sub(EXCERPT_BYTES / 3);
+        while !window.is_char_boundary(start) {
             start -= 1;
         }
-        line[start..].to_owned()
-    };
-    let mut out = match lines.get(at) {
-        Some(line) if line.len() > EXCERPT_BYTES => near(line, column),
-        _ => lines[at.saturating_sub(2)..lines.len().min(at + EXCERPT_LINES - 2)].join("\n"),
-    };
-    if out.len() > EXCERPT_BYTES {
-        // 앞줄이 길어 낱말이 잘려 나가지 않게 낱말이 든 줄부터
-        out = lines[at..lines.len().min(at + EXCERPT_LINES)].join("\n");
     }
-    let mut end = out.len().min(EXCERPT_BYTES);
-    while !out.is_char_boundary(end) {
+    let mut end = window.len().min(start + EXCERPT_BYTES);
+    while !window.is_char_boundary(end) {
         end -= 1;
     }
-    out.truncate(end);
-    out
+    window[start..end].to_owned()
+}
+
+/// 줄에서 낱말이 처음 나오는 바이트 자리. 소문자로 바꾸면 길이가 달라지는 글자가 있어 원문의 자리로 셈
+fn column_of(line: &str, terms: &[String]) -> Option<usize> {
+    let mut lower = String::new();
+    let mut origin = Vec::new();
+    for (i, c) in line.char_indices() {
+        lower.extend(c.to_lowercase());
+        origin.resize(lower.len(), i);
+    }
+    let at = terms.iter().filter_map(|t| lower.find(t.as_str())).min()?;
+    origin.get(at).copied()
 }

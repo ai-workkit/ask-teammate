@@ -741,6 +741,13 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
                 r.unread
             );
         }
+        if r.unplaced > 0 {
+            let _ = writeln!(
+                out,
+                "  되감은 자리를 알 수 없어 뺀 Codex 기록 파일 {}개",
+                r.unplaced
+            );
+        }
         if r.keyed > 0 {
             let _ = writeln!(out, "  개인 키 머리말이 있어 뺀 기록의 말 {}개", r.keyed);
         }
