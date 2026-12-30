@@ -53,6 +53,7 @@ fn print(record: &Record) {
         counts[kind] += 1;
     }
     println!("판 {}, 잘린 끝줄 {}", record.tool_version, record.cut_tail);
+    println!("다른 AI가 시작한 세션: {}", record.agent_session);
     let names = [
         "사람",
         "받아들인 제안",

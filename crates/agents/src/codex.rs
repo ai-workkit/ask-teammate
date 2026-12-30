@@ -36,7 +36,15 @@ const IGNORED_RESPONSE_ITEMS: &[&str] = &[
 ];
 
 /// 뽑지 않는 것으로 아는 항목. 수만 남김
-const COUNTED_ITEMS: &[&str] = &["McpToolCall", "Reasoning", "WebSearch"];
+const COUNTED_ITEMS: &[&str] = &[
+    // AI가 다른 AI에게 시킨 일. 사람의 말도 이 AI의 답도 아님
+    "CollabAgentToolCall",
+    "Extension",
+    "ImageView",
+    "McpToolCall",
+    "Reasoning",
+    "WebSearch",
+];
 
 struct Session {
     id: String,
@@ -46,23 +54,32 @@ struct Session {
     forked_from: Option<String>,
     /// 사람이 시작한 세션. 아니면 `UserMessage`를 사람의 말로 적지 않음
     by_person: bool,
+    /// 다른 AI가 시작한 세션
+    agent: bool,
     /// 지금 차례의 작업 폴더
     now: String,
     /// 시작 폴더를 벗어난 적이 있음
     moved: bool,
 }
 
+/// 다른 AI가 시작한 세션이라는 표시가 있음
+fn started_by_agent(meta: &Value) -> bool {
+    let thread = meta.get("thread_source").and_then(Value::as_str);
+    meta.get("parent_thread_id").is_some_and(|p| !p.is_null())
+        || matches!(thread, Some("subagent" | "guardian_review"))
+        || meta.pointer("/source/subagent").is_some()
+}
+
 /// 사람이 시작한 세션인지. 하위 에이전트의 표시가 있거나 모르는 출처면 아님
 fn started_by_person(meta: &Value) -> bool {
     let thread = meta.get("thread_source").and_then(Value::as_str);
-    let spawned = meta.get("parent_thread_id").is_some_and(|p| !p.is_null());
-    if spawned || thread == Some("subagent") {
+    if started_by_agent(meta) {
         return false;
     }
     match meta.get("source") {
         None => true,
         Some(Value::String(s)) => matches!(s.as_str(), "cli" | "exec" | "vscode"),
-        Some(other) => other.get("subagent").is_none() && thread == Some("user"),
+        Some(_) => thread == Some("user"),
     }
 }
 
@@ -78,6 +95,8 @@ struct Reader {
     turns: Vec<usize>,
     /// AI의 글을 읽은 적이 있음
     spoke: bool,
+    /// `events`에 담은 크기의 합
+    held: u64,
 }
 
 /// `root`(`~/.codex/sessions`) 안의 기록 파일 하나를 읽음
@@ -91,10 +110,15 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
         skipped: BTreeMap::new(),
         turns: Vec::new(),
         spoke: false,
+        held: 0,
     };
     let cut_tail = each_line(root, path, limits, |line, row| {
         reader.at.line = line;
-        reader.row(&row)
+        reader.row(&row)?;
+        if reader.held > limits.result_bytes {
+            return Err(Error::ResultTooLarge);
+        }
+        Ok(())
     })?;
     let Some(session) = reader.session else {
         return Err(reader.at.shape("session_meta", "없음"));
@@ -113,6 +137,7 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
         unknown: reader.unknown,
         skipped: reader.skipped,
         cut_tail,
+        agent_session: session.agent,
     })
 }
 
@@ -218,6 +243,7 @@ impl Reader {
             branch,
             commit,
             by_person: started_by_person(payload),
+            agent: started_by_agent(payload),
         });
         Ok(())
     }
@@ -230,12 +256,14 @@ impl Reader {
         let branch = session
             .filter(|s| cwd.is_some_and(|c| Path::new(c).starts_with(&s.cwd)))
             .and_then(|s| s.branch.clone());
-        self.events.push(Event {
+        let event = Event {
             at: at.to_owned(),
             cwd: cwd.map(str::to_owned),
             branch,
             what,
-        });
+        };
+        self.held += event.size();
+        self.events.push(event);
     }
 
     fn item(&mut self, row: &Value, payload: &Value) -> Result<(), Error> {

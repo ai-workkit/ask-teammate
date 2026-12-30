@@ -536,3 +536,60 @@ fn a_version_that_is_not_a_name_is_hidden() {
     let err = read(&[m, row("new", json!({"message": 1}))]).unwrap_err();
     assert!(!format!("{err} {err:?}").contains(SECRET), "{err:?}");
 }
+
+#[test]
+fn work_given_to_another_agent_is_counted_not_read() {
+    let mut rows = vec![meta(), user("질문")];
+    for kind in ["CollabAgentToolCall", "ImageView", "Extension"] {
+        rows.push(item(
+            json!({"type": kind, "prompt": SECRET, "content": SECRET}),
+        ));
+    }
+    rows.push(agent("답"));
+    let record = read(&rows).unwrap();
+    assert_eq!(record.events.len(), 2);
+    assert_eq!(record.unknown.len(), 3, "{:?}", record.unknown);
+    assert!(!format!("{record:?}").contains(SECRET));
+}
+
+#[test]
+fn a_session_of_another_agent_says_so() {
+    let with = |fields: Value| {
+        let mut m = meta();
+        m["payload"]
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        read(&[m]).unwrap().agent_session
+    };
+    let other = json!({"subagent": {"other": "guardian"}});
+    assert!(with(
+        json!({"source": other, "thread_source": "guardian_review", "parent_thread_id": "c-0"})
+    ));
+    assert!(with(json!({"thread_source": "guardian_review"})));
+    assert!(with(json!({"thread_source": "subagent"})));
+    assert!(with(json!({"source": {"subagent": {}}})));
+    assert!(with(json!({"parent_thread_id": "c-0"})));
+    assert!(!with(json!({"source": "cli", "thread_source": "user"})));
+    assert!(!with(
+        json!({"source": {"custom": "x"}, "thread_source": "user"})
+    ));
+}
+
+#[test]
+fn what_is_taken_out_is_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.jsonl");
+    let long = "a".repeat(600);
+    fs::write(
+        &path,
+        format!("{}\n{}\n{}\n", meta(), user(&long), agent(&long)),
+    )
+    .unwrap();
+    let limits = Limits {
+        result_bytes: 1000,
+        ..Limits::default()
+    };
+    let got = codex::read(dir.path(), &path, limits);
+    assert_eq!(got.unwrap_err(), Error::ResultTooLarge);
+}
