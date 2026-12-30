@@ -487,19 +487,33 @@ fn other_blanks_split_numbers() {
     assert_masked(&cases);
 }
 
-/// diff로 더한 줄의 날짜와 정수 열은 남음. 정수 열은 탭으로만 나뉘고 한 자리 칸이 둘 이상인 것
+/// diff로 더한 줄의 날짜는 남음
 #[test]
-fn added_date_and_integer_columns_stay() {
+fn added_date_columns_stay() {
     let cases: Vec<(String, String)> = [
         "+1969-12-29\t1",
         "+1969-12-29 1",
         "a\n+2026-12-30\t12\t345\n",
-        "+1\t0\t3\t4500\t12000",
-        "a\n+12\t345\t6\t7\t890\n",
+        "+2026-12-30\t2026-12-31\t1",
+        "+192.168.100.200\t8080\t1",
     ]
     .iter()
     .map(|text| ((*text).to_owned(), (*text).to_owned()))
     .collect();
+    assert_masked(&cases);
+}
+
+/// 날짜나 IP 뒤 칸의 번호는 가림
+#[test]
+fn a_number_after_an_added_date_is_masked() {
+    let cases: Vec<(String, String)> = ["+1969-12-29\t", "+2026-12-30 ", "a\n+192.168.100.200\t"]
+        .iter()
+        .flat_map(|head| {
+            ["82-10-2345-6789", "82\t10\t2345\t6789", "345-6789"]
+                .iter()
+                .map(move |number| (format!("{head}{number}"), format!("{head}[가림:phone]")))
+        })
+        .collect();
     assert_masked(&cases);
 }
 
@@ -517,9 +531,12 @@ fn tabbed_international_numbers_are_masked() {
             "이름\t+82\t10\t2345\t6789".to_owned(),
             format!("이름\t{phone}"),
         ),
-        // 줄 가운데에서는 정수 열 예외를 쓰지 않음
-        ("x +1\t0\t3\t4500\t12000".to_owned(), format!("x {phone}")),
-        // 한 자리 칸이 있어도 다른 구분자가 섞이면 번호
-        ("+1\t2\t3\t456-7890".to_owned(), phone.to_owned()),
+        // 번호 뒤에 한 자리 칸이 이어지는 꼴. 정수 열도 국제 번호와 구분되지 않아 가림
+        ("+12345676789\t0\t8".to_owned(), phone.to_owned()),
+        ("+82\t10\t2345\t6789\t0\t8".to_owned(), phone.to_owned()),
+        ("+1\t0\t3\t4500\t12000".to_owned(), phone.to_owned()),
+        ("x +12345676789\t0\t8".to_owned(), format!("x {phone}")),
+        // 줄 가운데의 날짜 꼴은 예외가 아님
+        ("x +1969-12-29 1".to_owned(), format!("x {phone}")),
     ]);
 }

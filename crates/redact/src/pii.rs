@@ -40,7 +40,7 @@ static ABROAD: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
-/// diff로 더한 줄의 날짜와 네 칸짜리 IP. 국제 번호가 아님
+/// diff로 더한 줄 맨 앞의 날짜나 네 칸짜리 IP. 그것만 국제 번호가 아니고 뒤의 숫자는 따로 봄
 static DATE_OR_IP: LazyLock<Regex> = LazyLock::new(|| {
     let octet = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)";
     re(&format!(
@@ -56,6 +56,9 @@ static RESIDENT: LazyLock<Regex> = LazyLock::new(|| {
         r"(?P<birth>[0-9]{{6}})(?P<cut>{BLANK}?{DASH}{BLANK}?|{BLANK})?(?:[1-8](?:[0-9]{{6}}|{hide}{{6}})|{hide}{{7}})"
     ))
 });
+
+/// 날짜나 IP 뒤에 이어진 날짜. 번호의 숫자로 세지 않음
+static DATE: LazyLock<Regex> = LazyLock::new(|| re(r"(?:19|20)\d\d-\d\d-\d\d"));
 
 pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
     for found in EMAIL.captures_iter(text) {
@@ -79,11 +82,25 @@ pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
     let mut abroad = Vec::new();
     for found in ABROAD.find_iter(text) {
         let start = found.start();
-        let data = at_line_start(text, start)
-            && (DATE_OR_IP.is_match(found.as_str()) || integer_columns(found.as_str()));
-        if !data && international(found.as_str()) && !glued_before(text, start) {
+        let data = DATE_OR_IP
+            .find(found.as_str())
+            .filter(|_| at_line_start(text, start));
+        // 날짜나 IP 뒤에 가장 짧은 번호(7자리)만큼의 숫자가 남으면 그 부분을 가림
+        let (from, number) = match data {
+            Some(data) => {
+                let rest = &found.as_str()[data.end()..];
+                let digits = DATE.replace_all(rest, "");
+                let digits = digits.bytes().filter(u8::is_ascii_digit).count();
+                (start + data.end(), digits >= 7)
+            }
+            None => (
+                start,
+                international(found.as_str()) && !glued_before(text, start),
+            ),
+        };
+        if number {
             abroad.push(found.end());
-            spans.push((found.range(), Some("phone")));
+            spans.push((from..found.end(), Some("phone")));
         }
     }
     let mut last = None;
@@ -151,13 +168,6 @@ fn labelled(text: &str, at: usize) -> bool {
     ]
     .iter()
     .any(|word| head.contains(word))
-}
-
-/// 탭으로만 나뉜 정수 열. 전화번호에는 나라 번호 뒤에 한 자리 묶음이 둘 이상 나오지 않음
-fn integer_columns(found: &str) -> bool {
-    let cells = found[1..].split('\t');
-    found[1..].bytes().all(|b| b == b'\t' || b.is_ascii_digit())
-        && cells.skip(1).filter(|cell| cell.len() == 1).count() >= 2
 }
 
 /// 국제 번호는 숫자가 9개 이상. 점으로만 끊은 것은 소수와 가리려고 점이 셋 이상
