@@ -198,29 +198,86 @@ fn mentioned<'a>(
     Ok(())
 }
 
+/// ASCII가 아닌 이름이 걸린 모양
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    /// 낱말이 그대로 있음
+    Word,
+    /// 낱말이 그대로 있고 홀로 섬. 빈칸을 건너 양옆이 ASCII가 아닌 글자가 아니라,
+    /// 글월의 낱말이 아니라 코드의 이름일 수 있음
+    Alone,
+    /// 코드의 줄에 있음. 조사나 다른 낱말이 붙은 꼴도 여기에 듦
+    Code,
+}
+
 /// ASCII가 아닌 이름. 식별자는 바뀐 줄에 있으므로 커밋 설명의 글에서는 찾지 않음.
 ///
-/// `hit`의 둘째 값은 낱말이 홀로 선 것. 빈칸을 건너 양옆이 ASCII가 아닌 글자가 아니면
-/// 글월의 낱말이 아니라 코드의 이름일 수 있음
-fn mentioned_foreign<'a>(
-    line: &'a str,
+/// `code`는 문서나 주석이 아닌 줄이고, 이때는 `foreign`의 낱말이 일부로 든 것도 넘김
+fn mentioned_foreign(
+    line: &str,
     names: &HashSet<&str>,
+    foreign: &[&str],
+    code: bool,
     meter: &mut Meter,
-    mut hit: impl FnMut(&'a str, bool),
+    mut hit: impl FnMut(&str, Found),
 ) -> Result<(), Error> {
     if line.is_ascii() {
         return Ok(());
     }
     for word in line.split(|c: char| !is_foreign(c)) {
         meter.add(word.len())?;
+        if word.is_empty() {
+            continue;
+        }
         if names.contains(word) {
             let at = word.as_ptr() as usize - line.as_ptr() as usize;
             let before = line[..at].trim_end().chars().next_back();
             let after = line[at + word.len()..].trim_start().chars().next();
-            hit(word, !before.into_iter().chain(after).any(is_foreign));
+            hit(word, Found::Word);
+            if !before.into_iter().chain(after).any(is_foreign) {
+                hit(word, Found::Alone);
+            }
+        }
+        if code {
+            for name in foreign {
+                meter.add(name.len())?;
+                if word.contains(name) {
+                    hit(name, Found::Code);
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// 글월을 적는 파일
+fn is_prose(extension: &str) -> bool {
+    matches!(extension, "adoc" | "markdown" | "md" | "rst")
+}
+
+fn extension(path: &str) -> &str {
+    path.trim_end_matches('"')
+        .rsplit_once('.')
+        .map_or("", |(_, e)| e)
+}
+
+/// 줄 전체가 주석. 모르는 종류의 파일이면 거짓
+fn is_comment(extension: &str, line: &str) -> bool {
+    let line = line.trim_start();
+    match extension {
+        "c" | "cc" | "cjs" | "cpp" | "cs" | "go" | "h" | "java" | "js" | "jsx" | "kt" | "mjs"
+        | "proto" | "rs" | "scala" | "swift" | "ts" | "tsx" => {
+            let block = line.starts_with("/*") || line == "*" || line.starts_with("* ");
+            line.starts_with("//")
+                // `/* … */` 뒤에 코드가 이어지면 코드의 줄
+                || (block && line.split_once("*/").is_none_or(|(_, r)| r.trim().is_empty()))
+        }
+        "bash" | "py" | "rb" | "sh" | "tf" | "toml" | "yaml" | "yml" | "zsh" => {
+            line.starts_with('#')
+        }
+        "hs" | "lua" | "sql" => line.starts_with("--"),
+        _ => false,
+    }
 }
 
 /// 문장의 낱말 가운데 백틱 안에 적은 것. 짝이 없는 백틱 뒤는 끝까지 안으로 봄
@@ -319,6 +376,8 @@ struct Hit {
     names: BTreeSet<String>,
     /// 바뀐 줄에 홀로 선 ASCII가 아닌 이름
     alone: BTreeSet<String>,
+    /// 코드의 줄이나 경로에 든 ASCII가 아닌 이름. 다른 글자가 붙은 꼴을 포함
+    in_code: BTreeSet<String>,
     /// 건드린 경로와 그 끝부분. 이름이나 근거 경로와 같음
     paths: BTreeSet<String>,
     /// 바뀐 서브모듈. 이름과 관계없이 관련 변경
@@ -349,6 +408,10 @@ impl Scan {
                 let hit = self.hits.get(commit)?;
                 let names = hit.names.iter().filter(|n| wanted.names.contains(*n));
                 let alone = hit.alone.iter().filter(|n| wanted.loose.contains(*n));
+                let in_code = hit
+                    .in_code
+                    .iter()
+                    .filter(|n| wanted.names.contains(*n) || wanted.loose.contains(*n));
                 let paths = hit.paths.iter().filter(|p| {
                     wanted.names.contains(*p)
                         || wanted.loose.contains(*p)
@@ -356,6 +419,7 @@ impl Scan {
                 });
                 let matched: BTreeSet<String> = names
                     .chain(alone)
+                    .chain(in_code)
                     .chain(paths)
                     .chain(&hit.submodules)
                     .cloned()
@@ -537,6 +601,11 @@ fn scan(
         .chain(&wanted.loose)
         .map(String::as_str)
         .collect();
+    let foreign: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| n.chars().all(is_foreign))
+        .collect();
     let mut hits: HashMap<String, Hit> = HashMap::new();
     let mut order = Vec::new();
 
@@ -572,6 +641,15 @@ fn scan(
                 all = false;
                 continue;
             }
+            // 붙은 꼴의 파일 이름(`최대횟수설정.py`). 문서의 이름은 글월로 봄
+            if !path.is_ascii() && !is_prose(extension(&path)) {
+                for name in &foreign {
+                    meter.add(name.len())?;
+                    if path.contains(name) {
+                        keep(&mut hits, &commit, name, |h| &mut h.in_code);
+                    }
+                }
+            }
             // 경로 전체와 `/` 뒤의 끝부분들
             let tails =
                 std::iter::once(&*path).chain(path.match_indices('/').map(|(i, _)| &path[i + 1..]));
@@ -588,24 +666,36 @@ fn scan(
     let out = log(&["-p", "--text", "-U0", "--format=%x01%H"])?;
     bytes[1] = out.len() as u64;
     let mut commit = String::new();
+    // 지금 읽는 파일의 확장자와, `@@` 앞의 머리인지
+    let mut kind = String::new();
+    let mut header = true;
     for line in out.split(|b| *b == b'\n') {
         meter.add(line.len())?;
         if let Some(hash) = line.strip_prefix(b"\x01") {
             commit = String::from_utf8_lossy(hash).into_owned();
+        } else if line.starts_with(b"diff --git ") {
+            kind = extension(&String::from_utf8_lossy(line)).to_owned();
+            header = true;
+        } else if line.starts_with(b"@@") {
+            header = false;
         } else if matches!(line.first(), Some(b'+' | b'-' | b' ')) {
             let line = String::from_utf8_lossy(line);
             mentioned(&line, &names, &mut meter, |n| {
                 keep(&mut hits, &commit, n, |h| &mut h.names);
             })?;
-            mentioned_foreign(&line, &names, &mut meter, |n, alone| {
-                keep(&mut hits, &commit, n, |h| &mut h.names);
-                if alone {
-                    keep(&mut hits, &commit, n, |h| &mut h.alone);
-                }
+            let code = !header && !is_prose(&kind) && !is_comment(&kind, &line[1..]);
+            mentioned_foreign(&line, &names, &foreign, code, &mut meter, |n, found| {
+                let of: fn(&mut Hit) -> &mut BTreeSet<String> = match found {
+                    Found::Word => |h| &mut h.names,
+                    Found::Alone => |h| &mut h.alone,
+                    Found::Code => |h| &mut h.in_code,
+                };
+                keep(&mut hits, &commit, n, of);
             })?;
         }
     }
 
+    drop(foreign);
     drop(names);
     Ok(Scan {
         wanted,

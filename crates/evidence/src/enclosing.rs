@@ -2,11 +2,15 @@
 //!
 //! 근거 줄에 흔한 이름만 있어도 감싼 함수를 부르는 곳의 변경을 찾으려는 것
 
-use crate::names_in;
+use crate::{Error, names_in};
 use std::collections::BTreeSet;
 
 /// 이름을 뽑는 줄의 길이 상한. 그보다 긴 줄은 정의로 보지 않음
 const MAX_LINE: usize = 4096;
+/// 정의인지 살피는 윗줄의 수 상한. 그보다 깊으면 다 살피지 못한 것
+const MAX_LEVELS: usize = 64;
+/// 이만큼 윗줄을 지날 때마다 마감 시각을 봄
+const TIME_CHECK_LINES: usize = 4096;
 
 /// 뒤의 낱말이 함수 이름
 const FUNCTION: &[&str] = &["def", "fn", "fun", "func", "function", "sub"];
@@ -46,9 +50,9 @@ const CONTROL: &[&str] = &[
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Enclosing {
-    /// 감싼 함수의 이름. 함수가 없으면 감싼 묶음과 키의 이름
+    /// 감싼 함수의 이름에서 뽑은 낱말. 함수가 없거나 생성자면 감싼 묶음과 키의 낱말도
     pub names: BTreeSet<String>,
-    /// 감싼 함수는 있는데 찾을 수 있는 이름이 하나도 없음
+    /// 감싼 정의를 다 살피지 못했거나, 이름으로 찾을 수 없는 것이 있음
     pub unsearchable: bool,
 }
 
@@ -117,7 +121,7 @@ fn classify(line: &str, top: bool) -> Definition<'_> {
         .unwrap_or(line.len());
     // Go의 `func (s *Server) handle(`은 괄호 뒤에 이름이 있음
     let receiver = line.starts_with("func (");
-    let all: Vec<(usize, &str)> = words(line).take(16).collect();
+    let all: Vec<(usize, &str)> = words(line).collect();
     if all.first().is_some_and(|(_, w)| CONTROL.contains(w)) {
         return Definition::Other;
     }
@@ -147,12 +151,18 @@ fn classify(line: &str, top: bool) -> Definition<'_> {
         if CONTAINER.contains(&word) {
             let mut names = Vec::new();
             let tail = &line[at + word.len()..];
+            // 제네릭 인자 안의 이름은 뺌. 깊이는 한 번 훑으며 셈
+            let (mut depth, mut seen) = (0usize, 0);
             for (start, name) in words(tail) {
-                // 제네릭 인자 안의 이름은 뺌
-                let before = &tail[..start];
-                if before.matches('<').count() <= before.matches('>').count()
-                    && !matches!(name, "for" | "where" | "extends" | "implements")
-                {
+                for c in tail[seen..start].chars() {
+                    match c {
+                        '<' => depth += 1,
+                        '>' => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                seen = start + name.len();
+                if depth == 0 && !matches!(name, "for" | "where" | "extends" | "implements") {
                     names.push(name);
                 }
                 if names.len() == 3 {
@@ -240,8 +250,13 @@ fn indent(line: &[u8]) -> usize {
         .count()
 }
 
-/// `lines[first..=last]`(0부터)를 감싼 정의
-pub(crate) fn enclosing(lines: &[&[u8]], first: usize, last: usize) -> Enclosing {
+/// `lines[first..=last]`(0부터)를 감싼 정의. `check_time`이 실패하면 멈춤
+pub(crate) fn enclosing(
+    lines: &[&[u8]],
+    first: usize,
+    last: usize,
+    check_time: impl Fn() -> Result<(), Error>,
+) -> Result<Enclosing, Error> {
     let mut out = Enclosing::default();
     let Some(mut level) = lines
         .get(first..=last)
@@ -251,31 +266,44 @@ pub(crate) fn enclosing(lines: &[&[u8]], first: usize, last: usize) -> Enclosing
         .map(|l| indent(l))
         .min()
     else {
-        return out;
+        return Ok(out);
     };
     let mut functions = Vec::new();
     let mut containers = Vec::new();
-    for line in lines[..first].iter().rev() {
+    let mut levels = 0;
+    for (passed, line) in lines[..first].iter().rev().enumerate() {
         if level == 0 {
             break;
+        }
+        if passed % TIME_CHECK_LINES == 0 {
+            check_time()?;
         }
         let depth = indent(line);
         if line.len() == depth || depth >= level {
             continue;
         }
-        let text = String::from_utf8_lossy(&line[depth..line.len().min(depth + MAX_LINE)]);
-        if ["//", "/*", "*", "#", "--"]
+        let rest = &line[depth..];
+        if [&b"//"[..], b"/*", b"*", b"#", b"--"]
             .iter()
-            .any(|p| text.starts_with(p))
+            .any(|p| rest.starts_with(p))
         {
             continue;
         }
         // `) -> u32 {`, `} else {`, 따로 둔 `{`는 같은 깊이의 윗줄에서 시작한 것
-        if text.starts_with([')', ']', '}', '{']) {
+        if matches!(rest.first(), Some(b')' | b']' | b'}' | b'{')) {
             level = depth + 1;
             continue;
         }
         level = depth;
+        levels += 1;
+        if levels > MAX_LEVELS {
+            out.unsearchable = true;
+            break;
+        }
+        // 잘라 읽으면 뒤의 이름을 놓칠 수 있음
+        out.unsearchable |= rest.len() > MAX_LINE;
+        check_time()?;
+        let text = String::from_utf8_lossy(&rest[..rest.len().min(MAX_LINE)]);
         match classify(&text, depth == 0) {
             // 프로그램의 시작점은 다른 곳에서 부르지 않음
             Definition::Function("main") => {}
@@ -286,16 +314,24 @@ pub(crate) fn enclosing(lines: &[&[u8]], first: usize, last: usize) -> Enclosing
             Definition::Other => {}
         }
     }
-    let searchable = |name: &String| !names_in(name).is_empty();
-    let callable = |name: &String| searchable(name) && !CONSTRUCTOR.contains(&name.as_str());
-    let found = !functions.is_empty();
-    let mut names: BTreeSet<String> = functions.into_iter().filter(callable).collect();
-    if names.is_empty() {
-        names = containers.into_iter().filter(&searchable).collect();
+
+    // 찾는 쪽은 `names_in`이 나눈 낱말로 견주므로 그 낱말을 담음
+    let mut constructor = false;
+    for name in &functions {
+        if CONSTRUCTOR.contains(&name.as_str()) {
+            constructor = true;
+            continue;
+        }
+        let words = names_in(name);
+        out.unsearchable |= words.is_empty();
+        out.names.extend(words);
     }
-    out.unsearchable = found && names.is_empty();
-    out.names = names;
-    out
+    if constructor || functions.is_empty() {
+        let words: Vec<String> = containers.iter().flat_map(|n| names_in(n)).collect();
+        out.unsearchable |= words.is_empty() && (constructor || !containers.is_empty());
+        out.names.extend(words);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -306,7 +342,8 @@ mod tests {
     fn of(source: &str) -> Vec<String> {
         let lines: Vec<&[u8]> = source.lines().map(str::as_bytes).collect();
         let last = lines.len() - 1;
-        enclosing(&lines, last, last).names.into_iter().collect()
+        let got = enclosing(&lines, last, last, || Ok(())).unwrap();
+        got.names.into_iter().collect()
     }
 
     #[test]
@@ -374,7 +411,14 @@ mod tests {
     #[test]
     fn a_function_without_a_searchable_name_is_reported() {
         let lines: Vec<&[u8]> = vec![b"def ok():", b"    x"];
-        let got = enclosing(&lines, 1, 1);
+        let got = enclosing(&lines, 1, 1, || Ok(())).unwrap();
         assert!(got.names.is_empty() && got.unsearchable);
+    }
+
+    #[test]
+    fn a_passed_deadline_stops_the_walk_upward() {
+        let lines: Vec<&[u8]> = vec![b"fn retry() {", b"    x"];
+        let got = enclosing(&lines, 1, 1, || Err(Error::Timeout));
+        assert!(matches!(got, Err(Error::Timeout)), "{got:?}");
     }
 }

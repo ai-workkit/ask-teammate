@@ -226,7 +226,12 @@ fn judge(repo: &Session, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Er
     let mut around = Enclosing::default();
     if let Some(blob) = &original {
         let all = lines(&blob.content);
-        around.add(enclosing(&all, first as usize - 1, last as usize - 1));
+        around.add(enclosing(
+            &all,
+            first as usize - 1,
+            last as usize - 1,
+            || repo.check_time(),
+        )?);
     }
 
     let mut check = match found {
@@ -245,7 +250,10 @@ fn judge(repo: &Session, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Er
             match line {
                 Some(line) => {
                     let start = line as usize - 1;
-                    around.add(enclosing(&lines(&found_content), start, start + count - 1));
+                    let now = lines(&found_content);
+                    around.add(enclosing(&now, start, start + count - 1, || {
+                        repo.check_time()
+                    })?);
                     let mut check = CodeCheck::new(EvidenceState::Same);
                     check.moved_to = (path != r.path || line != first).then(|| Location {
                         path,
