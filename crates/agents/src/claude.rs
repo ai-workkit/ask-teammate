@@ -136,7 +136,12 @@ fn tag_at(text: &str) -> Option<Option<Tag<'_>>> {
         rest.starts_with(|c: char| c == '>' || c.is_whitespace())
             .then_some((*name, *why, rest))
     })?;
-    let Some(end) = rest.bytes().take(ATTRIBUTES).position(|b| b == b'>') else {
+    // `>`보다 `<`가 먼저면 다른 태그와 겹친 것
+    let end = rest
+        .bytes()
+        .take(ATTRIBUTES)
+        .position(|b| b == b'>' || b == b'<');
+    let Some(end) = end.filter(|&end| rest.as_bytes()[end] == b'>') else {
         return Some(None);
     };
     let id = (name == PASTED).then(|| tag_id(&rest[..end])).flatten();
@@ -175,12 +180,14 @@ fn pieces(text: &str) -> Vec<Piece<'_>> {
     let mut first = None;
     let ambiguous = |first: usize| {
         let mut out = Vec::new();
-        typed(&mut out, &text[..first]);
-        out.push(Piece::Ambiguous(&text[first..]));
+        typed(&mut out, text.get(..first).unwrap_or(""));
+        out.push(Piece::Ambiguous(text.get(first..).unwrap_or(text)));
         out
     };
+    // 지금까지 읽은 태그의 끝
+    let mut read = 0;
     for (at, _) in text.match_indices('<') {
-        let Some(found) = tag_at(&text[at..]) else {
+        let Some(found) = text.get(at..).and_then(tag_at) else {
             continue;
         };
         let closing = found.as_ref().is_some_and(|t| t.closing);
@@ -188,9 +195,16 @@ fn pieces(text: &str) -> Vec<Piece<'_>> {
         let Some(tag) = found else {
             return ambiguous(first);
         };
+        if at < read {
+            return ambiguous(first);
+        }
+        read = at + tag.len;
         match open.take() {
             None if !tag.closing => {
-                words += usize::from(typed(&mut out, &text[start..at]));
+                let Some(between) = text.get(start..at) else {
+                    return ambiguous(first);
+                };
+                words += usize::from(typed(&mut out, between));
                 // 같은 태그 사이의 글은 앞 조각의 본문일 수 있음
                 if tag.id.is_none() && closed.get(tag.name).is_some_and(|n| words > *n) {
                     return ambiguous(first);
@@ -198,7 +212,9 @@ fn pieces(text: &str) -> Vec<Piece<'_>> {
                 open = Some((tag, at));
             }
             Some((from, begin)) if tag.closing && tag.name == from.name && tag.id == from.id => {
-                let inside = text[begin + from.len..at].trim();
+                let Some(inside) = text.get(begin + from.len..at).map(str::trim) else {
+                    return ambiguous(first);
+                };
                 let end = at + tag.len;
                 out.push(match from.name {
                     PASTED => Piece::Pasted(inside),
@@ -207,7 +223,10 @@ fn pieces(text: &str) -> Vec<Piece<'_>> {
                     BASH_INPUT => return ambiguous(first),
                     _ => Piece::Dropped(from.why),
                 });
-                closed.insert(from.name, words);
+                // `id` 없는 것만, 가장 앞의 값을 둠
+                if from.id.is_none() {
+                    closed.entry(from.name).or_insert(words);
+                }
                 start = end;
             }
             _ => return ambiguous(first),
@@ -216,7 +235,7 @@ fn pieces(text: &str) -> Vec<Piece<'_>> {
     if open.is_some() {
         return ambiguous(first.unwrap_or(0));
     }
-    typed(&mut out, &text[start..]);
+    typed(&mut out, text.get(start..).unwrap_or(""));
     out
 }
 
@@ -725,5 +744,103 @@ impl Reader {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Piece, pieces};
+
+    const MARK: char = '※';
+    const NAMES: &[&str] = &[
+        "terminal",
+        "browser",
+        "pasted_content",
+        "bash-input",
+        "bash-stdout",
+    ];
+
+    /// 씨앗을 고정한 xorshift
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+
+        /// 태그 조각을 이어 붙인 글. 감싸는 쪽의 `id="real"`은 만들지 않음
+        fn junk(&mut self, wrapper: &str, mark: bool) -> String {
+            // 절반은 낱글자 잡음 없이 태그 단위로만 이어 짝이 맞는 글을 만듦
+            let whole = self.below(2) == 0;
+            let mut out = String::new();
+            for _ in 0..self.below(9) {
+                // 감싸는 것과 같은 이름이 자주 나와야 짝이 헷갈림
+                let name = match self.below(3) {
+                    0 if !whole => NAMES[self.below(NAMES.len())],
+                    _ => wrapper,
+                };
+                let kind = match whole {
+                    true => [6, 7, 12, 13, 14][self.below(5)],
+                    false => self.below(15),
+                };
+                match kind {
+                    0 => out.push('<'),
+                    1 => out.push('>'),
+                    2 => out.push('/'),
+                    3 => out.push(' '),
+                    4 => out.push_str(" id=\"k\""),
+                    5 => out.push_str(name),
+                    6 => out += &format!("<{name}>"),
+                    7 => out += &format!("</{name}>"),
+                    8 => out += &format!("<{name} "),
+                    9 => out += &format!("</{name} "),
+                    10 => out += &format!("<{name} id=\"k\">"),
+                    11 => out += &format!("</{name} id=\"k\">"),
+                    12 => out += &format!("<{name}>말</{name}>"),
+                    13 => out += &format!("<{name} id=\"k\">말</{name} id=\"k\">"),
+                    _ if mark => out.push(MARK),
+                    _ => out.push('말'),
+                }
+            }
+            out
+        }
+    }
+
+    /// 어떤 글에도 패닉하지 않고, 조각 안에 넣은 글자는 사람의 말이 되지 않음
+    #[test]
+    fn random_tag_soup_never_panics_or_leaks_into_a_persons_word() {
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..200_000 {
+            let name = NAMES[random.below(NAMES.len())];
+            pieces(&random.junk(name, false));
+
+            let id = if name == "pasted_content" && random.below(2) == 0 {
+                " id=\"real\""
+            } else {
+                ""
+            };
+            // 앞 글이 깨져 있으면 늘 애매해지므로 절반은 비움
+            let (before, inside, after) = (
+                match random.below(2) {
+                    0 => String::new(),
+                    _ => random.junk(name, false),
+                },
+                random.junk(name, true),
+                random.junk(name, false),
+            );
+            let text = format!("{before}<{name}{id}>{inside}{MARK}</{name}{id}>{after}");
+            for piece in pieces(&text) {
+                match piece {
+                    Piece::Typed(t) => assert!(!t.contains(MARK), "{text:?}: {t:?}"),
+                    Piece::BashInput(t) => {
+                        assert!(!t.contains(MARK) || name == "bash-input", "{text:?}: {t:?}")
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
