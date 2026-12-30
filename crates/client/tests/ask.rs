@@ -370,10 +370,10 @@ fn hitting_the_cost_or_time_limit_is_answered_with_unknown() {
     let f = Fixture::new();
     let ai = f.ai_script("sleep 20");
     let started = std::time::Instant::now();
-    let (code, out, _) = f.run(&ai, &["--time-limit", "2", QUESTION]);
+    let (code, out, _) = f.run(&ai, &["--time-limit", "6", QUESTION]);
     assert_eq!(code, UNDECIDED, "{out}");
     assert!(out.contains("모름: 시간 상한에 닿음"), "{out}");
-    assert!(out.contains("알리지 않고 끝난 호출"), "{out}");
+    assert!(out.contains("비용 모름 (상한 $0.20)"), "{out}");
     assert!(started.elapsed().as_secs() < 15);
 }
 
@@ -605,6 +605,146 @@ fn every_way_of_asking_why_stays_unconfirmed() {
         let question = format!("MAX_RETRY 3의 {word}?");
         let (code, out, _) = f.run(&ai, &["--fetched", &question]);
         assert_eq!(code, UNDECIDED, "{word}\n{out}");
+    }
+}
+
+fn alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// 조건이 될 때까지 잠깐 기다림
+fn eventually(mut done: impl FnMut() -> bool) -> bool {
+    for _ in 0..200 {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    false
+}
+
+/// 자기가 띄운 프로세스를 남기고 기다리는 AI. 그 번호를 `log/child`에 적음
+const HANGS: &str =
+    "sleep 30 & echo $! > \"$log/child.tmp\"; mv \"$log/child.tmp\" \"$log/child\"; wait";
+
+/// AI가 쓰던 빈 폴더와 AI가 띄운 프로세스가 남지 않았는지
+fn assert_nothing_left(f: &Fixture) {
+    let child = f.read("child");
+    let cwd = PathBuf::from(f.read("cwd-1").trim_end());
+    assert!(!child.trim().is_empty() && cwd.is_absolute());
+    assert!(
+        eventually(|| !alive(child.trim())),
+        "프로세스가 남음 {child}"
+    );
+    assert!(eventually(|| !cwd.exists()), "{cwd:?}");
+}
+
+#[test]
+fn the_time_limit_ends_everything_the_ai_started() {
+    let f = Fixture::new();
+    let ai = f.ai_script(HANGS);
+    let (code, out, err) = f.run(&ai, &["--time-limit", "6", QUESTION]);
+    assert_eq!(code, UNDECIDED, "{out}{err}");
+    assert!(out.contains("시간 상한에 닿음"), "{out}{err}");
+    assert!(
+        !f.read("child").is_empty(),
+        "AI가 시작하기 전에 상한에 닿음 {out}"
+    );
+    assert_nothing_left(&f);
+}
+
+#[test]
+fn a_signal_ends_the_ai_and_removes_its_folder() {
+    use std::os::unix::process::ExitStatusExt;
+    for (name, number) in [("TERM", 15), ("INT", 2), ("HUP", 1)] {
+        let f = Fixture::new();
+        let ai = f.ai_script(HANGS);
+        let mut askt = Command::new(env!("CARGO_BIN_EXE_askt"))
+            .current_dir(f.dir.path())
+            .args(["ask", "--local", "--repo", "repo", "--claude"])
+            .arg(&ai)
+            .arg(QUESTION)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(eventually(|| !f.read("child").is_empty()), "{name}");
+        let pid = askt.id().to_string();
+        let sent = Command::new("kill").args(["-s", name, &pid]).status();
+        assert!(sent.unwrap().success());
+        let status = askt.wait().unwrap();
+        // 신호를 받은 프로그램으로 끝나 부르는 셸이 알 수 있음
+        assert_eq!(status.signal(), Some(number), "{name} {status:?}");
+        assert_nothing_left(&f);
+    }
+}
+
+#[test]
+fn a_cost_the_ai_does_not_report_is_unknown_and_a_small_cap_is_not_zero() {
+    let f = Fixture::new();
+    let silent = |output: Value| {
+        let mut event = result(output);
+        event.as_object_mut().unwrap().remove("total_cost_usd");
+        event
+    };
+    let ai = f.ai(&[
+        &[init(), silent(json!({"terms": ["MAX_RETRY"]}))],
+        &[
+            init(),
+            silent(json!({"claims": [{"text": RIGHT.0, "evidence": [1]}]})),
+        ],
+    ]);
+    let (_, out, _) = f.run(&ai, &["--fetched", "--max-cost", "0.001", QUESTION]);
+    assert!(out.contains("비용 모름 (상한 $0.001)"), "{out}");
+    assert!(f.read("argv-1").contains("--max-budget-usd\n0.0010\n"));
+    assert_eq!(f.run(&ai, &["--max-cost", "0.00001", QUESTION]).0, INVALID);
+}
+
+#[test]
+fn a_missing_login_or_an_old_version_says_what_to_do() {
+    let f = Fixture::new();
+    let denied = json!({"type": "result", "subtype": "success", "is_error": true,
+                        "total_cost_usd": 0, "result": "Not logged in · Please run /login"});
+    let ai = f.ai(&[&[init(), denied]]);
+    let (_, out, _) = f.run(&ai, &[QUESTION]);
+    assert!(out.contains("`claude`를 띄워 `/login`"), "{out}");
+
+    let f = Fixture::new();
+    let ai = f.ai_script("echo \"error: unknown option '--restricted'\" >&2; exit 1");
+    let (_, out, _) = f.run(&ai, &[QUESTION]);
+    assert!(
+        out.contains("`claude update`") && out.contains("2.1.358"),
+        "{out}"
+    );
+}
+
+#[test]
+fn the_file_list_takes_from_every_folder() {
+    let f = Fixture::new();
+    fs::create_dir(f.repo().join("apps")).unwrap();
+    fs::create_dir(f.repo().join("packages")).unwrap();
+    for i in 0..400 {
+        let name = format!("apps/{}{i:03}.txt", "a".repeat(60));
+        fs::write(f.repo().join(name), "1\n").unwrap();
+    }
+    f.commit("packages/last.txt", "2\n", "추가");
+    let ai = f.answering(claims(&[RIGHT]));
+    f.run(&ai, &["--fetched", QUESTION]);
+    let files = data(&f, 1);
+    let files: Vec<&str> = files["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(files.len() < 400, "상한은 그대로");
+    for wanted in ["packages/last.txt", "src/retry.ts"] {
+        assert!(files.contains(&wanted), "{wanted}");
     }
 }
 

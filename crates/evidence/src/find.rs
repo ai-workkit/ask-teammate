@@ -192,7 +192,8 @@ impl Repo {
             return Ok(Vec::new());
         }
         let session = self.session();
-        let hits = hits(&session, at, terms)?;
+        // 검색 결과가 커도 파일을 읽을 몫이 남게 따로 셈
+        let hits = hits(&session.with_fresh_bytes(), at, terms)?;
         let mut windows: Vec<(usize, &str, [u32; 2])> = Vec::new();
         for (path, lines) in &hits {
             let mut open: Option<([u32; 2], BTreeSet<usize>)> = None;
@@ -314,7 +315,27 @@ fn masked_file(content: Vec<u8>, mask: Mask) -> Option<(String, String)> {
 /// 경로, 줄 번호, 그 줄에 든 낱말의 번호
 type Hits = BTreeMap<String, BTreeMap<u32, BTreeSet<usize>>>;
 
+/// 낱말을 한 번에 찾음. 출력이 상한을 넘으면 하나씩 찾아 넘는 낱말만 뺌
 fn hits(session: &Session, at: &CommitId, terms: &[String]) -> Result<Hits, Error> {
+    let mut hits = Hits::new();
+    match grep(session, at, terms) {
+        Ok(out) => add_hits(session, at, terms, 0..terms.len(), &out, &mut hits)?,
+        Err(Error::OutputTooLarge) => {
+            // 상한을 넘겨 끊은 호출은 읽은 것으로 세지 않아 남은 몫이 그대로임
+            for i in 0..terms.len() {
+                match grep(session, at, &terms[i..=i]) {
+                    Ok(out) => add_hits(session, at, terms, i..i + 1, &out, &mut hits)?,
+                    Err(Error::OutputTooLarge) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(hits)
+}
+
+fn grep(session: &Session, at: &CommitId, terms: &[String]) -> Result<Vec<u8>, Error> {
     let mut args = vec![
         "grep",
         "-n",
@@ -336,10 +357,21 @@ fn hits(session: &Session, at: &CommitId, terms: &[String]) -> Result<Hits, Erro
     if !matches!(out.status.code(), Some(0 | 1)) {
         return Err(Error::Git("git grep이 실패함".to_owned()));
     }
-    let lower: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
+    Ok(out.stdout)
+}
+
+/// `asked`는 이 출력을 낸 낱말의 번호
+fn add_hits(
+    session: &Session,
+    at: &CommitId,
+    terms: &[String],
+    asked: std::ops::Range<usize>,
+    out: &[u8],
+    hits: &mut Hits,
+) -> Result<(), Error> {
+    let lower: Vec<(usize, String)> = asked.map(|i| (i, terms[i].to_lowercase())).collect();
     let prefix = format!("{}:", at.as_str());
-    let mut hits = Hits::new();
-    for record in out.stdout.split(|b| *b == b'\n') {
+    for record in out.split(|b| *b == b'\n') {
         session.check_time()?;
         let mut fields = record.splitn(3, |b| *b == 0);
         let (Some(name), Some(line), Some(content)) = (fields.next(), fields.next(), fields.next())
@@ -359,16 +391,15 @@ fn hits(session: &Session, at: &CommitId, terms: &[String]) -> Result<Hits, Erro
         let content = String::from_utf8_lossy(content).to_lowercase();
         let found = lower
             .iter()
-            .enumerate()
             .filter(|(_, t)| content.contains(t.as_str()))
-            .map(|(i, _)| i);
+            .map(|(i, _)| *i);
         hits.entry(path.to_owned())
             .or_default()
             .entry(line)
             .or_default()
             .extend(found);
     }
-    Ok(hits)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -627,5 +658,27 @@ mod tests {
         let found = repo.find_messages(&at, &terms, 10, &whole).unwrap();
         assert_eq!(found[0].text.len(), 1000);
         assert!(!found[0].text.contains("secret"), "{}", found[0].text);
+    }
+
+    /// 흔한 낱말 하나 때문에 검색 전체가 끝나지 않음
+    #[test]
+    fn a_term_too_common_to_read_is_left_out_and_the_rest_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        std::fs::write(d.join("big.txt"), "common\n".repeat(1000)).unwrap();
+        std::fs::write(d.join("ok.txt"), "rare\n").unwrap();
+        git(d, &["add", "-A"]);
+        git(d, &["commit", "-q", "-m", "c"]);
+        let limits = Limits {
+            total_bytes: 4096,
+            ..Default::default()
+        };
+        let repo = Repo::open(d).unwrap().with_limits(limits);
+        let at = head(&repo, d);
+        let terms = ["common".to_owned(), "rare".to_owned()];
+        let found = repo.find_lines(&at, &terms, 10, AS_IS).unwrap();
+        let paths: Vec<&str> = found.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths, ["ok.txt"]);
     }
 }

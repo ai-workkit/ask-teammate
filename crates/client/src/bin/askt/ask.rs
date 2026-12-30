@@ -3,7 +3,7 @@
 //! 근거는 프로그램이 찾아 번호를 붙이고 AI는 번호만 고름. 고른 근거는 `askt verify`와 같은
 //! 규칙으로 다시 판정하고, 문장의 숫자와 이름이 근거에 없으면 문장을 뺌
 
-use crate::ai::{Claude, Failed};
+use crate::ai::{Claude, Failed, watch_signals};
 use crate::verify::{
     Checked, Failure, InEvidence, Judge, UNDECIDED, clean, git_failure, invalid, label, report,
     short,
@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 /// 질문 하나의 상한(시작값). 비용은 docs/08의 기준
 const DEFAULT_COST: f64 = 0.20;
 const MAX_COST: f64 = 1.0;
+/// AI 도구에 넘기는 상한은 소수 넷째 자리까지
+const MIN_COST: f64 = 0.0001;
 const DEFAULT_SECONDS: u64 = 90;
 const MAX_SECONDS: u64 = 300;
 const MAX_QUESTION: usize = 2000;
@@ -124,8 +126,8 @@ fn options(args: &[OsString]) -> Result<Options, Failure> {
                 o.cost = value("--max-cost")?
                     .to_str()
                     .and_then(|s| s.parse().ok())
-                    .filter(|c| *c > 0.0 && *c <= MAX_COST)
-                    .ok_or_else(|| invalid("--max-cost는 0보다 크고 1 이하인 달러"))?;
+                    .filter(|c| (MIN_COST..=MAX_COST).contains(c))
+                    .ok_or_else(|| invalid("--max-cost는 0.0001에서 1까지의 달러"))?;
             }
             Some("--time-limit") => {
                 let seconds = value("--time-limit")?
@@ -157,6 +159,52 @@ fn options(args: &[OsString]) -> Result<Options, Failure> {
 struct Spent {
     dollars: f64,
     unknown: bool,
+}
+
+/// 소수 둘째에서 넷째 자리까지. 작은 값이 0.00으로 보이지 않게 함
+fn dollars(value: f64) -> String {
+    let mut out = format!("{value:.4}");
+    while out.ends_with('0') && out.len() - out.find('.').unwrap_or(0) > 3 {
+        out.pop();
+    }
+    format!("${out}")
+}
+
+fn cost_line(spent: &Spent, cap: f64) -> String {
+    let cap = dollars(cap);
+    match (spent.unknown, spent.dollars > 0.0) {
+        (false, _) => format!("비용 ${:.4} (상한 {cap})", spent.dollars),
+        (true, false) => format!("비용 모름 (상한 {cap})"),
+        (true, true) => format!("비용 ${:.4} 이상, 일부는 모름 (상한 {cap})", spent.dollars),
+    }
+}
+
+/// 폴더마다 돌아가며 하나씩 놓음. 앞에서부터 잘라도 뒤의 폴더가 빠지지 않게 함
+fn spread(paths: Vec<String>, depth: usize) -> Vec<String> {
+    let mut groups: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    for path in paths {
+        let mut parts = path.split('/').skip(depth);
+        let name = parts.next().unwrap_or_default();
+        // 폴더가 아닌 파일은 저마다 하나의 묶음
+        let folder = parts.next().map(|_| name.to_owned());
+        match groups.last_mut() {
+            Some((last, group)) if folder.is_some() && *last == folder => group.push(path),
+            _ => groups.push((folder, vec![path])),
+        }
+    }
+    let total = groups.iter().map(|(_, g)| g.len()).sum();
+    let mut queues: Vec<_> = groups
+        .into_iter()
+        .map(|(folder, group)| match folder {
+            Some(_) => spread(group, depth + 1).into_iter(),
+            None => group.into_iter(),
+        })
+        .collect();
+    let mut out = Vec::with_capacity(total);
+    while out.len() < total {
+        out.extend(queues.iter_mut().filter_map(Iterator::next));
+    }
+    out
 }
 
 /// AI가 낸 검색어와 질문의 이름. 너무 짧거나 긴 것, 줄바꿈이 든 것은 뺌
@@ -448,6 +496,10 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
                 message: "PATH에서 claude를 찾지 못함".to_owned(),
             })?,
     };
+    watch_signals().map_err(|e| Failure {
+        code: UNDECIDED,
+        message: format!("신호를 받지 못해 AI를 띄우지 않음: {e}"),
+    })?;
     let claude = Claude {
         exe,
         model: o.model.clone(),
@@ -527,16 +579,10 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
     if !outcome.claims.is_empty() {
         out.push_str("\nAI가 쓴 답이며 사람이 확인하지 않음");
     }
-    let more = if spent.unknown {
-        " 이상(알리지 않고 끝난 호출이 있음)"
-    } else {
-        ""
-    };
     let _ = writeln!(
         out,
-        "\n비용 ${:.4}{more} (상한 ${:.2}), {:.1}초",
-        spent.dollars,
-        o.cost,
+        "\n{}, {:.1}초",
+        cost_line(&spent, o.cost),
         start.elapsed().as_secs_f64()
     );
     let code = if status == Status::Confirmed {
@@ -563,7 +609,8 @@ fn call(
     }
     match claude.ask(system, prompt, &schema.to_string(), left, deadline) {
         Ok(reply) => {
-            spent.dollars += reply.cost;
+            spent.dollars += reply.cost.unwrap_or(0.0);
+            spent.unknown |= reply.cost.is_none();
             Ok(reply.output)
         }
         Err(Failed { message, cost }) => {
@@ -596,7 +643,7 @@ fn think(
     let repo = judge.repo().map_err(git_failure)?;
     let mut files = Vec::new();
     let mut size = 0;
-    for path in repo.files(target).map_err(git_failure)? {
+    for path in spread(repo.files(target).map_err(git_failure)?, 0) {
         size += path.len();
         if size > MAX_FILE_LIST {
             break;

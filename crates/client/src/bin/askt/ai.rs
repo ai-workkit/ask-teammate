@@ -6,16 +6,23 @@
 //! Codex는 셸을 꺼도 도구가 남고 그것이 어디까지 닿는지 재지 않아 쓰지 않음
 
 use serde_json::Value;
+use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+use signal_hook::iterator::Signals;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// AI가 낸 글의 상한
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
+/// 옵션과 알리는 모양을 확인한 Claude Code의 판
+const CHECKED_VERSION: &str = "2.1.358";
+/// 실패한 까닭을 찾으려고 읽는 표준 오류의 상한
+const MAX_ERROR: u64 = 8 * 1024;
 /// 정한 모양의 답을 내는 도구. 아무것도 읽거나 바꾸지 않음
 const ANSWER_TOOL: &str = "StructuredOutput";
 /// AI에게 넘기는 환경 변수. 로그인과 접속에 필요한 것만
@@ -44,7 +51,7 @@ pub struct Claude {
 
 pub struct Reply {
     pub output: Value,
-    pub cost: f64,
+    pub cost: Option<f64>,
 }
 
 pub struct Failed {
@@ -58,6 +65,41 @@ fn failed(message: impl Into<String>) -> Failed {
         message: message.into(),
         cost: None,
     }
+}
+
+/// 지금 도는 AI의 프로세스 묶음과 빈 폴더. 신호를 받으면 이것을 치우고 끝냄
+static RUNNING: Mutex<Option<(u32, PathBuf)>> = Mutex::new(None);
+
+fn running() -> MutexGuard<'static, Option<(u32, PathBuf)>> {
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// AI와 AI가 띄운 것을 함께 끝냄. 스스로 묶음을 벗어난 것은 남음
+fn kill_group(pid: u32) {
+    let _ = Command::new("/bin/kill")
+        .args(["-s", "KILL", "--", &format!("-{pid}")])
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// 끝내라는 신호에 AI와 빈 폴더를 치운 뒤 그 신호의 원래 동작을 함. AI는 따로 묶여 있어
+/// 터미널의 Ctrl-C가 닿지 않으므로 여기서 끝내야 함
+pub fn watch_signals() -> std::io::Result<()> {
+    let mut signals = Signals::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM])?;
+    thread::spawn(move || {
+        // 첫 신호에 끝냄
+        if let Some(signal) = signals.forever().next() {
+            // 쥔 채로 끝내 그 사이에 새 AI를 띄우지 못하게 함
+            let running = running();
+            if let Some((pid, dir)) = running.as_ref() {
+                kill_group(*pid);
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            let _ = signal_hook::low_level::emulate_default_handler(signal);
+            std::process::exit(128 + signal);
+        }
+    });
+    Ok(())
 }
 
 /// 빈 폴더. 버릴 때 지움
@@ -107,7 +149,8 @@ impl Claude {
             .args(["--system-prompt", system, "--json-schema", schema])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped())
+            .process_group(0);
         cmd
     }
 
@@ -120,11 +163,15 @@ impl Claude {
         budget: f64,
         deadline: Instant,
     ) -> Result<Reply, Failed> {
+        // 만들고 띄워 적을 때까지 쥐어 신호가 그 사이를 지나지 않게 함
+        let mut current = running();
         let dir = EmptyDir::new().map_err(|e| failed(format!("빈 폴더를 만들지 못함: {e}")))?;
         let mut child = self
             .command(&dir.0, system, schema, budget)
             .spawn()
             .map_err(|e| failed(format!("AI를 띄우지 못함: {e}")))?;
+        *current = Some((child.id(), dir.0.clone()));
+        drop(current);
         let mut stdin = child.stdin.take().expect("piped");
         thread::spawn(move || stdin.write_all(prompt.as_bytes()));
         let stdout = child.stdout.take().expect("piped");
@@ -138,10 +185,34 @@ impl Claude {
             }
         });
 
+        let stderr = child.stderr.take().expect("piped");
+        let (error_tx, error_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut stderr = stderr;
+            let mut head = Vec::new();
+            let _ = (&mut stderr).take(MAX_ERROR).read_to_end(&mut head);
+            let _ = error_tx.send(head);
+            // 나머지는 버림. 읽지 않으면 AI가 멈춤
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        });
+
         let reply = read_stream(&rx, deadline);
+        // 거두기 전에 끝내야 묶음의 번호가 다른 것에 쓰이지 않음
+        kill_group(child.id());
         let _ = child.kill();
         let _ = child.wait();
-        reply
+        *running() = None;
+        reply.map_err(|mut failure| {
+            let error = error_rx
+                .recv_timeout(Duration::from_millis(500))
+                .unwrap_or_default();
+            if String::from_utf8_lossy(&error).contains("unknown option") {
+                failure.message = format!(
+                    "Claude Code가 옛 판임. `claude update` 뒤 다시 부름(확인한 판 {CHECKED_VERSION})"
+                );
+            }
+            failure
+        })
     }
 }
 
@@ -183,6 +254,14 @@ fn read_stream(lines: &mpsc::Receiver<String>, deadline: Instant) -> Result<Repl
             }
             "result" => {
                 let cost = event["total_cost_usd"].as_f64();
+                let text = event["result"].as_str().unwrap_or_default();
+                if event["is_error"] == true && text.contains("/login") {
+                    return Err(Failed {
+                        message: "Claude Code에 로그인하지 않음. `claude`를 띄워 `/login`"
+                            .to_owned(),
+                        cost,
+                    });
+                }
                 let output = &event["structured_output"];
                 if !started
                     || subtype != "success"
@@ -201,7 +280,7 @@ fn read_stream(lines: &mpsc::Receiver<String>, deadline: Instant) -> Result<Repl
                 }
                 return Ok(Reply {
                     output: output.clone(),
-                    cost: cost.unwrap_or(0.0),
+                    cost,
                 });
             }
             _ => {}
@@ -229,8 +308,8 @@ fn check_init(event: &Value) -> Result<(), Failed> {
     if off {
         Ok(())
     } else {
-        Err(failed(
-            "AI의 도구, MCP, 플러그인이 다 꺼지지 않아 답을 버림",
-        ))
+        Err(failed(format!(
+            "AI의 도구, MCP, 플러그인이 다 꺼지지 않아 답을 버림(확인한 Claude Code 판 {CHECKED_VERSION})"
+        )))
     }
 }
