@@ -326,6 +326,8 @@ pub(crate) fn each_line(
     root: &Path,
     path: &Path,
     limits: Limits,
+    // 이 바이트 안에서 끝나는 줄까지만 읽음
+    until: u64,
     mut row: impl FnMut(usize, Value) -> Result<(), Error>,
 ) -> Result<bool, Error> {
     let io = |e: std::io::Error| Error::Io(e.kind());
@@ -356,6 +358,9 @@ pub(crate) fn each_line(
         total += n;
         if total > limits.total_bytes {
             return Err(Error::TooLarge);
+        }
+        if total > until {
+            break;
         }
         match serde_json::from_slice(&buf) {
             Ok(value) => row(line, value)?,

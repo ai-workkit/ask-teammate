@@ -12,6 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+askt-agents = { path = "../agents" }
 askt-evidence = { path = "../evidence" }
 askt-proto = { path = "../proto" }
 askt-redact = { path = "../redact" }
