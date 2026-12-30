@@ -4,7 +4,7 @@
 
 ## 지금 상태
 
-만드는 중이며 쓸 수 있는 명령은 `askt verify` 하나임. `asktd`, `askt-server`는 실행하면 오류로 끝남.
+만드는 중이며 쓸 수 있는 명령은 `askt verify`와 `askt ask --local`임. `asktd`, `askt-server`는 실행하면 오류로 끝남.
 
 ## askt verify
 
@@ -60,6 +60,44 @@ git -C ../shop fetch origin && askt verify --repo ../shop --fetched list.json
 | 3 | 명령이나 입력이 잘못됨 |
 
 입출력 형식은 [기술 설계의 askt verify](docs/05-기술-설계.md#askt-verify)에 있음.
+
+## askt ask --local
+
+질문에 이 저장소의 근거로 답함. git 2.45 이상과 로그인한 Claude Code가 필요함. 동료의 기록은 아직 보지 않음.
+
+```bash
+git -C ../shop fetch origin && askt ask --local --repo ../shop --fetched "결제 재시도는 몇 번까지야?"
+```
+
+시험용으로 지어낸 저장소에서 돌린 출력
+
+```console
+이 저장소에서만 찾음. 기록은 보지 않음
+
+  서버 timeout은 conf.yml에 30s(30초)로 설정되어 있습니다.
+    근거 줄은 있음, 문장이 맞는지는 확인하지 않음 [1]
+
+ [1] conf.yml:1-3
+      | server:
+      |   timeout: 30s
+      |   max_body: 10MB
+
+origin/main dd3ea033c71d 기준
+AI가 쓴 답이며 사람이 확인하지 않음
+비용 $0.0083 (상한 $0.20), 4.2초
+```
+
+| 종료 코드 | 뜻 |
+|---|---|
+| 0 | 답이 있고 모든 문장에 근거 줄이 있음. 문장이 맞다는 뜻은 아님 |
+| 2 | 모름이나 확인 못 함 |
+| 3 | 명령이나 입력이 잘못됨 |
+
+- 질문, 저장소의 파일 경로, 찾은 조각이 [가림](docs/10-가림.md)을 거쳐 내 Claude 계정으로 나감. 키 파일처럼 보이는 것은 뺌. 가림이 못 잡는 비밀값은 그대로 나감
+- AI에게는 파일, 명령, 네트워크, MCP 도구를 주지 않음. 자세한 조건과 한계는 [기술 설계](docs/05-기술-설계.md#askt-ask---local)에 있음
+- 로그인하지 않았으면 `claude`를 띄워 `/login`, 옛 판이면 `claude update`
+- 확인한 Claude Code는 2.1.358. 다른 판은 확인하지 않았고, 옵션이나 시작할 때 알리는 목록이 다르면 답을 내지 않음
+- `CLAUDE_CODE_OAUTH_TOKEN`, 소문자 `https_proxy`, `NODE_EXTRA_CA_CERTS`는 AI에 넘기지 않음. 이것이 있어야 로그인하거나 접속하는 환경에서는 지금 쓰지 못함
 
 ## 문서
 
