@@ -4,7 +4,7 @@
 //! 담았거나 근거 파일을 건드린 것을 모음. 뜻이 정말 바뀌었는지는 읽는 쪽이 판단함.
 //! 다 찾았다고 말할 수 없으면 `complete`가 거짓
 
-use crate::git::{CommitId, Error, Repo};
+use crate::git::{CommitId, Error, Repo, Session};
 use crate::{CodeCheck, CodeRef};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -119,6 +119,7 @@ pub fn related_to_claim(
     claim: &str,
     evidence: &[(&CodeRef, &CodeCheck)],
 ) -> Result<Search, Error> {
+    let repo = &repo.session();
     let mut names: BTreeSet<String> = names_in(claim).into_iter().collect();
     let mut paths = BTreeSet::new();
     for (r, check) in evidence {
@@ -168,7 +169,7 @@ pub fn related_to_claim(
 type Hits = Vec<(String, BTreeSet<String>)>;
 
 fn scan(
-    repo: &Repo,
+    repo: &Session,
     since: &CommitId,
     target: &CommitId,
     names: &BTreeSet<String>,

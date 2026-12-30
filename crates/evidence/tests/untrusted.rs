@@ -243,3 +243,105 @@ fn missing_objects_are_not_fetched() {
     assert_eq!(got.state, CannotVerify);
     assert!(!marker.exists(), "원격 명령이 실행됨");
 }
+
+/// PATH가 비었거나 상대 경로뿐이면 저장소 안의 `git`이 대신 실행될 수 있음
+#[test]
+fn a_git_program_inside_the_repository_is_never_run() {
+    const CHILD: &str = "ASKT_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let got = Repo::open(std::path::Path::new("."))
+            .and_then(|r| r.resolve_commit("0123456789abcdef"));
+        assert!(got.is_err(), "git을 찾지 못해야 함");
+        return;
+    }
+    let (f, _) = setup();
+    let marker = f.dir.path().join("fake-ran");
+    f.write(
+        "git",
+        &format!("#!/bin/sh\necho ran >> '{}'\n", marker.display()),
+    );
+    fs::set_permissions(f.path().join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let inside = f.path().canonicalize().unwrap().display().to_string();
+    for path in ["", ".", "relative/dir:.", inside.as_str()] {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_git_program_inside_the_repository_is_never_run",
+            ])
+            .current_dir(f.path())
+            .env("PATH", path)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(!marker.exists(), "PATH={path:?}: 저장소의 git이 실행됨");
+        assert!(
+            out.status.success(),
+            "PATH={path:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+/// 자식 프로세스에서 `dir`를 열고 git을 한 번 부름. PATH는 자식에게만 줌
+fn open_with_path(dir: &std::path::Path, path: &str) -> bool {
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_opens_the_repository"])
+        .current_dir(dir)
+        .env("PATH", path)
+        .env("ASKT_TEST_OPEN", "1")
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+#[test]
+fn child_opens_the_repository() {
+    if std::env::var_os("ASKT_TEST_OPEN").is_some() {
+        let repo = Repo::open(std::path::Path::new(".")).expect("열기");
+        repo.resolve_commit("0123456789abcdef").expect("git 실행");
+    }
+}
+
+fn real_git_dirs() -> Vec<std::path::PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .filter(|d| d.is_absolute() && d.join("git").is_file())
+        .collect()
+}
+
+#[test]
+fn every_git_on_the_path_runs_from_its_resolved_location() {
+    let (f, _) = setup();
+    for dir in real_git_dirs() {
+        assert!(open_with_path(&f.path(), dir.to_str().unwrap()), "{dir:?}");
+    }
+}
+
+#[test]
+fn a_git_link_or_linked_folder_inside_the_repository_is_not_used() {
+    let (f, _) = setup();
+    let real = real_git_dirs()[0].clone();
+    fs::create_dir(f.path().join("tools")).unwrap();
+    symlink(real.join("git"), f.path().join("tools/git")).unwrap();
+    symlink(&real, f.path().join("linked")).unwrap();
+    let root = f.path().display().to_string();
+    for path in [format!("{root}/tools"), format!("{root}/linked")] {
+        assert!(!open_with_path(&f.path(), &path), "{path}");
+    }
+}
+
+#[test]
+fn a_linked_worktree_does_not_trust_the_original_work_folder() {
+    let (f, _) = setup();
+    f.git(&["worktree", "add", "-q", "../wt"]);
+    let marker = f.dir.path().join("fake-ran");
+    f.write(
+        "bin/git",
+        &format!("#!/bin/sh\necho ran >> '{}'\n", marker.display()),
+    );
+    fs::set_permissions(f.path().join("bin/git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = f.path().join("bin").display().to_string();
+    let opened = open_with_path(&f.dir.path().join("wt"), &path);
+    assert!(!marker.exists(), "원래 작업 폴더의 git이 실행됨");
+    assert!(!opened);
+}

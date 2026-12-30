@@ -8,7 +8,7 @@ mod related;
 mod verdict;
 
 pub use code::{CodeCheck, CodeRef, Unverifiable, check_code};
-pub use git::{CommitId, Error, Repo};
+pub use git::{CommitId, Error, Limits, Repo};
 pub use other::{CommitCheck, TestCheck, check_commit, check_test};
 pub use related::{Related, Search, names_in, related_to_claim};
 pub use verdict::{Caveat, Support, claim_status};

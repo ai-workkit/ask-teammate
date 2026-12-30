@@ -14,6 +14,7 @@ pub struct CommitCheck {
 
 /// 커밋의 설명을 근거로 쓸 때. 기본 브랜치에 들어갔고 되돌려지지 않았는지만 봄
 pub fn check_commit(repo: &Repo, target: &CommitId, hash: &str) -> Result<CommitCheck, Error> {
+    let repo = &repo.session();
     let fail = |reason| {
         Ok(CommitCheck {
             state: EvidenceState::Unverifiable,
@@ -130,6 +131,7 @@ pub fn check_test(
     hash: &str,
     exit_code: i32,
 ) -> Result<TestCheck, Error> {
+    let repo = &repo.session();
     let commits_since = match repo.resolve_commit(hash)? {
         Some(commit) if repo.is_ancestor(&commit, target)? => {
             let range = format!("{}..{}", commit.as_str(), target.as_str());

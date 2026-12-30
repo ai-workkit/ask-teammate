@@ -29,7 +29,7 @@ pub enum Caveat {
 fn unverified(reason: Option<Unverifiable>) -> Status {
     use Unverifiable as U;
     match reason {
-        Some(U::CommitMissing | U::NotOnTarget | U::TooLarge) => Status::RecordOnly,
+        Some(U::CommitMissing | U::NotOnTarget | U::Limit) => Status::RecordOnly,
         _ => Status::Unknown,
     }
 }
