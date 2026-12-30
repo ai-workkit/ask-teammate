@@ -17,7 +17,8 @@ pub enum Tool {
 pub struct Record {
     pub tool: Tool,
     pub tool_version: String,
-    pub session_id: String,
+    /// 한 파일에 번호가 섞여 있어 확인할 수 없으면 `None`
+    pub session_id: Option<String>,
     /// 세션을 시작한 커밋. Claude Code 기록에는 없음
     pub commit: Option<String>,
     /// 이 세션이 갈라져 나온 세션. Codex의 복사 세션은 앞 이력을 담지 않음
@@ -55,11 +56,19 @@ pub enum What {
     Read(String),
     /// 도구가 고친 경로
     Edit(String),
-    /// 돌린 명령. 종료 코드를 알 수 없으면 `None`
-    Command {
-        command: String,
-        exit_code: Option<i32>,
-    },
+    /// 도구가 부른 명령
+    Command { command: String, outcome: Outcome },
+}
+
+/// 명령이 어떻게 됐는지. 결과의 근거가 되는 것은 `Exited`뿐임
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// 끝났고 종료 코드를 앎
+    Exited(i32),
+    /// 돌았지만 결과를 모름. 결과 줄이 없으면 돌았는지도 알 수 없음
+    Unknown,
+    /// 거절됐거나 실행하지 못해 돌지 않음
+    NotRun,
 }
 
 /// 파일 하나를 읽는 상한(시작값)
@@ -147,6 +156,15 @@ pub(crate) fn kind_name(name: &str) -> &str {
     } else {
         "(이름이 아닌 값)"
     }
+}
+
+/// 처음 보는 것에 이 이름이 있으면 말, 명령, 폴더를 놓칠 수 있음
+pub(crate) fn may_carry(v: &Value) -> bool {
+    [
+        "message", "role", "prompt", "content", "command", "cwd", "text",
+    ]
+    .iter()
+    .any(|k| v.get(k).is_some_and(|x| !x.is_null()))
 }
 
 /// 처음 보는 종류를 셈. 이름 가짓수에 상한을 둠

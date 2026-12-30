@@ -2,7 +2,7 @@
 //!
 //! `cargo run -p askt-agents --example count -- <기록 파일>`
 
-use askt_agents::{Error, Limits, Record, What, claude, codex};
+use askt_agents::{Error, Limits, Outcome, Record, What, claude, codex};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -34,6 +34,7 @@ fn main() -> ExitCode {
 fn print(record: &Record) {
     let mut counts = [0u64; 8];
     let mut unknown_exit = 0;
+    let mut not_run = 0;
     for event in &record.events {
         let kind = match &event.what {
             What::Person(_) => 0,
@@ -43,8 +44,9 @@ fn print(record: &Record) {
             What::Summary(_) => 4,
             What::Read(_) => 5,
             What::Edit(_) => 6,
-            What::Command { exit_code, .. } => {
-                unknown_exit += u64::from(exit_code.is_none());
+            What::Command { outcome, .. } => {
+                unknown_exit += u64::from(*outcome == Outcome::Unknown);
+                not_run += u64::from(*outcome == Outcome::NotRun);
                 7
             }
         };
@@ -64,7 +66,8 @@ fn print(record: &Record) {
     for (name, n) in names.iter().zip(counts) {
         println!("{name}: {n}");
     }
-    println!("종료 코드를 모르는 명령: {unknown_exit}");
+    println!("결과를 모르는 명령: {unknown_exit}");
+    println!("돌지 않은 명령: {not_run}");
     for (why, n) in &record.skipped {
         println!("사람 말에서 뺀 글({why}): {n}");
     }

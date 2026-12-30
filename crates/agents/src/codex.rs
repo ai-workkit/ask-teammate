@@ -6,24 +6,18 @@
 //! 대화와 도구 결과는 `event_msg`의 `item_completed`에서 읽음. 같은 내용이 담긴
 //! `response_item`에는 프로그램이 넣은 글이 섞여 있어 읽지 않음
 
-use crate::record::{Cursor, count_unknown, each_line};
-use crate::{Error, Event, Limits, Record, Tool, What};
+use crate::record::{Cursor, count_unknown, each_line, kind_name, may_carry};
+use crate::{Error, Event, Limits, Outcome, Record, Tool, What};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 
 /// 내용을 읽지 않는 줄
-const IGNORED_ROWS: &[&str] = &[
-    "compacted",
-    "token_usage_record",
-    "turn_context",
-    "world_state",
-];
+const IGNORED_ROWS: &[&str] = &["compacted", "token_usage_record", "world_state"];
 
 const IGNORED_EVENTS: &[&str] = &[
     "raw_response_completed",
     "task_complete",
-    "task_started",
     "thread_settings_applied",
     "token_count",
     "turn_aborted",
@@ -41,16 +35,8 @@ const IGNORED_RESPONSE_ITEMS: &[&str] = &[
     "reasoning",
 ];
 
-/// 모르는 것에 사람이나 AI의 글이 들어 있을 수 있음
-fn carries_words(v: &Value) -> bool {
-    ["message", "content", "text"]
-        .iter()
-        .any(|k| v.get(k).is_some_and(|x| !x.is_null()))
-        || matches!(
-            v.get("role").and_then(Value::as_str),
-            Some("user" | "assistant")
-        )
-}
+/// 뽑지 않는 것으로 아는 항목. 수만 남김
+const COUNTED_ITEMS: &[&str] = &["McpToolCall", "Reasoning", "WebSearch"];
 
 struct Session {
     id: String,
@@ -60,6 +46,24 @@ struct Session {
     forked_from: Option<String>,
     /// 사람이 시작한 세션. 아니면 `UserMessage`를 사람의 말로 적지 않음
     by_person: bool,
+    /// 지금 차례의 작업 폴더
+    now: String,
+    /// 시작 폴더를 벗어난 적이 있음
+    moved: bool,
+}
+
+/// 사람이 시작한 세션인지. 하위 에이전트의 표시가 있거나 모르는 출처면 아님
+fn started_by_person(meta: &Value) -> bool {
+    let thread = meta.get("thread_source").and_then(Value::as_str);
+    let spawned = meta.get("parent_thread_id").is_some_and(|p| !p.is_null());
+    if spawned || thread == Some("subagent") {
+        return false;
+    }
+    match meta.get("source") {
+        None => true,
+        Some(Value::String(s)) => matches!(s.as_str(), "cli" | "exec" | "vscode"),
+        Some(other) => other.get("subagent").is_none() && thread == Some("user"),
+    }
 }
 
 struct Reader {
@@ -69,6 +73,11 @@ struct Reader {
     /// `response_item`에 AI의 답이 있었음
     answered: bool,
     unknown: BTreeMap<String, usize>,
+    skipped: BTreeMap<&'static str, usize>,
+    /// 차례마다 그때까지의 `events` 수
+    turns: Vec<usize>,
+    /// AI의 글을 읽은 적이 있음
+    spoke: bool,
 }
 
 /// `root`(`~/.codex/sessions`) 안의 기록 파일 하나를 읽음
@@ -79,6 +88,9 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
         events: Vec::new(),
         answered: false,
         unknown: BTreeMap::new(),
+        skipped: BTreeMap::new(),
+        turns: Vec::new(),
+        spoke: false,
     };
     let cut_tail = each_line(root, path, limits, |line, row| {
         reader.at.line = line;
@@ -87,19 +99,19 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
     let Some(session) = reader.session else {
         return Err(reader.at.shape("session_meta", "없음"));
     };
-    let spoke = reader.events.iter().any(|e| matches!(e.what, What::Ai(_)));
-    if reader.answered && !spoke && !cut_tail {
+    if reader.answered && !reader.spoke && !cut_tail {
         return Err(reader.at.shape("item_completed", "AI의 글 없음"));
     }
     Ok(Record {
         tool: Tool::Codex,
         tool_version: reader.at.version,
-        session_id: session.id,
-        commit: session.commit,
+        session_id: Some(session.id),
+        // 다른 저장소의 일이 섞였으면 시작 때의 커밋을 붙이지 않음
+        commit: session.commit.filter(|_| !session.moved),
         forked_from: session.forked_from,
         events: reader.events,
         unknown: reader.unknown,
-        skipped: Default::default(),
+        skipped: reader.skipped,
         cut_tail,
     })
 }
@@ -113,11 +125,19 @@ impl Reader {
             }
             return self.session_meta(row);
         }
+        if kind == "session_meta" {
+            return Err(self.at.shape("session_meta", "두 번"));
+        }
         match kind {
             "event_msg" => {
                 let payload = self.at.object(row, "payload")?;
                 match self.at.str(payload, "payload.type")? {
                     "item_completed" => self.item(row, payload),
+                    "task_started" => {
+                        self.turns.push(self.events.len());
+                        Ok(())
+                    }
+                    "thread_rolled_back" => self.roll_back(payload),
                     known if IGNORED_EVENTS.contains(&known) => Ok(()),
                     other => self.pass("event_msg", "payload.type", other, payload),
                 }
@@ -130,6 +150,15 @@ impl Reader {
                     known if IGNORED_RESPONSE_ITEMS.contains(&known) => Ok(()),
                     other => self.pass("response_item", "payload.type", other, payload),
                 }
+            }
+            "turn_context" => {
+                let payload = self.at.object(row, "payload")?;
+                let cwd = self.at.opt_str(payload, "payload.cwd")?;
+                if let (Some(cwd), Some(session)) = (cwd, self.session.as_mut()) {
+                    session.moved |= !Path::new(cwd).starts_with(&session.cwd);
+                    session.now = cwd.to_owned();
+                }
+                Ok(())
             }
             known if IGNORED_ROWS.contains(&known) => Ok(()),
             other => {
@@ -147,16 +176,30 @@ impl Reader {
         name: &str,
         body: &Value,
     ) -> Result<(), Error> {
-        if carries_words(body) {
+        if may_carry(body) {
             return Err(self.at.unknown(at, name));
         }
         count_unknown(&mut self.unknown, group, name);
         Ok(())
     }
 
+    fn roll_back(&mut self, payload: &Value) -> Result<(), Error> {
+        let turns = payload.get("num_turns").and_then(Value::as_u64);
+        let keep = turns
+            .and_then(|n| self.turns.len().checked_sub(usize::try_from(n).ok()?))
+            .ok_or_else(|| self.at.shape("payload.num_turns", "차례 수와 맞지 않음"))?;
+        if let Some(&start) = self.turns.get(keep) {
+            *self.skipped.entry("rewound").or_default() += self.events.len() - start;
+            self.events.truncate(start);
+            self.turns.truncate(keep);
+        }
+        Ok(())
+    }
+
     fn session_meta(&mut self, row: &Value) -> Result<(), Error> {
         let payload = self.at.object(row, "payload")?;
-        self.at.version = self.at.str(payload, "payload.cli_version")?.to_owned();
+        let version = self.at.str(payload, "payload.cli_version")?;
+        self.at.version = kind_name(version).to_owned();
         let owned = |s: Option<&str>| s.map(str::to_owned);
         let (branch, commit) = match payload.get("git") {
             None | Some(Value::Null) => (None, None),
@@ -165,29 +208,32 @@ impl Reader {
                 owned(self.at.opt_str(git, "git.commit_hash")?),
             ),
         };
+        let cwd = self.at.str(payload, "payload.cwd")?.to_owned();
         self.session = Some(Session {
             id: self.at.str(payload, "payload.id")?.to_owned(),
-            cwd: self.at.str(payload, "payload.cwd")?.to_owned(),
+            now: cwd.clone(),
+            moved: false,
+            cwd,
             forked_from: owned(self.at.opt_str(payload, "payload.forked_from_id")?),
             branch,
             commit,
-            // 묶음이면 하위 에이전트처럼 프로그램이 시작한 것일 수 있음
-            by_person: matches!(
-                payload.get("source").map(Value::as_str),
-                None | Some(Some("cli" | "exec" | "vscode"))
-            ),
+            by_person: started_by_person(payload),
         });
         Ok(())
     }
 
     fn push(&mut self, at: &str, cwd: Option<&str>, what: What) {
+        self.spoke |= matches!(what, What::Ai(_));
         let session = self.session.as_ref();
+        let cwd = cwd.or_else(|| session.map(|s| s.now.as_str()));
+        // 시작 폴더 밖이면 시작 때의 브랜치를 붙이지 않음
+        let branch = session
+            .filter(|s| cwd.is_some_and(|c| Path::new(c).starts_with(&s.cwd)))
+            .and_then(|s| s.branch.clone());
         self.events.push(Event {
             at: at.to_owned(),
-            cwd: cwd
-                .map(str::to_owned)
-                .or_else(|| session.map(|s| s.cwd.clone())),
-            branch: session.and_then(|s| s.branch.clone()),
+            cwd: cwd.map(str::to_owned),
+            branch,
             what,
         });
     }
@@ -224,8 +270,13 @@ impl Reader {
                 let changes = self.at.object(item, "item.changes")?;
                 match self.at.str(item, "item.status")? {
                     "completed" => {
-                        for path in changes.as_object().into_iter().flat_map(|c| c.keys()) {
+                        for (path, change) in changes.as_object().into_iter().flatten() {
                             self.push(at, None, What::Edit(path.clone()));
+                            // 이름을 바꾼 고치기의 새 경로
+                            let to = self.at.opt_str(change, "item.changes.move_path")?;
+                            if let Some(to) = to {
+                                self.push(at, None, What::Edit(to.to_owned()));
+                            }
                         }
                     }
                     "failed" | "declined" | "in_progress" => {}
@@ -234,6 +285,10 @@ impl Reader {
                 Ok(())
             }
             "ContextCompaction" => Ok(()),
+            known if COUNTED_ITEMS.contains(&known) => {
+                count_unknown(&mut self.unknown, "item.type", known);
+                Ok(())
+            }
             other => self.pass("item.type", "item.type", other, item),
         }
     }
@@ -268,11 +323,21 @@ impl Reader {
                     })?,
             ),
         };
+        let status = self.at.str(item, "item.status")?;
+        let outcome = match (status, exit_code) {
+            ("declined", _) => Outcome::NotRun,
+            // 실행하지 못하면 음수 코드가 적힘
+            ("failed", Some(..0)) => Outcome::NotRun,
+            ("completed" | "failed", Some(code @ 0..)) => Outcome::Exited(code),
+            ("completed" | "failed" | "in_progress", _) => Outcome::Unknown,
+            (other, _) => return Err(self.at.unknown("item.status", other)),
+        };
         let cwd = self.at.str(item, "item.cwd")?;
-        let cwd = cwd.strip_prefix("file://").unwrap_or(cwd);
-        self.push(at, Some(cwd), What::Command { command, exit_code });
+        let cwd = folder(cwd).ok_or_else(|| self.at.shape("item.cwd", "풀 수 없는 주소"))?;
+        let cwd = cwd.as_str();
+        self.push(at, Some(cwd), What::Command { command, outcome });
         // 실패한 명령이 무엇을 읽었는지는 말할 수 없음
-        if exit_code != Some(0) {
+        if outcome != Outcome::Exited(0) {
             return Ok(());
         }
         for parsed in self.at.array(item, "item.parsed_cmd")? {
@@ -284,4 +349,22 @@ impl Reader {
         }
         Ok(())
     }
+}
+
+/// `file://` 주소면 `%XX`를 풂. 아니면 그대로
+fn folder(cwd: &str) -> Option<String> {
+    let Some(encoded) = cwd.strip_prefix("file://") else {
+        return Some(cwd.to_owned());
+    };
+    let mut parts = encoded.split('%');
+    let mut out = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        let hex = part.get(..2)?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        out.push(u8::from_str_radix(hex, 16).ok()?);
+        out.extend_from_slice(&part.as_bytes()[2..]);
+    }
+    String::from_utf8(out).ok()
 }

@@ -3,10 +3,10 @@
 //! 뽑는 내용과 무관한 종류가 새로 생기면 세고 지나감. 누가 한 말인지, 성공 여부,
 //! 경로, 명령을 정하는 자리의 모르는 값과 글을 담은 모르는 줄에서는 멈춤
 
-use crate::record::{Cursor, count_unknown, each_line};
-use crate::{Error, Event, Limits, Record, Tool, What};
+use crate::record::{Cursor, count_unknown, each_line, kind_name, may_carry};
+use crate::{Error, Event, Limits, Outcome, Record, Tool, What};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 /// 내용을 읽지 않는 줄. 사람과 AI의 말, 도구 호출은 여기에 없음
@@ -69,6 +69,149 @@ const IGNORED_ATTACHMENTS: &[&str] = &[
     "total_tokens_reminder",
 ];
 
+/// 결과의 글. 목록이면 첫 글 조각
+fn result_text(block: &Value) -> &str {
+    let content = block.get("content");
+    content
+        .and_then(Value::as_str)
+        .or_else(|| content?.get(0)?.get("text")?.as_str())
+        .unwrap_or_default()
+}
+
+/// 거절됐거나 도구가 없어 돌지 않았다는 표시
+fn not_run(row: &Value, text: &str) -> bool {
+    row.get("toolDenialKind").is_some_and(|k| !k.is_null())
+        || row
+            .pointer("/permissionDecision/decision")
+            .is_some_and(|d| d != "accept")
+        || row.get("toolUseResult").and_then(Value::as_str) == Some("User rejected tool use")
+        || text.starts_with("<tool_use_error>")
+        || text.starts_with("Permission to use ")
+        || text.starts_with("The user doesn't want to proceed")
+}
+
+fn outcome_of(row: &Value, block: &Value, failed: bool) -> Outcome {
+    if failed {
+        let text = result_text(block);
+        if not_run(row, text) {
+            return Outcome::NotRun;
+        }
+        let code = text
+            .strip_prefix("Exit code ")
+            .and_then(|c| c.lines().next())
+            .and_then(|c| c.parse().ok());
+        return code.map_or(Outcome::Unknown, Outcome::Exited);
+    }
+    let out = row.get("toolUseResult");
+    let unsure = out.is_some_and(|o| {
+        o.get("backgroundTaskId").is_some()
+            || o.get("interrupted") == Some(&Value::Bool(true))
+            // 0이 아닌 코드를 오류로 치지 않은 명령(diff, grep, test)
+            || o.get("returnCodeInterpretation").is_some()
+    });
+    if unsure {
+        Outcome::Unknown
+    } else {
+        Outcome::Exited(0)
+    }
+}
+
+/// 줄 사이의 이음. 되감으면 같은 부모에서 새 갈래가 생김
+#[derive(Default)]
+struct Tree {
+    /// `uuid`와 부모. 부모가 `None`이면 첫 줄
+    parents: HashMap<String, Option<String>>,
+    /// 사람이 새 차례를 연 줄
+    prompts: Vec<String>,
+    /// 마지막 말 줄
+    leaf: Option<String>,
+}
+
+impl Tree {
+    fn add(&mut self, row: &Value, kind: &str) {
+        let text = |k: &str| row.get(k).and_then(Value::as_str).map(str::to_owned);
+        let (Some(uuid), Some(parent)) = (text("uuid"), row.get("parentUuid")) else {
+            return;
+        };
+        let parent = parent.as_str().map(str::to_owned);
+        // 압축 경계는 `logicalParentUuid`로 이어짐. 못 이으면 따로 떨어진 것으로 둠
+        let boundary = row.get("subtype").and_then(Value::as_str) == Some("compact_boundary");
+        let parent = match parent {
+            None if boundary => match text("logicalParentUuid") {
+                Some(logical) => Some(logical),
+                None => Some(String::new()),
+            },
+            other => other,
+        };
+        if matches!(kind, "user" | "assistant") {
+            self.leaf = Some(uuid.clone());
+        }
+        let content = row.pointer("/message/content");
+        let tool_result = content.and_then(Value::as_array).is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        });
+        if kind == "user" && !tool_result && row.get("isMeta") != Some(&Value::Bool(true)) {
+            self.prompts.push(uuid.clone());
+        }
+        self.parents.insert(uuid, parent);
+    }
+
+    /// 마지막 말에서 거슬러 오른 길에서 갈라졌고, 그 갈래에 사람의 차례가 있는 줄들
+    fn abandoned(&self) -> HashSet<String> {
+        let mut path: HashSet<Option<&str>> = HashSet::new();
+        let mut at = self.leaf.as_deref();
+        while let Some(uuid) = at {
+            if !path.insert(Some(uuid)) {
+                break;
+            }
+            match self.parents.get(uuid) {
+                Some(Some(parent)) => at = Some(parent),
+                Some(None) => {
+                    path.insert(None);
+                    at = None;
+                }
+                None => at = None,
+            }
+        }
+        // 길 밖의 줄이 갈라져 나온 자리(길 바로 아래의 줄)
+        let mut fork: HashMap<&str, Option<&str>> = HashMap::new();
+        for uuid in self.parents.keys() {
+            let mut walked = Vec::new();
+            let mut at = uuid.as_str();
+            let found = loop {
+                if path.contains(&Some(at)) {
+                    break None;
+                }
+                if let Some(known) = fork.get(at) {
+                    break *known;
+                }
+                // 고리를 만나면 버린 갈래로 보지 않음
+                fork.insert(at, None);
+                walked.push(at);
+                match self.parents.get(at) {
+                    Some(parent) if path.contains(&parent.as_deref()) => break Some(at),
+                    Some(Some(parent)) => at = parent,
+                    _ => break None,
+                }
+            };
+            for w in walked {
+                fork.insert(w, found);
+            }
+        }
+        let turned: HashSet<&str> = self
+            .prompts
+            .iter()
+            .filter_map(|p| fork.get(p.as_str()).copied().flatten())
+            .collect();
+        fork.into_iter()
+            .filter(|(_, root)| root.is_some_and(|r| turned.contains(r)))
+            .map(|(uuid, _)| uuid.to_owned())
+            .collect()
+    }
+}
+
 /// 결과를 기다리는 도구 호출. 값은 `events`의 자리
 enum Pending {
     Path(usize),
@@ -77,7 +220,13 @@ enum Pending {
 
 struct Reader {
     at: Cursor,
-    session_id: Option<String>,
+    /// 말과 일이 담긴 줄에 나온 세션 번호
+    sessions: BTreeSet<String>,
+    derived: bool,
+    /// `events`의 각 자리가 나온 줄의 `uuid`
+    sources: Vec<Option<String>>,
+    row_uuid: Option<String>,
+    tree: Tree,
     /// 실패한 읽기와 고치기는 `None`으로 지움
     events: Vec<Option<Event>>,
     pending: HashMap<String, Pending>,
@@ -89,7 +238,11 @@ struct Reader {
 pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
     let mut reader = Reader {
         at: Cursor::new(Tool::ClaudeCode),
-        session_id: None,
+        sessions: BTreeSet::new(),
+        derived: false,
+        sources: Vec::new(),
+        row_uuid: None,
+        tree: Tree::default(),
         events: Vec::new(),
         pending: HashMap::new(),
         unknown: BTreeMap::new(),
@@ -105,8 +258,27 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
             reader.events[i] = None;
         }
     }
-    let Some(session_id) = reader.session_id else {
+    // 되감아 버린 갈래의 말과 일은 지금 대화의 것이 아님
+    let abandoned = reader.tree.abandoned();
+    for (event, source) in reader.events.iter_mut().zip(&reader.sources) {
+        if event.is_some() && source.as_ref().is_some_and(|u| abandoned.contains(u)) {
+            *event = None;
+            *reader.skipped.entry("rewound").or_default() += 1;
+        }
+    }
+    if reader.sessions.is_empty() {
         return Err(reader.at.shape("sessionId", "없음"));
+    }
+    // 번호가 섞였거나 복사 표시가 있으면 파일 이름과 맞는 것만 믿음
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let session_id = match reader.sessions.first() {
+        Some(only) if reader.sessions.len() == 1 && (!reader.derived || only == stem) => {
+            Some(only.clone())
+        }
+        _ => reader.sessions.get(stem).cloned(),
     };
     Ok(Record {
         tool: Tool::ClaudeCode,
@@ -124,20 +296,25 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
 impl Reader {
     fn row(&mut self, row: &Value) -> Result<(), Error> {
         let kind = self.at.str(row, "type")?;
+        self.tree.add(row, kind);
+        self.derived |= kind == "derived-from";
+        self.row_uuid = row.get("uuid").and_then(Value::as_str).map(str::to_owned);
         if IGNORED_ROWS.contains(&kind) {
             return Ok(());
         }
         if !matches!(kind, "user" | "assistant" | "attachment") {
             // 글을 담은 줄을 지나치면 말을 놓침
-            if row.get("message").is_some() {
+            if may_carry(row) {
                 return Err(self.at.unknown("type", kind));
             }
             count_unknown(&mut self.unknown, "type", kind);
             return Ok(());
         }
-        self.at.version = self.at.str(row, "version")?.to_owned();
+        self.at.version = kind_name(self.at.str(row, "version")?).to_owned();
         let session = self.at.str(row, "sessionId")?;
-        self.session_id.get_or_insert_with(|| session.to_owned());
+        if !self.sessions.contains(session) {
+            self.sessions.insert(session.to_owned());
+        }
         if self.at.flag(row, "isSidechain")? {
             return Err(self.at.shape("isSidechain", "true"));
         }
@@ -149,6 +326,8 @@ impl Reader {
         };
         match kind {
             "user" => self.user(row, meta),
+            // 모델 호출이 실패했다는 안내는 AI의 말이 아님
+            "assistant" if self.at.flag(row, "isApiErrorMessage")? => self.skip("api-error"),
             "assistant" => self.assistant(row, meta),
             _ => self.attachment(row, meta),
         }
@@ -198,6 +377,7 @@ impl Reader {
     }
 
     fn push(&mut self, meta: &Event, what: What) -> usize {
+        self.sources.push(self.row_uuid.clone());
         self.events.push(Some(Event {
             what,
             ..meta.clone()
@@ -232,7 +412,7 @@ impl Reader {
                     meta,
                     What::Command {
                         command,
-                        exit_code: None,
+                        outcome: Outcome::Unknown,
                     },
                 ))
             }
@@ -257,7 +437,10 @@ impl Reader {
             },
             _ => return Ok(()),
         };
-        self.pending.insert(id, pending);
+        // 같은 번호가 다시 오면 앞 호출의 결과는 알 수 없음
+        if let Some(Pending::Path(i)) = self.pending.insert(id, pending) {
+            self.events[i] = None;
+        }
         Ok(())
     }
 
@@ -299,28 +482,13 @@ impl Reader {
         match self.pending.remove(id) {
             Some(Pending::Path(i)) if failed => self.events[i] = None,
             Some(Pending::Command(i)) => {
-                let code = if failed {
-                    // 거절된 호출에는 종료 코드가 없음
-                    block
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .and_then(|c| c.strip_prefix("Exit code "))
-                        .and_then(|c| c.lines().next())
-                        .and_then(|c| c.parse().ok())
-                } else {
-                    let out = row.get("toolUseResult");
-                    let unfinished = out.is_some_and(|o| {
-                        o.get("backgroundTaskId").is_some()
-                            || o.get("interrupted") == Some(&Value::Bool(true))
-                    });
-                    (!unfinished).then_some(0)
-                };
+                let got = outcome_of(row, block, failed);
                 if let Some(Some(Event {
-                    what: What::Command { exit_code, .. },
+                    what: What::Command { outcome, .. },
                     ..
                 })) = self.events.get_mut(i)
                 {
-                    *exit_code = code;
+                    *outcome = got;
                 }
             }
             _ => {}
@@ -335,7 +503,7 @@ impl Reader {
             "queued_command" => self.queued(attachment, &meta),
             kind if IGNORED_ATTACHMENTS.contains(&kind) => Ok(()),
             other => {
-                if attachment.get("message").is_some() || attachment.get("prompt").is_some() {
+                if may_carry(attachment) {
                     return Err(self.at.unknown("attachment.type", other));
                 }
                 count_unknown(&mut self.unknown, "attachment.type", other);

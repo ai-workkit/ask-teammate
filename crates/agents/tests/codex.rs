@@ -1,6 +1,6 @@
 //! 시험 자료는 모두 지어낸 것. 모양만 codex-cli 0.179.0의 시험 세션을 따름
 
-use askt_agents::{Error, Limits, Record, Tool, What, codex};
+use askt_agents::{Error, Limits, Outcome, Record, Tool, What, codex};
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -48,10 +48,10 @@ fn read(rows: &[Value]) -> Result<Record, Error> {
     codex::read(dir.path(), &path, Limits::default())
 }
 
-fn command(command: &str, exit_code: Option<i32>) -> What {
+fn command(command: &str, outcome: Outcome) -> What {
     What::Command {
         command: command.to_owned(),
-        exit_code,
+        outcome,
     }
 }
 
@@ -98,7 +98,7 @@ fn reads_words_paths_and_commands() {
 
     assert_eq!(record.tool, Tool::Codex);
     assert_eq!(record.tool_version, "0.179.0");
-    assert_eq!(record.session_id, "c-1");
+    assert_eq!(record.session_id.as_deref(), Some("c-1"));
     assert_eq!(record.commit.as_deref(), Some("a91f03c"));
     assert_eq!(record.forked_from, None);
     let whats: Vec<What> = record.events.iter().map(|e| e.what.clone()).collect();
@@ -107,12 +107,12 @@ fn reads_words_paths_and_commands() {
         [
             What::Person("값을 고쳐 줘".into()),
             What::Ai("읽어 볼게요".into()),
-            command("cat a.sh", Some(0)),
+            command("cat a.sh", Outcome::Exited(0)),
             What::Read("/work/repo/sub/a.sh".into()),
             What::Read("/etc/hosts".into()),
             What::Edit("/work/repo/a.sh".into()),
-            command("ls nope", Some(2)),
-            command("sleep 9", None),
+            command("ls nope", Outcome::Exited(2)),
+            command("sleep 9", Outcome::NotRun),
         ]
     );
     assert_eq!(record.events[0].cwd.as_deref(), Some("/work/repo"));
@@ -317,4 +317,222 @@ fn a_session_started_by_an_agent_has_no_persons_words() {
             "{source}"
         );
     }
+}
+
+fn whats(r: &Record) -> Vec<What> {
+    r.events.iter().map(|e| e.what.clone()).collect()
+}
+
+#[test]
+fn a_command_that_did_not_run_has_no_exit_code() {
+    let run_as = |status: &str, extra: Value| {
+        let mut e = json!({"status": status});
+        e.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        run(&[status], e)
+    };
+    let record = read(&[
+        meta(),
+        run_as("declined", json!({"exit_code": -1})),
+        run_as("failed", json!({"exit_code": -1})),
+        run_as("failed", json!({"exit_code": 1})),
+        run_as("failed", json!({})),
+        run_as("in_progress", json!({})),
+        run_as("completed", json!({})),
+    ])
+    .unwrap();
+    assert_eq!(
+        whats(&record),
+        [
+            command("declined", Outcome::NotRun),
+            command("failed", Outcome::NotRun),
+            command("failed", Outcome::Exited(1)),
+            command("failed", Outcome::Unknown),
+            command("in_progress", Outcome::Unknown),
+            command("completed", Outcome::Unknown),
+        ]
+    );
+    let err = read(&[meta(), run_as("paused", json!({}))]).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Shape {
+                at: "item.status",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn only_a_session_a_person_started_has_persons_words() {
+    let with = |fields: Value| {
+        let mut m = meta();
+        m["payload"]
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        whats(&read(&[m, user("글")]).unwrap())[0] == What::Person("글".into())
+    };
+    let child = json!({"subagent": {"thread_spawn": {"parent_thread_id": "c-0", "depth": 1}}});
+    assert!(!with(
+        json!({"source": child, "thread_source": "subagent", "parent_thread_id": "c-0"})
+    ));
+    assert!(!with(json!({"source": child})));
+    assert!(!with(json!({"source": "cli", "thread_source": "subagent"})));
+    assert!(!with(json!({"source": "cli", "parent_thread_id": "c-0"})));
+    assert!(!with(json!({"source": {"something": 1}})));
+    assert!(!with(json!({"source": "robot"})));
+    assert!(with(
+        json!({"source": {"custom": "x"}, "thread_source": "user"})
+    ));
+    assert!(with(json!({"source": "cli", "thread_source": "user"})));
+    assert!(with(json!({"source": "exec"})));
+}
+
+#[test]
+fn a_change_of_folder_is_followed() {
+    let turn = |cwd: &str| row("turn_context", json!({"cwd": cwd}));
+    let record = read(&[
+        meta(),
+        turn("/work/repo"),
+        user("첫 일"),
+        turn("/work/other"),
+        user("다른 저장소 일"),
+        run(&["ls"], json!({"exit_code": 0, "cwd": "file:///work/repo"})),
+    ])
+    .unwrap();
+    let at: Vec<(&str, Option<&str>)> = record
+        .events
+        .iter()
+        .map(|e| (e.cwd.as_deref().unwrap(), e.branch.as_deref()))
+        .collect();
+    assert_eq!(
+        at,
+        [
+            ("/work/repo", Some("main")),
+            ("/work/other", None),
+            ("/work/repo", Some("main")),
+        ]
+    );
+    assert_eq!(record.commit, None);
+    let stayed = read(&[meta(), turn("/work/repo"), user("일")]).unwrap();
+    assert_eq!(stayed.commit.as_deref(), Some("a91f03c"));
+}
+
+#[test]
+fn a_file_address_is_decoded() {
+    let at = "file:///work/my%20repo/%ED%95%9C";
+    let record = read(&[
+        meta(),
+        run(
+            &["cat", "a"],
+            json!({"exit_code": 0, "cwd": at, "parsed_cmd": [{"type": "read", "path": "a"}]}),
+        ),
+    ])
+    .unwrap();
+    assert_eq!(
+        record.events[1].what,
+        What::Read("/work/my repo/한/a".into())
+    );
+    assert_eq!(record.events[0].cwd.as_deref(), Some("/work/my repo/한"));
+    assert_eq!(record.events[0].branch, None);
+    for bad in ["file:///a%", "file:///a%zz", "file:///a%ff"] {
+        let err = read(&[meta(), run(&["ls"], json!({"cwd": bad}))]).unwrap_err();
+        assert!(
+            matches!(err, Error::Shape { at: "item.cwd", .. }),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_moved_file_names_both_paths() {
+    let change = |changes: Value| {
+        item(json!({"type": "FileChange", "status": "completed", "changes": changes}))
+    };
+    let record = read(&[
+        meta(),
+        change(json!({"/w/a": {"type": "update", "move_path": "/w/b"}})),
+        change(json!({"/w/c": {"type": "update", "move_path": null}})),
+    ])
+    .unwrap();
+    assert_eq!(
+        whats(&record),
+        ["/w/a", "/w/b", "/w/c"].map(|p| What::Edit(p.into()))
+    );
+    let err = read(&[meta(), change(json!({"/a": {"move_path": 3}}))]).unwrap_err();
+    assert!(matches!(err, Error::Shape { .. }), "{err:?}");
+}
+
+#[test]
+fn a_second_session_head_stops() {
+    let err = read(&[meta(), user("q"), meta()]).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Shape {
+                at: "session_meta",
+                line: 3,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn rolled_back_turns_are_left_out() {
+    let start = || row("event_msg", json!({"type": "task_started"}));
+    let back = |n: u64| {
+        row(
+            "event_msg",
+            json!({"type": "thread_rolled_back", "num_turns": n}),
+        )
+    };
+    let rows = [
+        meta(),
+        start(),
+        user("첫째"),
+        start(),
+        user("버림"),
+        agent("버린 답"),
+        back(1),
+        start(),
+        user("다시"),
+    ];
+    let record = read(&rows).unwrap();
+    assert_eq!(
+        whats(&record),
+        [What::Person("첫째".into()), What::Person("다시".into())]
+    );
+    assert_eq!(record.skipped.get("rewound"), Some(&2));
+    let err = read(&[meta(), start(), back(2)]).unwrap_err();
+    assert!(matches!(err, Error::Shape { .. }), "{err:?}");
+}
+
+#[test]
+fn a_new_kind_that_could_hold_words_stops() {
+    for name in [
+        "message", "role", "prompt", "content", "command", "cwd", "text",
+    ] {
+        let got = read(&[
+            meta(),
+            row("response_item", json!({"type": "new", name: "x"})),
+        ]);
+        assert!(got.is_err(), "{name}");
+        let got = read(&[meta(), item(json!({"type": "New", name: "x"}))]);
+        assert!(got.is_err(), "{name}");
+    }
+}
+
+#[test]
+fn a_version_that_is_not_a_name_is_hidden() {
+    let mut m = meta();
+    m["payload"]["cli_version"] = json!(SECRET);
+    assert_ne!(read(&[m.clone()]).unwrap().tool_version, SECRET);
+    let err = read(&[m, row("new", json!({"message": 1}))]).unwrap_err();
+    assert!(!format!("{err} {err:?}").contains(SECRET), "{err:?}");
 }
