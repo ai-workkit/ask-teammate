@@ -101,16 +101,47 @@ pub(crate) struct Output {
     stderr: Vec<u8>,
 }
 
-/// PATH의 절대 경로 항목에서 실행 파일 `git`을 찾음. 저장소 안의 것은 고르지 않음
-fn find_git(path: &OsStr, repo: &Path) -> Option<PathBuf> {
+/// 저장소에 딸린 폴더. 여기 있거나 여기를 거쳐 가는 `git`은 실행하지 않음
+fn repo_roots(dir: &Path, git_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![dir.to_owned()];
+    let Ok(git_dir) = git_dir.canonicalize() else {
+        return roots;
+    };
+    // 연결된 작업 폴더의 git dir에는 공용 git dir을 가리키는 `commondir`이 있음
+    let common = std::fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .and_then(|c| git_dir.join(c.trim()).canonicalize().ok())
+        .unwrap_or_else(|| git_dir.clone());
+    // `.git` 위의 폴더는 원래 작업 폴더(submodule이면 바깥 저장소)
+    roots.extend(
+        common
+            .ancestors()
+            .filter(|a| a.file_name() == Some(OsStr::new(".git")))
+            .filter_map(Path::parent)
+            .map(Path::to_owned),
+    );
+    roots.push(common);
+    roots.push(git_dir);
+    roots
+}
+
+/// PATH의 절대 경로 항목에서 실행 파일 `git`을 찾아 링크를 푼 경로를 돌려줌.
+/// 그 경로와 PATH의 폴더, 그 윗 폴더 가운데 하나라도 저장소 안이면 버림
+fn find_git(path: &OsStr, roots: &[PathBuf]) -> Option<PathBuf> {
+    let inside = |p: &Path| roots.iter().any(|root| p.starts_with(root));
     std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("git"))
-        .find(|git| {
-            let executable = git
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-            executable && git.canonicalize().is_ok_and(|real| !real.starts_with(repo))
+        .find_map(|git| {
+            let real = git.canonicalize().ok()?;
+            let meta = real.metadata().ok()?;
+            let executable = meta.is_file() && meta.permissions().mode() & 0o111 != 0;
+            // 적힌 경로를 한 단계씩 풀어 봄. 저장소 안의 링크는 나중에 바뀔 수 있음
+            let through_repo = git
+                .ancestors()
+                .skip(1)
+                .any(|a| a.canonicalize().is_ok_and(|a| inside(&a)));
+            (executable && !inside(&real) && !through_repo).then_some(real)
         })
 }
 
@@ -141,7 +172,7 @@ impl Repo {
             return Err(fail());
         }
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let git = find_git(&path, &dir).ok_or(Error::GitNotFound)?;
+        let git = find_git(&path, &repo_roots(&dir, &git_dir)).ok_or(Error::GitNotFound)?;
         Ok(Self {
             git_dir,
             git,
