@@ -17,6 +17,10 @@ version = "0.0.0"
 [[package]]
 name = "askt-evidence"
 version = "0.0.0"
+dependencies = [
+ "askt-proto",
+ "tempfile",
+]
 
 [[package]]
 name = "askt-proto"
