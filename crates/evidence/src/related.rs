@@ -198,12 +198,15 @@ fn mentioned<'a>(
     Ok(())
 }
 
-/// ASCII가 아닌 이름. 식별자는 바뀐 줄에 있으므로 커밋 설명의 글에서는 찾지 않음
+/// ASCII가 아닌 이름. 식별자는 바뀐 줄에 있으므로 커밋 설명의 글에서는 찾지 않음.
+///
+/// `hit`의 둘째 값은 낱말이 홀로 선 것. 빈칸을 건너 양옆이 ASCII가 아닌 글자가 아니면
+/// 글월의 낱말이 아니라 코드의 이름일 수 있음
 fn mentioned_foreign<'a>(
     line: &'a str,
     names: &HashSet<&str>,
     meter: &mut Meter,
-    mut hit: impl FnMut(&'a str),
+    mut hit: impl FnMut(&'a str, bool),
 ) -> Result<(), Error> {
     if line.is_ascii() {
         return Ok(());
@@ -211,26 +214,47 @@ fn mentioned_foreign<'a>(
     for word in line.split(|c: char| !is_foreign(c)) {
         meter.add(word.len())?;
         if names.contains(word) {
-            hit(word);
+            let at = word.as_ptr() as usize - line.as_ptr() as usize;
+            let before = line[..at].trim_end().chars().next_back();
+            let after = line[at + word.len()..].trim_start().chars().next();
+            hit(word, !before.into_iter().chain(after).any(is_foreign));
         }
     }
     Ok(())
+}
+
+/// 문장의 낱말 가운데 백틱 안에 적은 것. 짝이 없는 백틱 뒤는 끝까지 안으로 봄
+fn quoted_names(claim: &str) -> HashSet<String> {
+    claim
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .flat_map(names_in)
+        .collect()
 }
 
 /// 찾을 이름과 경로
 #[derive(Default)]
 struct Wanted {
     names: HashSet<String>,
+    /// 문장의 글에만 있는 ASCII가 아닌 낱말. 바뀐 줄에 홀로 선 곳만 걸림
+    loose: HashSet<String>,
     paths: BTreeSet<String>,
 }
 
 impl Wanted {
     fn covers(&self, other: &Wanted) -> bool {
-        other.names.is_subset(&self.names) && other.paths.is_subset(&self.paths)
+        other.names.is_subset(&self.names)
+            && other
+                .loose
+                .iter()
+                .all(|n| self.loose.contains(n) || self.names.contains(n))
+            && other.paths.is_subset(&self.paths)
     }
 
     fn add(&mut self, other: &Wanted) {
         self.names.extend(other.names.iter().cloned());
+        self.loose.extend(other.loose.iter().cloned());
         self.paths.extend(other.paths.iter().cloned());
     }
 }
@@ -239,31 +263,53 @@ impl Wanted {
 fn wanted(claim: &str, evidence: &[(&CodeRef, &CodeCheck)]) -> (Wanted, bool) {
     let mut complete = true;
     let mut names = BTreeSet::new();
+    let mut loose = BTreeSet::new();
     let mut paths = BTreeSet::new();
-    let mut add = |text: &str| {
-        if text.len() > MAX_TEXT {
-            complete = false;
-        } else {
-            names.extend(names_in(text));
+    if claim.len() > MAX_TEXT {
+        complete = false;
+    } else {
+        // 한글 낱말은 이름인지 글월의 낱말인지 가리지 못함. 백틱 안이 아니면 좁게 찾음
+        let quoted = quoted_names(claim);
+        for name in names_in(claim) {
+            if name.chars().all(is_foreign) && !quoted.contains(&name) {
+                loose.insert(name);
+            } else {
+                names.insert(name);
+            }
         }
-    };
-    add(claim);
+    }
     let mut nameless = false;
     for (r, check) in evidence {
         let cited = check.cited.join("\n");
-        add(&cited);
+        if cited.len() > MAX_TEXT {
+            complete = false;
+        } else {
+            names.extend(names_in(&cited));
+        }
         // 근거 줄에 찾을 ASCII 이름이 없으면(`return 3;`) 호출하는 곳이 바뀌어도 알 수 없음.
         // ASCII가 아닌 낱말은 이름인지 주석의 글인지 가리지 못해 세지 않음
         nameless |= !names_in(&cited).iter().any(|n| n.is_ascii());
+        names.extend(check.enclosing.names.iter().cloned());
+        complete &= !check.enclosing.unsearchable;
         paths.insert(r.path.clone());
         paths.extend(check.moved_to.iter().map(|m| m.path.clone()));
     }
+    loose.retain(|n| !names.contains(n));
 
-    if nameless || names.len() > MAX_NAMES || names.iter().any(|n| n.len() >= MAX_TOKEN) {
+    let mut all = names.iter().chain(&loose);
+    if nameless || names.len() + loose.len() > MAX_NAMES || all.any(|n| n.len() >= MAX_TOKEN) {
         complete = false;
     }
-    let names = names.into_iter().take(MAX_NAMES).collect();
-    (Wanted { names, paths }, complete)
+    let names: HashSet<String> = names.into_iter().take(MAX_NAMES).collect();
+    let loose = loose.into_iter().take(MAX_NAMES - names.len()).collect();
+    (
+        Wanted {
+            names,
+            loose,
+            paths,
+        },
+        complete,
+    )
 }
 
 /// 커밋 하나에서 걸린 것
@@ -271,6 +317,8 @@ fn wanted(claim: &str, evidence: &[(&CodeRef, &CodeCheck)]) -> (Wanted, bool) {
 struct Hit {
     /// 설명과 바뀐 줄의 이름
     names: BTreeSet<String>,
+    /// 바뀐 줄에 홀로 선 ASCII가 아닌 이름
+    alone: BTreeSet<String>,
     /// 건드린 경로와 그 끝부분. 이름이나 근거 경로와 같음
     paths: BTreeSet<String>,
     /// 바뀐 서브모듈. 이름과 관계없이 관련 변경
@@ -300,12 +348,18 @@ impl Scan {
             .filter_map(|commit| {
                 let hit = self.hits.get(commit)?;
                 let names = hit.names.iter().filter(|n| wanted.names.contains(*n));
-                let paths = hit
-                    .paths
-                    .iter()
-                    .filter(|p| wanted.names.contains(*p) || wanted.paths.contains(*p));
-                let matched: BTreeSet<String> =
-                    names.chain(paths).chain(&hit.submodules).cloned().collect();
+                let alone = hit.alone.iter().filter(|n| wanted.loose.contains(*n));
+                let paths = hit.paths.iter().filter(|p| {
+                    wanted.names.contains(*p)
+                        || wanted.loose.contains(*p)
+                        || wanted.paths.contains(*p)
+                });
+                let matched: BTreeSet<String> = names
+                    .chain(alone)
+                    .chain(paths)
+                    .chain(&hit.submodules)
+                    .cloned()
+                    .collect();
                 (!matched.is_empty()).then(|| (commit.clone(), matched))
             })
             .collect()
@@ -477,7 +531,12 @@ fn scan(
         args.extend_from_slice(&["--end-of-options", &range]);
         repo.run(&args)
     };
-    let names: HashSet<&str> = wanted.names.iter().map(String::as_str).collect();
+    let names: HashSet<&str> = wanted
+        .names
+        .iter()
+        .chain(&wanted.loose)
+        .map(String::as_str)
+        .collect();
     let mut hits: HashMap<String, Hit> = HashMap::new();
     let mut order = Vec::new();
 
@@ -535,9 +594,15 @@ fn scan(
             commit = String::from_utf8_lossy(hash).into_owned();
         } else if matches!(line.first(), Some(b'+' | b'-' | b' ')) {
             let line = String::from_utf8_lossy(line);
-            let mut hit = |n: &str| keep(&mut hits, &commit, n, |h| &mut h.names);
-            mentioned(&line, &names, &mut meter, &mut hit)?;
-            mentioned_foreign(&line, &names, &mut meter, &mut hit)?;
+            mentioned(&line, &names, &mut meter, |n| {
+                keep(&mut hits, &commit, n, |h| &mut h.names);
+            })?;
+            mentioned_foreign(&line, &names, &mut meter, |n, alone| {
+                keep(&mut hits, &commit, n, |h| &mut h.names);
+                if alone {
+                    keep(&mut hits, &commit, n, |h| &mut h.alone);
+                }
+            })?;
         }
     }
 
@@ -859,6 +924,27 @@ mod tests {
         assert_eq!(s.ask(&mut history, 0, Limits::default()).related.len(), 1);
         let got = s.ask(&mut history, 1, Limits::default());
         assert!(got.complete && got.related.is_empty(), "{got:?}");
+        assert_eq!(history.reads, 1);
+    }
+
+    /// 같은 낱말을 한 문장은 백틱 안에, 다른 문장은 글에만 적어도 저마다의 결과가 나옴
+    #[test]
+    fn a_quoted_and_a_loose_korean_word_share_a_history_without_mixing() {
+        let (dir, c) = Shared::history(&[
+            &[("a.ts", "const ALPHA = 1;\n")],
+            &[("doc.md", "이 설정 파일을 바꿈\n")],
+        ]);
+        let claims = ["`설정`", "설정 그대로"];
+        let s = Shared::of(
+            dir,
+            &[(claims[0], &c[0], "a.ts"), (claims[1], &c[0], "a.ts")],
+        );
+        let mut history = s.expected();
+        for i in [0, 1, 0] {
+            let got = s.ask(&mut history, i, Limits::default());
+            assert_eq!(got, s.alone(i), "{i}");
+            assert_eq!(got.related.len(), usize::from(i == 0), "{i}");
+        }
         assert_eq!(history.reads, 1);
     }
 

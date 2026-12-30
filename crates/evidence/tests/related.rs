@@ -564,3 +564,135 @@ fn a_use_with_a_dollar_sign_in_the_middle_is_found() {
     assert_eq!(search.related.len(), 1);
     assert_eq!(got, Status::RecordOnly);
 }
+
+/// 근거(`limit = 3`) 뒤에 `path`를 `after`로 바꿨을 때 `claim`의 탐색
+fn after_change(claim: &str, path: &str, after: &str) -> Search {
+    let f = Fixture::new();
+    f.write("a.py", "max_limit = 3\n");
+    f.write(path, "\n");
+    let r = CodeRef {
+        commit: f.commit("처음"),
+        path: "a.py".into(),
+        lines: [1, 1],
+        text: None,
+    };
+    f.write(path, after);
+    f.commit("바꿈");
+    judge(&f.path(), &r, claim).1
+}
+
+#[test]
+fn a_korean_word_of_the_claim_in_prose_is_not_related() {
+    let claim = "재시도 값은 설정에서 정해요.";
+    for (path, after) in [
+        ("doc.md", "이 설정의 값은 아래에서 정함\n"),
+        ("b.py", "# 설정 값은 여기서 읽음\n"),
+        ("c.ts", "throw new Error('설정 파일이 없음');\n"),
+    ] {
+        let got = after_change(claim, path, after);
+        assert!(got.complete && got.related.is_empty(), "{after} {got:?}");
+    }
+}
+
+/// 백틱 없이 문장에만 적은 한글 식별자도 코드에 홀로 선 곳은 찾음
+#[test]
+fn a_korean_identifier_only_in_the_claim_is_still_found() {
+    let claim = "최대횟수는 3이에요.";
+    for after in [
+        "최대횟수 = 9\n",
+        "return 최대횟수\n",
+        "run(최대횟수)\n",
+        "x = config.최대횟수 + 1\n",
+        "{\"최대횟수\": 9}\n",
+        "echo \"$최대횟수\"\n",
+        "최대횟수: 9\n",
+        "def 최대횟수():\n",
+    ] {
+        let got = after_change(claim, "b.py", after);
+        assert_eq!(got.related.len(), 1, "{after}");
+    }
+}
+
+/// 백틱 안에 적었거나 근거 줄에도 있는 한글 낱말은 글월 속에서도 찾음
+#[test]
+fn a_quoted_or_cited_korean_word_is_searched_in_prose_too() {
+    let got = after_change("`설정`에서 정해요.", "doc.md", "이 설정 파일을 바꿈\n");
+    assert_eq!(got.related.len(), 1);
+
+    let (_, got) = changed_elsewhere(
+        &[("a.py", "limit = load('설정')\n"), ("doc.md", "\n")],
+        ("a.py", 1),
+        "doc.md",
+        "이 설정 파일을 바꿈\n",
+    );
+    assert_eq!(got.related.len(), 1);
+}
+
+/// 근거 줄에는 흔한 이름뿐이고 감싼 함수를 부르는 곳만 바뀜
+#[test]
+fn a_change_to_the_callers_of_the_enclosing_function_is_related() {
+    for (file, source, line, caller) in [
+        (
+            "a.rs",
+            "pub fn retry_delay() -> Duration {\n    Duration::from_secs(3)\n}\n",
+            2,
+            "sleep(retry_delay());\n",
+        ),
+        (
+            "a.rs",
+            "impl Backoff {\n    pub fn new() -> Duration {\n        Duration::from_secs(3)\n    }\n}\n",
+            3,
+            "sleep(Backoff::new());\n",
+        ),
+        (
+            "a.go",
+            "func (c *Client) retryDelay() time.Duration {\n\tif c.fast {\n\t\treturn 3 * time.Second\n\t}\n\treturn 0\n}\n",
+            3,
+            "time.Sleep(c.retryDelay())\n",
+        ),
+        (
+            "a.py",
+            "def retry_delay(\n    attempt,\n):\n    return timedelta(seconds=3)\n",
+            4,
+            "sleep(retry_delay(1))\n",
+        ),
+        (
+            "a.ts",
+            "export const retryDelay = () => {\n  return Duration.ofSeconds(3);\n};\n",
+            2,
+            "sleep(retryDelay());\n",
+        ),
+    ] {
+        let doubled = caller
+            .replace(");", ") * 2);")
+            .replace("1))\n", "1) * 2)\n");
+        let doubled = if doubled == caller {
+            format!("for _ in range(2):\n    {caller}")
+        } else {
+            doubled
+        };
+        let (got, search) = changed_elsewhere(
+            &[(file, source), ("use", caller)],
+            (file, line),
+            "use",
+            &doubled,
+        );
+        assert_eq!(search.related.len(), 1, "{source}");
+        assert_eq!(got, Status::RecordOnly, "{source}");
+    }
+}
+
+#[test]
+fn an_enclosing_function_without_a_searchable_name_cannot_confirm() {
+    let (got, search) = changed_elsewhere(
+        &[
+            ("a.py", "def ok():\n    return timedelta(seconds=3)\n"),
+            ("use", "wait(1)\n"),
+        ],
+        ("a.py", 2),
+        "use",
+        "wait(2)\n",
+    );
+    assert!(!search.complete);
+    assert_ne!(got, Status::Confirmed);
+}
