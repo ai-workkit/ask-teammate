@@ -417,3 +417,70 @@ fn minus_sign_splits_numbers() {
         assert_masked(&[(same.clone(), same)]);
     }
 }
+
+/// 붙여 쓴 `17` 번호는 이름표가 있어야 가려지므로 이름표마다 따로 지켜짐
+#[test]
+fn each_resident_label_counts() {
+    let plain = ["17", "0315", "3", "234567"].concat();
+    let cases: Vec<(String, String)> =
+        ["외국인등록 ", "외국인 등록 ", "rrn=", "RRN: ", "Resident "]
+            .iter()
+            .map(|label| {
+                (
+                    format!("{label}{plain}"),
+                    format!("{label}[가림:resident-id]"),
+                )
+            })
+            .collect();
+    assert_masked(&cases);
+}
+
+#[test]
+fn thirty_first_of_a_short_month_is_not_a_date() {
+    let tail = ["1", "234", "567"].concat();
+    let mut cases = Vec::new();
+    for month in ["04", "06", "09", "11"] {
+        let text = format!("90{month}31-{tail}");
+        cases.push((text.clone(), text));
+        cases.push((
+            format!("90{month}30-{tail}"),
+            "[가림:resident-id]".to_owned(),
+        ));
+    }
+    assert_masked(&cases);
+}
+
+#[test]
+fn split_number_followed_by_a_digit_stays() {
+    let (birth, tail) = birth_and_tail();
+    let cases: Vec<(String, String)> = ["-", " "]
+        .iter()
+        .map(|cut| {
+            let text = format!("{birth}{cut}{tail}8");
+            (text.clone(), text)
+        })
+        .collect();
+    assert_masked(&cases);
+}
+
+#[test]
+fn other_blanks_split_numbers() {
+    let (birth, tail) = birth_and_tail();
+    let id = "[가림:resident-id]".to_owned();
+    let phone = "[가림:phone]".to_owned();
+    let mut cases = Vec::new();
+    for blank in ["\t", "\u{a0}", "\u{3000}"] {
+        cases.push((format!("{birth}{blank}{tail}"), id.clone()));
+        cases.push((format!("{birth}{blank}-{blank}{tail}"), id.clone()));
+        cases.push((format!("010{blank}2345{blank}6789"), phone.clone()));
+        cases.push((format!("010{blank}-{blank}2345-6789"), phone.clone()));
+        cases.push((format!("(02){blank}345-6789"), phone.clone()));
+        cases.push((format!("+82{blank}10{blank}2345{blank}6789"), phone.clone()));
+        cases.push((format!("+1 415{blank}-{blank}555-2671"), phone.clone()));
+    }
+    // diff로 더한 날짜와 IP는 뒤의 빈칸이 달라도 남음
+    for text in ["+2026-12-30\u{a0}10:20:30", "+192.168.100.200\u{3000}8080"] {
+        cases.push((text.to_owned(), text.to_owned()));
+    }
+    assert_masked(&cases);
+}

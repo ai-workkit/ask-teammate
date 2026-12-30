@@ -13,15 +13,18 @@ static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
 /// 붙임표, 긴 줄표, 빼기 기호(U+2212)
 const DASH: &str = "[-‐‑‒–—―－\u{2212}]";
 
+/// 번호를 띄우는 빈칸: 보통 빈칸, 탭, 줄바꿈 없는 빈칸(U+00A0), 전각 빈칸(U+3000)
+const BLANK: &str = "[ \t\u{a0}\u{3000}]";
+
 /// 모양이 정해진 번호: 휴대전화, 지역 번호, 070·080·050x
 static FIXED: LazyLock<Regex> = LazyLock::new(|| {
     // 지역 번호와 앞자리
     let code = r"(?:01[016789]|02|0[3-6][1-5]|0(?:70|80|50\d))";
     // 줄표(앞뒤 빈칸 하나까지), 또는 빈칸
-    let cut = format!("(?: ?{DASH} ?| )");
+    let cut = format!("(?:{BLANK}?{DASH}{BLANK}?|{BLANK})");
     re(&[
         // `02)…`, `(010) …`
-        format!(r"\(?{code}\) ?\d{{3,4}}{cut}\d{{4}}"),
+        format!(r"\(?{code}\){BLANK}?\d{{3,4}}{cut}\d{{4}}"),
         format!(r"{code}{cut}\d{{3,4}}{cut}\d{{4}}"),
         r"01[016789]\.\d{3,4}\.\d{4}|010\d{8}".to_owned(),
     ]
@@ -32,7 +35,7 @@ static FIXED: LazyLock<Regex> = LazyLock::new(|| {
 /// 나누지 않고 함께 가림
 static ABROAD: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"\+[1-9](?:(?: ?{DASH} ?|[ .])?(?:\(\d{{1,4}}\)|\d))+"
+        r"\+[1-9](?:(?:{BLANK}?{DASH}{BLANK}?|{BLANK}|\.)?(?:\(\d{{1,4}}\)|\d))+"
     ))
 });
 
@@ -40,7 +43,7 @@ static ABROAD: LazyLock<Regex> = LazyLock::new(|| {
 static DATE_OR_IP: LazyLock<Regex> = LazyLock::new(|| {
     let octet = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)";
     re(&format!(
-        r"^\+(?:20\d\d-\d\d-\d\d|{octet}(?:\.{octet}){{3}})(?: |$)"
+        r"^\+(?:20\d\d-\d\d-\d\d|{octet}(?:\.{octet}){{3}})(?:{BLANK}|$)"
     ))
 });
 
@@ -49,7 +52,7 @@ static DATE_OR_IP: LazyLock<Regex> = LazyLock::new(|| {
 static RESIDENT: LazyLock<Regex> = LazyLock::new(|| {
     let hide = "[*＊●○•xX#]";
     re(&format!(
-        r"(?P<birth>[0-9]{{6}})(?P<cut> ?{DASH} ?| )?(?:[1-8](?:[0-9]{{6}}|{hide}{{6}})|{hide}{{7}})"
+        r"(?P<birth>[0-9]{{6}})(?P<cut>{BLANK}?{DASH}{BLANK}?|{BLANK})?(?:[1-8](?:[0-9]{{6}}|{hide}{{6}})|{hide}{{7}})"
     ))
 });
 
