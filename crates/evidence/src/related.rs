@@ -620,15 +620,26 @@ mod tests {
             commit("b를 고침");
             write("use.ts", "run(ALPHA, CHARLIE, 값);\n");
             commit("BRAVO 이야기만 있는 설명");
-            let head = git(d, &["rev-parse", "HEAD"]);
+            Self::of(
+                dir,
+                &[
+                    ("첫째", &first, "a.ts"),
+                    ("둘째", &first, "b.ts"),
+                    ("셋째 값", &first, "c.ts"),
+                ],
+            )
+        }
 
-            let repo = Repo::open(d).unwrap();
+        /// 문장마다 (글, 근거 커밋, 그 커밋의 파일 첫 줄)
+        fn of(dir: tempfile::TempDir, claims: &[(&'static str, &str, &str)]) -> Self {
+            let head = git(dir.path(), &["rev-parse", "HEAD"]);
+            let repo = Repo::open(dir.path()).unwrap();
             let target = repo.resolve_commit(&head).unwrap().unwrap();
-            let claims = [("첫째", "a.ts"), ("둘째", "b.ts"), ("셋째 값", "c.ts")]
-                .into_iter()
-                .map(|(text, path)| {
+            let claims = claims
+                .iter()
+                .map(|&(text, since, path)| {
                     let r = CodeRef {
-                        commit: first.clone(),
+                        commit: since.into(),
                         path: path.into(),
                         lines: [1, 1],
                         text: None,
@@ -642,6 +653,27 @@ mod tests {
                 claims,
                 target,
             }
+        }
+
+        /// `steps`마다 파일을 쓰고 커밋 하나. 커밋 해시를 차례로 돌려줌
+        fn history(steps: &[&[(&str, &str)]]) -> (tempfile::TempDir, Vec<String>) {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            git(d, &["init", "-q", "-b", "main"]);
+            let commits = steps
+                .iter()
+                .map(|files| {
+                    for (name, content) in *files {
+                        let path = d.join(name);
+                        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        std::fs::write(path, content).unwrap();
+                    }
+                    git(d, &["add", "-A"]);
+                    git(d, &["commit", "-q", "-m", "변경"]);
+                    git(d, &["rev-parse", "HEAD"])
+                })
+                .collect();
+            (dir, commits)
         }
 
         fn repo(&self, limits: Limits) -> Repo {
@@ -757,5 +789,102 @@ mod tests {
         let line = "word ".repeat(100_000);
         let got = mentioned(&line, &HashSet::new(), &mut meter, |_| {});
         assert!(matches!(got, Err(Error::Timeout)), "{got:?}");
+    }
+
+    /// 건너뛴 경로가 있었다는 것은 보관한 것을 쓰는 문장에도 전해짐
+    #[test]
+    fn a_path_too_deep_to_read_stays_unfinished_for_the_second_claim() {
+        let deep = format!("{}end.ts", "d/".repeat(70));
+        let (dir, c) = Shared::history(&[
+            &[
+                ("a.ts", "const ALPHA = 1;\n"),
+                ("b.ts", "const BRAVO = 2;\n"),
+            ],
+            &[(&deep, "x\n")],
+        ]);
+        let s = Shared::of(dir, &[("첫째", &c[0], "a.ts"), ("둘째", &c[0], "b.ts")]);
+        let mut history = s.expected();
+        for i in [0, 1] {
+            let got = s.ask(&mut history, i, Limits::default());
+            assert!(!got.complete, "{i} {got:?}");
+            assert_eq!(got, s.alone(i), "{i}");
+        }
+        assert_eq!(history.reads, 1);
+    }
+
+    #[test]
+    fn a_submodule_change_is_related_to_every_claim_that_shares_the_history() {
+        let (lib, lib_commits) = Shared::history(&[&[("l.ts", "1\n")], &[("l.ts", "2\n")]]);
+        let (dir, _) = Shared::history(&[&[
+            ("a.ts", "const ALPHA = 1;\n"),
+            ("b.ts", "const BRAVO = 2;\n"),
+        ]]);
+        let d = dir.path();
+        let allow = ["-c", "protocol.file.allow=always"];
+        let url = lib.path().display().to_string();
+        git(
+            d,
+            &[&allow[..], &["submodule", "add", "-q", &url, "sub"]].concat(),
+        );
+        git(&d.join("sub"), &["checkout", "-q", &lib_commits[0]]);
+        git(d, &["add", "-A"]);
+        git(d, &["commit", "-q", "-m", "서브모듈"]);
+        let since = git(d, &["rev-parse", "HEAD"]);
+        git(&d.join("sub"), &["checkout", "-q", &lib_commits[1]]);
+        git(d, &["add", "-A"]);
+        git(d, &["commit", "-q", "-m", "올림"]);
+        let s = Shared::of(dir, &[("첫째", &since, "a.ts"), ("둘째", &since, "b.ts")]);
+        let mut history = s.expected();
+        for i in [0, 1] {
+            let got = s.ask(&mut history, i, Limits::default());
+            assert_eq!(got.related.len(), 1, "{i} {got:?}");
+            assert_eq!(got.related[0].matched, ["sub"], "{i}");
+            assert_eq!(got, s.alone(i), "{i}");
+        }
+        assert_eq!(history.reads, 1);
+    }
+
+    /// 함께 훑어도 다른 문장의 근거 경로는 내 관련 변경이 아님
+    #[test]
+    fn a_path_cited_by_one_claim_does_not_match_another() {
+        let (dir, c) = Shared::history(&[
+            &[
+                ("a.ts", "const ALPHA = 1;\n"),
+                ("b.ts", "const BRAVO = 2;\n"),
+            ],
+            &[("a.ts", "const ALPHA = 1;\nconst other = 0;\n")],
+        ]);
+        let s = Shared::of(dir, &[("첫째", &c[0], "a.ts"), ("둘째", &c[0], "b.ts")]);
+        let mut history = s.expected();
+        assert_eq!(s.ask(&mut history, 0, Limits::default()).related.len(), 1);
+        let got = s.ask(&mut history, 1, Limits::default());
+        assert!(got.complete && got.related.is_empty(), "{got:?}");
+        assert_eq!(history.reads, 1);
+    }
+
+    /// 보관 합계가 읽는 바이트의 상한을 넘으면 더 보관하지 않고 다시 읽음. 결과는 같음
+    #[test]
+    fn past_the_kept_total_a_history_is_read_again_with_the_same_result() {
+        let filler = |name: &str| format!("ALPHA {name}\n").repeat(400);
+        let (one, two) = (filler("one"), filler("two"));
+        let (dir, c) = Shared::history(&[
+            &[("a.ts", "const ALPHA = 1;\n")],
+            &[("one.txt", &one)],
+            &[("two.txt", &two)],
+        ]);
+        let s = Shared::of(dir, &[("첫째", &c[1], "a.ts"), ("둘째", &c[0], "a.ts")]);
+        // 범위 하나는 읽을 수 있고 둘을 함께 보관하지는 못하는 크기
+        let limits = Limits {
+            total_bytes: 12 * 1024,
+            ..Limits::default()
+        };
+        let mut history = s.expected();
+        for (i, reads) in [(0, 1), (1, 2), (1, 3), (0, 3)] {
+            let got = s.ask(&mut history, i, limits);
+            assert!(got.complete && !got.related.is_empty(), "{i} {got:?}");
+            assert_eq!(got, s.alone(i), "{i}");
+            assert_eq!(history.reads, reads, "{i}");
+        }
+        assert!(history.held <= limits.total_bytes);
     }
 }
