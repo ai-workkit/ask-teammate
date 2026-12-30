@@ -30,7 +30,8 @@ pub struct Record {
     pub skipped: BTreeMap<&'static str, usize>,
     /// 쓰는 중이라 마지막 줄이 잘려 있었음
     pub cut_tail: bool,
-    /// 다른 AI가 시작한 세션. 부르는 쪽이 통째로 건너뛸 수 있음
+    /// 다른 AI가 시작한 세션. 부르는 쪽이 통째로 건너뛸 수 있음.
+    /// Claude Code 기록에서는 늘 `false`. 하위 에이전트의 줄을 만나면 읽기를 멈춤
     pub agent_session: bool,
     /// 앞 이력이 다른 파일에 있음(Codex의 복사와 되감기)
     pub history_base: Option<HistoryBase>,

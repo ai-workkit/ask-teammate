@@ -222,6 +222,8 @@ struct Tree {
     prompts: Vec<String>,
     /// 마지막 말 줄
     leaf: Option<String>,
+    /// 위에 담은 크기의 어림
+    held: u64,
 }
 
 impl Tree {
@@ -253,8 +255,13 @@ impl Tree {
             .iter()
             .any(|k| row.get(k) == Some(&Value::Bool(true)));
         if kind == "user" && !tool_result && !inserted {
+            self.held += (size_of::<String>() + uuid.len()) as u64;
             self.prompts.push(uuid.clone());
         }
+        // 표의 빈칸과, 갈래를 가릴 때 만드는 표까지 넉넉히 잡음
+        let entry = 4 * size_of::<(String, Option<String>)>();
+        let text = uuid.len() + parent.as_ref().map_or(0, String::len);
+        self.held += (entry + text) as u64;
         self.parents.insert(uuid, parent);
     }
 
@@ -354,7 +361,7 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
     let cut_tail = each_line(root, path, limits, |line, row| {
         reader.at.line = line;
         reader.row(&row)?;
-        if reader.held > limits.result_bytes {
+        if reader.held + reader.tree.held > limits.result_bytes {
             return Err(Error::ResultTooLarge);
         }
         Ok(())
