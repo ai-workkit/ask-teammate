@@ -231,6 +231,8 @@ pub struct TestCheck {
     pub exit_code: i32,
     /// 시험한 커밋 뒤에 쌓인 커밋 수. 기본 브랜치에서 알 수 없으면 `None`
     pub commits_since: Option<u64>,
+    /// 기본 브랜치에서 그 커밋을 확인하지 못한 까닭
+    pub reason: Option<Unverifiable>,
 }
 
 impl TestCheck {
@@ -257,19 +259,24 @@ pub fn check_test(
     exit_code: i32,
 ) -> Result<TestCheck, Error> {
     let repo = &repo.session();
-    let commits_since = match repo.resolve_commit(hash)? {
-        Some(commit) if repo.is_ancestor(&commit, target)? => {
+    let mut commits_since = None;
+    let reason = match repo.resolve_commit(hash)? {
+        _ if !is_hash(hash) => Some(Unverifiable::BadCommit),
+        None => Some(Unverifiable::CommitMissing),
+        Some(commit) if !repo.is_ancestor(&commit, target)? => Some(Unverifiable::NotOnTarget),
+        Some(commit) => {
             let range = format!("{}..{}", commit.as_str(), target.as_str());
             let out = repo.run(&["rev-list", "--count", "--end-of-options", &range])?;
-            String::from_utf8_lossy(&out).trim().parse().ok()
+            commits_since = String::from_utf8_lossy(&out).trim().parse().ok();
+            None
         }
-        _ => None,
     };
     Ok(TestCheck {
         // 해시 모양이 아닌 값은 화면에 옮기지 않음
         commit: if is_hash(hash) { hash } else { "?" }.to_owned(),
         exit_code,
         commits_since,
+        reason,
     })
 }
 

@@ -36,19 +36,21 @@ const MAX_EVIDENCE: usize = 100;
 const MAX_READ: usize = 1000;
 const MAX_ID: usize = 64;
 /// 판정 전체의 시간. 근거와 문장마다의 상한(30초)이 여럿 겹쳐 길어지지 않게 함
-const TOTAL_TIME: Duration = Duration::from_secs(120);
+const TOTAL_SECONDS: u64 = 120;
 /// 화면에 내는 글 한 조각과 관련 커밋의 수
 const SHOWN_CHARS: usize = 200;
 const SHOWN_RELATED: usize = 5;
 
 const MEANING: &str = "「근거 그대로」는 근거가 낡지 않았다는 뜻. 문장이 맞는지는 보지 않음";
 
-const USAGE: &str = "사용법: askt verify [--repo <폴더>] [--fetched] [--json] [<파일>|-]
+const USAGE: &str =
+    "사용법: askt verify [--repo <폴더>] [--fetched] [--json] [--time-limit <초>] [<파일>|-]
 
   <파일>        근거 목록(JSON). 없거나 `-`면 표준 입력
   --repo <폴더>  저장소의 맨 위 폴더. 기본은 현재 폴더
   --fetched     원격을 방금 받았음. 없으면 「근거 그대로」를 내지 않음
   --json        결과를 JSON으로 냄
+  --time-limit <초>  판정 전체의 시간. 0~120이며 기본 120. 넘은 것은 판단하지 못한 것
 
 종료 코드: 0 모두 근거 그대로, 1 낡았거나 틀린 근거, 2 판단하지 못한 것,
 3 명령이나 입력이 잘못됨
@@ -101,6 +103,7 @@ struct Options {
     file: Option<PathBuf>,
     fetched: bool,
     json: bool,
+    time_limit: Duration,
 }
 
 struct Failure {
@@ -150,6 +153,7 @@ fn options(args: &[OsString]) -> Result<Options, Failure> {
         file: None,
         fetched: false,
         json: false,
+        time_limit: Duration::from_secs(TOTAL_SECONDS),
     };
     let mut args = args.iter();
     let mut file_given = false;
@@ -157,6 +161,14 @@ fn options(args: &[OsString]) -> Result<Options, Failure> {
         match arg.to_str() {
             Some("--fetched") => o.fetched = true,
             Some("--json") => o.json = true,
+            Some("--time-limit") => {
+                let seconds = args
+                    .next()
+                    .and_then(|s| s.to_str()?.parse().ok())
+                    .filter(|s| *s <= TOTAL_SECONDS)
+                    .ok_or_else(|| invalid("--time-limit 뒤에 0~120의 초가 필요함"))?;
+                o.time_limit = Duration::from_secs(seconds);
+            }
             Some("--repo") => {
                 o.repo = args
                     .next()
@@ -303,7 +315,12 @@ impl Judge {
             }
         };
         // git이 실패한 근거 하나 때문에 나머지를 버리지 않음
-        Ok(checked.unwrap_or(Checked::Other("git_failed")))
+        Ok(checked.unwrap_or_else(|e| {
+            Checked::Other(match e {
+                Error::Timeout | Error::OutputTooLarge => "limit",
+                _ => "git_failed",
+            })
+        }))
     }
 }
 
@@ -354,9 +371,14 @@ fn report(e: &InEvidence, checked: &Checked) -> (Evidence, bool) {
             (c.state.clone(), changed || c.reason.is_some_and(is_wrong))
         }
         Checked::Test(t) => {
-            extra.insert("summary".into(), t.summary().into());
-            extra.insert("reason".into(), "past_result".into());
-            (EvidenceState::Unverifiable, false)
+            let wrong = t.reason.is_some_and(is_wrong);
+            // 해시 모양이 아니면 지난 사실로 옮길 것이 없음
+            if !wrong {
+                extra.insert("summary".into(), t.summary().into());
+                extra.insert("reason".into(), "past_result".into());
+            }
+            reason = t.reason;
+            (EvidenceState::Unverifiable, wrong)
         }
         Checked::Other(why) => {
             extra.insert("reason".into(), (*why).into());
@@ -397,10 +419,10 @@ fn verify(o: &Options) -> Result<(u8, String), Failure> {
     let claims = claims_of(&mut input)?;
     let judge = Judge {
         dir: o.repo.clone(),
-        deadline: Instant::now() + TOTAL_TIME,
+        deadline: Instant::now() + o.time_limit,
     };
-    let (reference, target) = judge
-        .repo()
+    // 견줄 대상을 정하는 일은 전체 시간에 묶지 않음. 호출 하나의 상한만 둠
+    let (reference, target) = Repo::open(&o.repo)
         .and_then(|r| r.default_branch())
         .map_err(git_failure)?;
 
@@ -578,7 +600,10 @@ fn evidence_line(e: &Evidence) -> String {
     }
     let why = e.extra.get("reason").and_then(Value::as_str);
     let state = match (&e.state, why) {
-        _ if e.extra.contains_key("summary") => clean(e.extra["summary"].as_str().unwrap_or("")),
+        _ if e.extra.contains_key("summary") => format!(
+            "{}. 지금 통과하는지는 알 수 없음",
+            clean(e.extra["summary"].as_str().unwrap_or(""))
+        ),
         (EvidenceState::Same, _) if e.kind == EvidenceKind::Commit => {
             "되돌리지 않음. 그 뒤 값이 바뀌었는지는 알 수 없음".to_owned()
         }

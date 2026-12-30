@@ -12,9 +12,11 @@
 
 ```bash
 cargo install --locked --path crates/client --bin askt
-git -C ../shop fetch
-askt verify --repo ../shop --fetched list.json
+git -C ../shop fetch origin && askt verify --repo ../shop --fetched list.json
 ```
+
+- `&&`로 이어야 함. 줄을 나눠 적으면 fetch가 실패해도 `--fetched`가 붙어 낡은 근거가 0으로 나올 수 있음
+- 원격의 기본 브랜치 이름이 바뀌었으면 `git -C ../shop remote set-head origin -a`를 먼저 돌림. 안 하면 옛 브랜치와 견줌
 
 `list.json`
 

@@ -342,6 +342,7 @@ fn the_list_can_come_from_a_file_and_a_repository_without_a_default_branch_is_un
     let (code, out, err) = f.run(&args, b"");
     assert_eq!(code, UNDECIDED, "{err}");
     assert!(out.is_empty() && err.contains("기본 브랜치"), "{err}");
+    assert!(err.contains("git remote set-head origin -a"), "{err}");
 }
 
 #[test]
@@ -369,4 +370,150 @@ fn the_text_says_why_it_could_not_confirm() {
     let (code, text, _) = f.verify(&outside, &["--fetched"]);
     assert_eq!(code, UNDECIDED, "{text}");
     assert!(text.contains("근거 커밋이 기본 브랜치에 없음"), "{text}");
+}
+
+/// 맞는 코드 근거와 `extra`를 한 문장에 묶음
+fn code_and(f: &Fixture, text: &str, extra: Value) -> Value {
+    json!({"claims": [{"text": text, "evidence": ["e1", "e2"]}],
+           "evidence": [f.code("e1"), extra]})
+}
+
+fn test_run(commit: &str, exit_code: i32) -> Value {
+    json!({"id": "e2", "kind": "test", "commit": commit, "exit_code": exit_code})
+}
+
+#[test]
+fn a_test_run_on_a_missing_commit_is_not_hidden_by_good_code() {
+    let f = Fixture::new();
+    let input = code_and(&f, "재시도는 3번이에요.", test_run("0123456789abcdef", 0));
+    let (code, got) = f.judged(&input);
+    assert_eq!(code, UNDECIDED, "{got}");
+    assert_eq!(got["evidence"][1]["reason"], "commit_missing");
+}
+
+#[test]
+fn a_test_run_with_a_made_up_commit_is_wrong() {
+    let f = Fixture::new();
+    let input = code_and(&f, "재시도는 3번이에요.", test_run("HEAD~1", 0));
+    let (code, got) = f.judged(&input);
+    assert_eq!(code, STALE, "{got}");
+    assert_eq!(got["evidence"][1]["reason"], "bad_commit");
+    assert_eq!(got["claims"][0]["status"], "unknown");
+}
+
+#[test]
+fn a_past_test_run_cannot_confirm_a_claim() {
+    let f = Fixture::new();
+    let input = code_and(&f, "시험이 통과해요.", test_run(&f.first, 1));
+    let (code, got) = f.judged(&input);
+    assert_eq!(code, UNDECIDED, "{got}");
+    assert_eq!(got["claims"][0]["status"], "record_only");
+}
+
+/// 상한까지는 받고 하나만 넘어도 거절
+#[test]
+fn input_limits_accept_the_edge_and_refuse_one_more() {
+    let f = Fixture::new();
+    let record = |id: String| json!({"id": id, "kind": "record"});
+    let evidence = |n: usize| {
+        let ids: Vec<String> = (0..n).map(|i| format!("e{i}")).collect();
+        json!({"claims": [{"text": "글", "evidence": ids.clone()}],
+               "evidence": ids.into_iter().map(record).collect::<Vec<_>>()})
+    };
+    let claims = |n: usize| {
+        json!({"claims": (0..n).map(|_| json!({"text": "글", "evidence": ["e"]})).collect::<Vec<_>>(),
+               "evidence": [record("e".into())]})
+    };
+    let read =
+        |n: usize| json!({"evidence": [record("e".into())], "read": vec!["a".repeat(40); n]});
+    let id = |n: usize| json!({"evidence": [record("i".repeat(n))]});
+    for (within, over) in [
+        (evidence(100), evidence(101)),
+        (claims(100), claims(101)),
+        (read(1000), read(1001)),
+        (id(64), id(65)),
+    ] {
+        let (code, _, err) = f.verify(&within, &["--fetched"]);
+        assert_eq!(code, UNDECIDED, "{err}");
+        let (code, out, err) = f.verify(&over, &["--fetched"]);
+        assert_eq!(code, INVALID, "{out}{err}");
+    }
+
+    let repo = f.repo();
+    let args = ["verify", "--fetched", "--repo", repo.to_str().unwrap()];
+    let mut input = f.input().to_string().into_bytes();
+    input.resize(1024 * 1024, b' ');
+    assert_eq!(f.run(&args, &input).0, OK);
+    input.push(b' ');
+    assert_eq!(f.run(&args, &input).0, INVALID);
+}
+
+#[test]
+fn a_renamed_file_with_control_characters_is_shown_escaped() {
+    let f = Fixture::new();
+    git(&f.repo(), &["mv", FILE, "src/re\u{1b}[2J\u{202e}name.ts"]);
+    f.commit("note", "x\n");
+    for extra in [&["--fetched"][..], &["--fetched", "--json"]] {
+        let (_, out, err) = f.verify(&f.input(), extra);
+        assert!(out.contains("name.ts"), "{out}{err}");
+        assert!(
+            !out.contains('\u{1b}') && !out.contains('\u{202e}'),
+            "{out:?}"
+        );
+    }
+    let (_, text, _) = f.verify(&f.input(), &["--fetched"]);
+    assert!(
+        text.contains("지금은 src/re\\u{1b}[2J\\u{202e}name.ts:1"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_changed_value_exits_one_even_without_fetched() {
+    let f = Fixture::new();
+    f.commit(FILE, "export const MAX_RETRY = 5;\n");
+    let (code, out, _) = f.verify(&f.input(), &[]);
+    assert_eq!(code, STALE, "{out}");
+}
+
+#[test]
+fn a_good_claim_next_to_one_without_evidence_exits_two() {
+    let f = Fixture::new();
+    let mut input = f.input();
+    input["claims"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"text": "근거 없는 말", "evidence": []}));
+    let (code, got) = f.judged(&input);
+    assert_eq!(code, UNDECIDED, "{got}");
+    assert_eq!(got["claims"][0]["status"], "confirmed");
+}
+
+#[test]
+fn a_symbolic_link_out_of_the_repository_is_not_followed() {
+    let f = Fixture::new();
+    fs::write(f.dir.path().join("secret"), "top-secret\n").unwrap();
+    std::os::unix::fs::symlink("../../secret", f.repo().join("src/link")).unwrap();
+    let commit = f.commit("note", "x\n");
+    let input = json!({"evidence": [
+        {"id": "e1", "kind": "code", "commit": commit, "path": "src/link", "lines": [1, 1]},
+    ]});
+    let (code, got) = f.judged(&input);
+    assert_eq!(code, STALE, "{got}");
+    assert!(!got.to_string().contains("top-secret"));
+}
+
+#[test]
+fn running_out_of_time_is_undecided() {
+    let f = Fixture::new();
+    let input = code_and(&f, "재시도는 3번이에요.", test_run(&f.first, 0));
+    let (code, out, err) = f.verify(&input, &["--fetched", "--json", "--time-limit", "0"]);
+    assert_eq!(code, UNDECIDED, "{out}{err}");
+    let got: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(got["evidence"][0]["reason"], "limit");
+    assert_eq!(got["evidence"][1]["reason"], "limit");
+    for bad in ["121", "-1", "x"] {
+        let (code, out, _) = f.verify(&input, &["--time-limit", bad]);
+        assert_eq!(code, INVALID, "{bad} {out}");
+    }
 }
