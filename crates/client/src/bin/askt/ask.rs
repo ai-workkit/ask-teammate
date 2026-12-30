@@ -7,8 +7,8 @@
 use crate::ai::{Claude, Failed, watch_signals};
 use crate::records::{self, Folders, Said};
 use crate::verify::{
-    Checked, Failure, InEvidence, Judge, UNDECIDED, clean, git_failure, invalid, is_unsafe, label,
-    report, short,
+    Checked, Failure, InEvidence, Judge, UNDECIDED, clean, clean_whole, git_failure, invalid,
+    is_unsafe, label, report, short,
 };
 use askt_evidence::{
     CodeCheck, CodeRef, History, Mask, Message, Repo, Search, Snippet, claim_status, names_in,
@@ -494,11 +494,26 @@ const NO_NUMBER: &str = "없는 근거 번호";
 const NOT_A_NUMBER: &str = "근거에 없는 숫자";
 const NOT_A_NAME: &str = "근거에 없는 이름";
 const TOO_MUCH: &str = "길이나 문장 수의 상한";
+const BAD_SHAPE: &str = "빈 문장이나 모양이 틀림";
 const WRONG_EVIDENCE: &str = "틀린 근거";
 const UNDECIDABLE: &str = "판정 못 함";
 
 /// 까닭마다 뺀 문장 수
 type Dropped = BTreeMap<&'static str, usize>;
+
+/// 수나 단위가 붙은 수인지. `2FA`처럼 숫자로 시작해도 뒤가 단위가 아니면 이름
+fn is_quantity(token: &str) -> bool {
+    const UNITS: &[&str] = &[
+        "", "ns", "us", "ms", "s", "sec", "m", "min", "h", "d", "w", "y", "b", "k", "kb", "mb",
+        "gb", "tb", "kib", "mib", "gib", "px", "fps", "rpm", "x",
+    ];
+    let token = token.to_ascii_lowercase();
+    let Some(rest) = token.strip_prefix(|c: char| c.is_ascii_digit()) else {
+        return false;
+    };
+    let unit = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '_');
+    UNITS.contains(&unit) || token.starts_with("0x")
+}
 
 /// 문장의 숫자, 영문 이름, 경로의 조각 가운데 근거의 글에 낱말로 없는 것이 있으면 그 종류.
 /// 숫자가 하나라도 없으면 숫자
@@ -510,10 +525,7 @@ fn missing(claim: &str, evidence: &str) -> Option<&'static str> {
         .filter(|t| !t.is_empty())
         .filter(|t| !have.contains(&t.to_ascii_lowercase()))
         .collect();
-    if absent
-        .iter()
-        .any(|t| t.starts_with(|c: char| c.is_ascii_digit()))
-    {
+    if absent.iter().any(|t| is_quantity(t)) {
         Some(NOT_A_NUMBER)
     } else {
         (!absent.is_empty()).then_some(NOT_A_NAME)
@@ -582,7 +594,11 @@ fn claims_of(
             .iter()
             .map(|n| found[n - 1].text(mask) + "\n")
             .collect();
-        let why = if kept.len() >= MAX_CLAIMS || text.is_empty() || text.len() > MAX_CLAIM {
+        // 글이 비었거나(빈칸뿐 포함) 근거 번호가 목록 모양이 아님
+        let shapeless = one_blank(&text).is_empty() || cited.is_none();
+        let why = if shapeless {
+            Some(BAD_SHAPE)
+        } else if kept.len() >= MAX_CLAIMS || text.len() > MAX_CLAIM {
             Some(TOO_MUCH)
         } else if !all_listed || numbers.is_empty() {
             Some(NO_NUMBER)
@@ -734,7 +750,8 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
                 );
                 if o.full {
                     for line in shown.lines().skip(1) {
-                        let _ = writeln!(out, "      | {}", clean(line.trim_end_matches('\r')));
+                        let _ =
+                            writeln!(out, "      | {}", clean_whole(line.trim_end_matches('\r')));
                     }
                 }
             }
@@ -779,6 +796,7 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
             NO_NUMBER,
             WRONG_EVIDENCE,
             UNDECIDABLE,
+            BAD_SHAPE,
             TOO_MUCH,
         ]
         .iter()
@@ -879,7 +897,10 @@ fn write_lines(out: &mut String, shown: &str, claims: &[&str], full: bool) {
         if before.is_some_and(|b| b + 1 < i) {
             out.push_str("      …\n");
         }
-        let _ = writeln!(out, "      | {}", clean(lines[i].trim_end_matches('\r')));
+        let line = lines[i].trim_end_matches('\r');
+        // 조각의 줄은 찾을 때 길이를 묶어 둠. `--full`은 화면에서 더 자르지 않음
+        let shown = if full { clean_whole(line) } else { clean(line) };
+        let _ = writeln!(out, "      | {shown}");
         before = Some(i);
     }
     let left = lines.len() - kept.len();

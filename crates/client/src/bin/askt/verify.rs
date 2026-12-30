@@ -567,9 +567,18 @@ pub(super) fn is_unsafe(c: char) -> bool {
 
 /// 화면에 낼 글 한 조각. 줄바꿈도 바꿔 한 줄에 둠
 pub(super) fn clean(s: &str) -> String {
+    escaped(s, SHOWN_CHARS)
+}
+
+/// 길이를 자르지 않은 `clean`. 부르는 쪽이 글의 길이를 이미 묶은 때에만 씀
+pub(super) fn clean_whole(s: &str) -> String {
+    escaped(s, usize::MAX)
+}
+
+fn escaped(s: &str, shown: usize) -> String {
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i == SHOWN_CHARS {
+        if i == shown {
             out.push('…');
             break;
         }
