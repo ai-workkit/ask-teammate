@@ -4,8 +4,8 @@
 //! 입력과 저장소의 글은 모두 믿지 못할 것으로 보고, 터미널에 낼 때 제어 문자를 바꿈
 
 use askt_evidence::{
-    Caveat, CodeCheck, CodeRef, CommitCheck, Error, History, Limits, Repo, Search, Support,
-    TestCheck, Unverifiable, check_code, check_commit, check_test, claim_status,
+    Anchors, Caveat, CodeCheck, CodeRef, CommitCheck, Error, History, Limits, Repo, Search,
+    Support, TestCheck, Unverifiable, check_code_with, check_commit, check_test, claim_status,
 };
 use askt_proto::{CheckedAt, Claim, Evidence, EvidenceKind, EvidenceState, Extra, Status};
 use serde::Deserialize;
@@ -301,7 +301,12 @@ impl Judge {
         Ok(Repo::open(&self.dir)?.with_limits(limits))
     }
 
-    fn check(&self, target: &askt_evidence::CommitId, e: &InEvidence) -> Result<Checked, Failure> {
+    fn check(
+        &self,
+        target: &askt_evidence::CommitId,
+        e: &InEvidence,
+        anchors: &mut Anchors,
+    ) -> Result<Checked, Failure> {
         let need = |what: &str| invalid(format!("근거 {}에 {what} 항목이 필요함", e.id));
         let commit = || e.commit.clone().ok_or_else(|| need("commit"));
         let repo = self.repo().map_err(git_failure)?;
@@ -313,7 +318,7 @@ impl Judge {
                     lines: e.lines.ok_or_else(|| need("lines"))?,
                     text: e.text.clone(),
                 };
-                check_code(&repo, target, &r).map(|c| Checked::Code(r, c))
+                check_code_with(&repo, target, &r, anchors).map(|c| Checked::Code(r, c))
             }
             EvidenceKind::Commit => check_commit(&repo, target, &commit()?).map(Checked::Commit),
             EvidenceKind::Test => {
@@ -443,8 +448,10 @@ fn verify(o: &Options) -> Result<(u8, String), Failure> {
     let mut checked = HashMap::new();
     let mut evidence = Vec::new();
     let mut wrong = false;
+    // squash한 근거의 자리를 찾는 일이 다른 근거를 판정할 시간을 다 쓰지 않게 따로 묶음
+    let mut anchors = Anchors::new(o.time_limit / 4);
     for e in &input.evidence {
-        let c = judge.check(&target, e)?;
+        let c = judge.check(&target, e, &mut anchors)?;
         let (out, is_wrong) = report(e, &c);
         wrong |= is_wrong;
         evidence.push(out);

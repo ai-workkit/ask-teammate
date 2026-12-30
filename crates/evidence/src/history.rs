@@ -10,31 +10,80 @@ pub(crate) struct Step {
     pub after: Option<String>,
 }
 
-/// `from`의 본선에서 `path`를 바꾼 커밋. 새것부터 `limit`개까지
-pub(crate) fn touching(
+/// 커밋 하나가 파일 하나에 한 일
+pub(crate) struct Change {
+    pub commit: String,
+    /// 부모가 있음
+    pub parent: bool,
+    /// 첫 부모에서와 이 커밋에서의 blob. 일반 파일이 아니면 `None`
+    pub old: Option<String>,
+    pub new: Option<String>,
+}
+
+/// `from`의 본선에서 `path`를 바꾼 커밋. 새것부터 `limit`개까지.
+///
+/// git을 한 번만 부름. 커밋마다 파일을 따로 찾지 않아도 됨
+pub(crate) fn changes(
     repo: &Session,
     from: &str,
     path: &str,
     limit: usize,
-) -> Result<Vec<String>, Error> {
+) -> Result<Vec<Change>, Error> {
     let count = format!("--max-count={limit}");
     let out = repo.run(&[
         "log",
         "--first-parent",
         "--diff-merges=first-parent",
         "--no-renames",
-        "--format=%H",
-        "--no-patch",
+        "--format=%x01%H %P",
+        "--raw",
+        "--no-abbrev",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "-O/dev/null",
         &count,
         "--end-of-options",
         from,
         "--",
         path,
     ])?;
-    Ok(String::from_utf8_lossy(&out)
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect())
+    let mut tokens = out.split(|b| *b == 0).map(String::from_utf8_lossy);
+    let mut changes: Vec<Change> = Vec::new();
+    while let Some(token) = tokens.next() {
+        let token = token.trim_start_matches('\n');
+        if let Some(head) = token.strip_prefix('\u{1}') {
+            let mut hashes = head.split_whitespace();
+            changes.push(Change {
+                commit: hashes.next().unwrap_or_default().to_owned(),
+                parent: hashes.next().is_some(),
+                old: None,
+                new: None,
+            });
+        } else if let Some(meta) = token.strip_prefix(':') {
+            // `옛모드 새모드 옛blob 새blob 상태`
+            let Some(at) = tokens.next() else { break };
+            let Some(change) = changes.last_mut() else {
+                continue;
+            };
+            let mut meta = meta.split(' ');
+            let (old_mode, new_mode) = (meta.next(), meta.next());
+            let (old, new) = (meta.next(), meta.next());
+            // 폴더였던 때의 아래 파일은 이 파일이 아님
+            if *at != *path {
+                continue;
+            }
+            let file = |mode: Option<&str>, id: Option<&str>| {
+                matches!(mode, Some("100644" | "100755"))
+                    .then(|| id.map(str::to_owned))
+                    .flatten()
+            };
+            change.old = file(old_mode, old);
+            change.new = file(new_mode, new);
+        }
+    }
+    Ok(changes)
 }
 
 /// `commit`이 다른 이름의 파일을 `path`로 옮겼으면 옛 이름

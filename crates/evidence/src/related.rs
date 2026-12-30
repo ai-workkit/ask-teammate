@@ -30,182 +30,6 @@ const PARTICLES: &[&str] = &[
     "부터", "까지",
 ];
 
-/// 어느 저장소에나 흔한 이름. 근거 줄에 다른 이름이 함께 있으면, 이 이름은 바뀐 줄에서
-/// 정의하거나 값을 넣는 곳만 관련 변경으로 봄. 소문자로 견줌
-const GENERIC: &[&str] = &[
-    "append",
-    "arg",
-    "args",
-    "assert",
-    "assert_eq",
-    "base",
-    "body",
-    "clone",
-    "code",
-    "collect",
-    "config",
-    "console",
-    "context",
-    "count",
-    "ctx",
-    "data",
-    "default",
-    "err",
-    "error",
-    "errorf",
-    "errors",
-    "expect",
-    "fatalf",
-    "file",
-    "filter",
-    "find",
-    "fmt",
-    "format",
-    "get",
-    "index",
-    "info",
-    "input",
-    "insert",
-    "item",
-    "items",
-    "iter",
-    "join",
-    "json",
-    "key",
-    "keys",
-    "len",
-    "length",
-    "line",
-    "lines",
-    "list",
-    "log",
-    "map",
-    "message",
-    "msg",
-    "name",
-    "number",
-    "object",
-    "ok",
-    "option",
-    "options",
-    "out",
-    "output",
-    "package",
-    "parse",
-    "path",
-    "println",
-    "push",
-    "read",
-    "req",
-    "request",
-    "res",
-    "response",
-    "result",
-    "run",
-    "runs",
-    "send",
-    "set",
-    "size",
-    "some",
-    "split",
-    "src",
-    "start",
-    "state",
-    "status",
-    "stringify",
-    "test",
-    "text",
-    "time",
-    "to_string",
-    "trim",
-    "undefined",
-    "unwrap",
-    "url",
-    "usize",
-    "value",
-    "values",
-    "vec",
-    "write",
-];
-
-/// 이름을 선언하는 낱말
-const DECLARES: &[&str] = &[
-    "class",
-    "const",
-    "def",
-    "define",
-    "enum",
-    "export",
-    "fn",
-    "func",
-    "function",
-    "interface",
-    "let",
-    "static",
-    "struct",
-    "trait",
-    "type",
-    "val",
-    "var",
-];
-
-fn is_generic(name: &str) -> bool {
-    GENERIC
-        .iter()
-        .any(|g| g.eq_ignore_ascii_case(name.trim_start_matches('$')))
-}
-
-/// 정의인지 볼 때 이름의 앞과 뒤에서 읽는 바이트
-const AROUND: usize = 256;
-
-/// `line[at..at + len]`의 이름을 이 줄이 정의하거나 값을 넣는지와, 읽은 바이트.
-/// 애매하면 참이고, 앞뒤 `AROUND` 안에서 끝까지 볼 수 없어도 참.
-///
-/// `braced`는 줄이 `{`로 끝나는 것. 걸린 이름마다 줄 전체를 보지 않게 부르는 쪽이 한 번만 봄
-fn defines(line: &str, at: usize, len: usize, braced: bool) -> (bool, usize) {
-    // 첫 글자 `+`, `-`, 빈칸은 차이의 표시
-    if at > AROUND + 1 {
-        return (true, 0);
-    }
-    let before = line[..at].get(1..).unwrap_or_default();
-    let full = &line[at + len..];
-    let mut end = full.len().min(AROUND);
-    while !full.is_char_boundary(end) {
-        end -= 1;
-    }
-    let rest = &full[..end];
-    let read = before.len() + rest.len();
-
-    let mut after = rest.trim_start_matches(['"', '\'', '`', ']', '?', '!', ' ', '\t']);
-    // `status, err := …`, `let (name, id) = …`
-    while let Some(next) = after.strip_prefix(',') {
-        after = next
-            .trim_start()
-            .trim_start_matches(is_word)
-            .trim_start_matches([')', '}', ']', ' ']);
-    }
-    after = after.trim_start_matches([')', '}', ' ']);
-    let assigns = |s: &str| s.starts_with('=') && !s.starts_with("==") && !s.starts_with("=>");
-    // `+=`, `:=`, `||=`
-    let operator = after.trim_start_matches(['+', '-', '*', '/', '%', '|', '&', '^', ':']);
-    let found = (end < full.len() && operator.is_empty())
-        || assigns(after)
-        || (operator.len() < after.len() && assigns(operator))
-        || (after.starts_with(':') && !after.starts_with("::"))
-        || before
-            .split(|c: char| !is_word(c))
-            .any(|w| DECLARES.contains(&w))
-        // `name(…) {`
-        || (after.starts_with('(') && braced && !before.ends_with('.'))
-        // Go의 `Name string`처럼 이름과 타입만 적는 필드
-        || (before.trim().is_empty()
-            && rest.starts_with([' ', '\t'])
-            && rest
-                .trim_start()
-                .starts_with(|c: char| c.is_alphabetic() || matches!(c, '*' | '[')));
-    (found, read)
-}
-
 /// 검색에 쓰지 않는 흔한 낱말
 const COMMON: &[&str] = &[
     "and",
@@ -344,8 +168,7 @@ fn mentioned<'a>(
     line: &'a str,
     names: &HashSet<&str>,
     meter: &mut Meter,
-    // 걸린 이름을 두고 더 읽은 바이트를 돌려줌
-    mut hit: impl FnMut(&'a str) -> usize,
+    mut hit: impl FnMut(&'a str),
 ) -> Result<(), Error> {
     let joint = |c: char| matches!(c, '.' | '/' | '-');
     for token in line.split(|c: char| !(is_word(c) || joint(c))) {
@@ -366,11 +189,11 @@ fn mentioned<'a>(
                 meter.add(end - start)?;
                 let part = &token[start..end];
                 if names.contains(part) {
-                    meter.add(hit(part))?;
+                    hit(part);
                 }
                 for piece in part.split('$') {
                     if piece != part && names.contains(piece) {
-                        meter.add(hit(piece))?;
+                        hit(piece);
                     }
                 }
             }
@@ -472,8 +295,6 @@ struct Wanted {
     names: HashSet<String>,
     /// 문장의 글에만 있는 ASCII가 아닌 낱말. 문서와 주석 줄에서는 홀로 선 곳만 걸림
     loose: HashSet<String>,
-    /// `names` 가운데 바뀐 줄에서 정의하거나 값을 넣는 곳만 걸리는 흔한 이름
-    narrow: HashSet<String>,
     paths: BTreeSet<String>,
 }
 
@@ -500,9 +321,6 @@ fn wanted(claim: &str, evidence: &[(&CodeRef, &CodeCheck)]) -> (Wanted, bool) {
     let mut names = BTreeSet::new();
     let mut loose = BTreeSet::new();
     let mut paths = BTreeSet::new();
-    let mut narrow = BTreeSet::new();
-    // 근거 하나라도 넓게 찾아야 하는 이름
-    let mut wide = BTreeSet::new();
     if claim.len() > MAX_TEXT {
         complete = false;
     } else {
@@ -519,38 +337,20 @@ fn wanted(claim: &str, evidence: &[(&CodeRef, &CodeCheck)]) -> (Wanted, bool) {
     let mut nameless = false;
     for (r, check) in evidence {
         let cited = check.cited.join("\n");
-        let found = if cited.len() > MAX_TEXT {
+        if cited.len() > MAX_TEXT {
             complete = false;
-            Vec::new()
         } else {
-            names_in(&cited)
-        };
-        // 흔한 이름뿐인 줄은 그 이름으로 넓게 찾음
-        let specific = !check.enclosing.names.is_empty()
-            || found.iter().any(|n| n.is_ascii() && !is_generic(n));
-        for name in found {
-            if specific && is_generic(&name) {
-                narrow.insert(name.clone());
-            } else {
-                wide.insert(name.clone());
-            }
-            names.insert(name);
+            names.extend(names_in(&cited));
         }
         // 근거 줄에 찾을 ASCII 이름이 없으면(`return 3;`) 호출하는 곳이 바뀌어도 알 수 없음.
         // ASCII가 아닌 낱말은 이름인지 주석의 글인지 가리지 못해 세지 않음
         nameless |= !names_in(&cited).iter().any(|n| n.is_ascii());
         names.extend(check.enclosing.names.iter().cloned());
-        wide.extend(check.enclosing.names.iter().cloned());
         complete &= !check.enclosing.unsearchable;
         paths.insert(r.path.clone());
         paths.extend(check.moved_to.iter().map(|m| m.path.clone()));
     }
     loose.retain(|n| !names.contains(n));
-    // 문장에 적은 이름은 좁히지 않음
-    if claim.len() <= MAX_TEXT {
-        wide.extend(names_in(claim));
-    }
-    narrow.retain(|n| !wide.contains(n));
 
     let mut all = names.iter().chain(&loose);
     if nameless || names.len() + loose.len() > MAX_NAMES || all.any(|n| n.len() >= MAX_TOKEN) {
@@ -562,7 +362,6 @@ fn wanted(claim: &str, evidence: &[(&CodeRef, &CodeCheck)]) -> (Wanted, bool) {
         Wanted {
             names,
             loose,
-            narrow: narrow.into_iter().collect(),
             paths,
         },
         complete,
@@ -574,8 +373,6 @@ fn wanted(claim: &str, evidence: &[(&CodeRef, &CodeCheck)]) -> (Wanted, bool) {
 struct Hit {
     /// 설명과 바뀐 줄의 이름
     names: BTreeSet<String>,
-    /// 흔한 이름 가운데 바뀐 줄이 정의하거나 값을 넣은 것
-    defined: BTreeSet<String>,
     /// 바뀐 줄에 홀로 선 ASCII가 아닌 이름
     alone: BTreeSet<String>,
     /// 코드의 줄이나 경로에 든 ASCII가 아닌 이름. 다른 글자가 붙은 꼴을 포함
@@ -626,11 +423,7 @@ impl Scan {
             .filter(|commit| seen.insert(commit.as_str()))
             .filter_map(|commit| {
                 let hit = self.hits.get(commit)?;
-                let names = hit
-                    .names
-                    .iter()
-                    .filter(|n| wanted.names.contains(*n) && !wanted.narrow.contains(*n));
-                let defined = hit.defined.iter().filter(|n| wanted.narrow.contains(*n));
+                let names = hit.names.iter().filter(|n| wanted.names.contains(*n));
                 let alone = hit.alone.iter().filter(|n| wanted.loose.contains(*n));
                 let in_code = hit
                     .in_code
@@ -643,7 +436,6 @@ impl Scan {
                 });
                 let matched: BTreeSet<String> = names
                     .chain(alone)
-                    .chain(defined)
                     .chain(in_code)
                     .chain(paths)
                     .chain(&hit.submodules)
@@ -889,7 +681,6 @@ fn scan(repo: &Session, range: &Range, target: &CommitId, wanted: Wanted) -> Res
             let message = tokens.next().unwrap_or_default();
             mentioned(&message, &names, &mut meter, |n| {
                 keep(&mut hits, &commit, n, |h| &mut h.names);
-                0
             })?;
         } else if !token.is_empty() {
             let Some(path) = tokens.next() else { break };
@@ -947,20 +738,8 @@ fn scan(repo: &Session, range: &Range, target: &CommitId, wanted: Wanted) -> Res
             header = false;
         } else if matches!(line.first(), Some(b'+' | b'-' | b' ')) {
             let line = String::from_utf8_lossy(line);
-            let braced = line.trim_end().ends_with('{');
             mentioned(&line, &names, &mut meter, |n| {
                 keep(&mut hits, &commit, n, |h| &mut h.names);
-                // 이 커밋에서 이미 정의로 적은 이름은 다시 보지 않음
-                let known = hits.get(&commit).is_some_and(|h| h.defined.contains(n));
-                if known || !is_generic(n) {
-                    return 0;
-                }
-                let at = n.as_ptr() as usize - line.as_ptr() as usize;
-                let (found, read) = defines(&line, at, n.len(), braced);
-                if found {
-                    keep(&mut hits, &commit, n, |h| &mut h.defined);
-                }
-                read
             })?;
             let code = !header && !is_prose(&kind) && !is_comment(&kind, &line[1..]);
             mentioned_foreign(&line, &names, &mut foreign, code, &mut meter, |n, found| {
@@ -1221,7 +1000,7 @@ mod tests {
             bytes: 0,
         };
         let line = "word ".repeat(100_000);
-        let got = mentioned(&line, &HashSet::new(), &mut meter, |_| 0);
+        let got = mentioned(&line, &HashSet::new(), &mut meter, |_| {});
         assert!(matches!(got, Err(Error::Timeout)), "{got:?}");
     }
 

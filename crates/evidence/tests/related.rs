@@ -3,8 +3,8 @@
 mod support;
 
 use askt_evidence::{
-    Caveat, CodeCheck, CodeRef, Repo, Search, Support, check_code, claim_status, names_in,
-    related_to_claim,
+    Anchors, Caveat, CodeCheck, CodeRef, Repo, Search, Support, check_code, check_code_with,
+    claim_status, names_in, related_to_claim,
 };
 use askt_proto::{EvidenceState, Status};
 use std::collections::HashSet;
@@ -822,9 +822,9 @@ fn a_very_long_korean_word_and_many_names_end_soon() {
     assert!(took.as_secs() < 4, "{took:?}");
 }
 
-/// 흔한 이름이 아주 많은 긴 줄도 줄 길이에 비례해 끝나고, 넓게 걸림
+/// 같은 이름이 아주 많은 긴 줄도 줄 길이에 비례해 끝남
 #[test]
-fn a_very_long_line_of_common_names_ends_soon() {
+fn a_very_long_line_of_one_name_repeated_ends_soon() {
     for unit in ["name,", "x name; "] {
         let line = unit.repeat(20_000);
         let started = std::time::Instant::now();
@@ -835,7 +835,7 @@ fn a_very_long_line_of_common_names_ends_soon() {
             &format!("{line}\n"),
         );
         let took = started.elapsed();
-        println!("흔한 이름의 긴 줄 {unit:?}: {took:?}");
+        println!("같은 이름이 많은 긴 줄 {unit:?}: {took:?}");
         assert_eq!(search.related.len(), 1, "{unit}");
         assert_eq!(got, Status::RecordOnly, "{unit}");
         assert!(took.as_secs() < 4, "{unit} {took:?}");
@@ -993,37 +993,35 @@ fn an_old_line_read_on_an_unmerged_branch_is_compared_from_the_fork() {
     assert_eq!(status(&check, &search, &[], true).0, Status::RecordOnly);
 }
 
-/// 근거 줄에 다른 이름이 있으면 흔한 이름은 정의하거나 값을 넣는 곳만 걸림
+/// 근거 줄에 다른 이름이 함께 있어도 흔한 이름은 어디에서 바뀌든 걸림.
+/// 정의처럼 생긴 줄만 고르면 여기의 모양들이 읽지 않고 「확인됨」이 됨
 #[test]
-fn a_common_name_beside_a_specific_one_matches_only_where_it_is_set() {
-    let related = |after: &str| {
-        changed_elsewhere(
-            &[("a.py", "send_payload(status)\n"), ("b.py", "\n")],
-            ("a.py", 1),
-            "b.py",
-            after,
-        )
-        .1
-        .related
-        .len()
-    };
-    for after in [
-        "status = 9\n",
-        "status += 1\n",
-        "status: 9\n",
-        "{\"status\": 9}\n",
-        "status := 9\n",
-        "value, status = load()\n",
-        "status, err = load()\n",
-        "const status\n",
-        "def status():\n",
-        "self.status = 9\n",
-        "Status string\nstatus string\n",
+fn a_common_name_beside_a_specific_one_is_matched_wherever_it_changes() {
+    for (name, before) in [
+        ("status", "options.set(\"status\", 3);"),
+        ("status", "return status + 3"),
+        ("status", "print(x.status, 3)"),
+        ("size", "  fun size() = 3"),
+        ("size", "  int size() { return 3; }"),
+        ("size", "  get size() { return 3 }"),
+        ("status", "  status TEXT DEFAULT 3"),
+        ("status", "INSERT INTO t (id, status) VALUES (1, 3);"),
+        ("status", "reply({ status, code3 });"),
+        ("size", "parser.add_argument(\"--size\", default=3)"),
+        ("size", "    Cfg::builder().size(3).finish()"),
+        ("size", "app --size 3"),
+        ("url", "app.set(\"url\", \"http://a3\");"),
+        ("count", "  count++;  // 3"),
     ] {
-        assert_eq!(related(after), 1, "{after}");
-    }
-    for after in ["print(x.status)\n", "if status == 1:\n", "return status\n"] {
-        assert_eq!(related(after), 0, "{after}");
+        let cited = format!("send_payload({name})\n");
+        let (got, search) = changed_elsewhere(
+            &[("a.py", &cited), ("b.txt", &format!("{before}\n"))],
+            ("a.py", 1),
+            "b.txt",
+            &format!("{}\n", before.replace('3', "9").replace("++", "--")),
+        );
+        assert_eq!(search.related.len(), 1, "{before}");
+        assert_eq!(got, Status::RecordOnly, "{before}");
     }
 }
 
@@ -1037,4 +1035,24 @@ fn a_line_of_only_common_names_is_searched_widely() {
         "return status\n",
     );
     assert_eq!(search.related.len(), 1);
+}
+
+/// 대신 삼을 커밋을 찾는 시간을 다 쓰면 그 근거만 낮추고, 다른 근거는 그대로 판정함
+#[test]
+fn running_out_of_time_for_the_anchor_lowers_only_that_evidence() {
+    let f = base_repo();
+    let (read, squash) = squashed(&f, &[("a.py", "max_limit = 3\n")], &[]);
+    let repo = Repo::open(&f.path()).unwrap();
+    let head = support::git_in(&f.path(), &["rev-parse", "HEAD"]);
+    let target = repo.resolve_commit(&head).unwrap().unwrap();
+    let mut anchors = Anchors::new(std::time::Duration::ZERO);
+
+    let off = check_code_with(&repo, &target, &cite(&read, "a.py", 1), &mut anchors).unwrap();
+    assert_eq!(off.state, EvidenceState::Same);
+    assert!(off.anchor.is_none() && off.reason.is_none(), "{off:?}");
+
+    let on = cite(&squash, "a.py", 1);
+    let check = check_code_with(&repo, &target, &on, &mut anchors).unwrap();
+    let search = related_to_claim(&repo, &target, CLAIM, &[(&on, &check)]).unwrap();
+    assert_eq!(status(&check, &search, &[], true).0, Status::Confirmed);
 }

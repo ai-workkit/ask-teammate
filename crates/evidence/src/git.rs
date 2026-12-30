@@ -233,6 +233,15 @@ impl Session<'_> {
         &self.repo.git_dir
     }
 
+    /// 마감을 `time` 안으로 좁힌 묶음. 읽을 수 있는 바이트는 지금 남은 만큼
+    pub(crate) fn within(&self, time: Duration) -> Session<'_> {
+        Session {
+            repo: self.repo,
+            deadline: self.deadline.min(Instant::now() + time),
+            left: Cell::new(self.left.get()),
+        }
+    }
+
     /// 전에 읽어 둔 git 출력을 쓸 때도 읽은 것으로 셈
     pub(crate) fn charge(&self, bytes: u64) -> Result<(), Error> {
         self.check_time()?;
