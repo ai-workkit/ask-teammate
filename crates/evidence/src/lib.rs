@@ -1,1 +1,8 @@
-//! 근거의 낡음 판정. 아직 구현하지 않음.
+//! 근거가 지금 코드에서도 맞는지 판정함. 네트워크도 모델도 쓰지 않음.
+
+mod code;
+mod git;
+mod history;
+
+pub use code::{CodeCheck, CodeRef, Unverifiable, check_code};
+pub use git::{CommitId, Error, Repo};

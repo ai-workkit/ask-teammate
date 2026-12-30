@@ -1,0 +1,290 @@
+//! git을 믿지 못할 저장소에서 읽기 전용으로 부름.
+//!
+//! - 셸 없이 인자 배열로 부르고 환경을 비움
+//! - 저장소 설정과 속성으로 다른 프로그램이 뜨는 길을 막음
+//! - 원격에서 객체를 받지 않음
+//! - 출력 크기와 실행 시간에 상한을 둠
+
+use std::fmt;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MAX_OUTPUT: u64 = 32 * 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+pub enum Error {
+    /// 저장소의 맨 위 폴더가 아님
+    NotARepository(PathBuf),
+    /// `origin/HEAD`가 없어 기본 브랜치를 알 수 없음
+    NoDefaultBranch,
+    /// git을 띄우지 못함
+    Spawn(std::io::Error),
+    /// git이 실패함. 표준 오류의 앞부분
+    Git(String),
+    Timeout,
+    OutputTooLarge,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotARepository(p) => write!(f, "git 저장소의 맨 위 폴더가 아님: {}", p.display()),
+            Self::NoDefaultBranch => write!(f, "origin의 기본 브랜치를 알 수 없음"),
+            Self::Spawn(e) => write!(f, "git을 실행하지 못함: {e}"),
+            Self::Git(s) => write!(f, "git 실패: {s}"),
+            Self::Timeout => write!(f, "git이 시간 상한을 넘음"),
+            Self::OutputTooLarge => write!(f, "git 출력이 크기 상한을 넘음"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// 저장소에서 확인한 커밋의 전체 해시. `Repo`만 만듦
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitId(String);
+
+impl CommitId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// 근거에 적힌 커밋으로 받아들이는 모양. 이름, `HEAD~1`, `-`로 시작하는 값은 거절
+pub(crate) fn is_hash(s: &str) -> bool {
+    (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 저장소 안의 파일을 가리키는 상대 경로만 받아들임
+pub(crate) fn is_repo_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 4096
+        && !path.starts_with('-')
+        && !path.contains(['\0', '\n', '\r'])
+        && path
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git"))
+}
+
+pub(crate) struct Output {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub struct Repo {
+    git_dir: PathBuf,
+}
+
+impl Repo {
+    /// 작업 폴더의 맨 위나 bare 저장소를 엶. 위 폴더를 찾아 올라가지 않음
+    pub fn open(dir: &Path) -> Result<Self, Error> {
+        let fail = || Error::NotARepository(dir.to_owned());
+        let dir = dir.canonicalize().map_err(|_| fail())?;
+        let dot_git = dir.join(".git");
+        let git_dir = if dot_git.is_dir() {
+            dot_git
+        } else if dot_git.is_file() {
+            // 연결된 작업 폴더와 submodule
+            let text = std::fs::read_to_string(&dot_git).map_err(|_| fail())?;
+            let target = text.strip_prefix("gitdir:").ok_or_else(fail)?.trim();
+            dir.join(target)
+        } else {
+            dir.clone()
+        };
+        if !git_dir.join("HEAD").is_file() {
+            return Err(fail());
+        }
+        Ok(Self { git_dir })
+    }
+
+    /// 종료 코드를 보지 않고 결과를 돌려줌
+    pub(crate) fn output(&self, args: &[&str]) -> Result<Output, Error> {
+        // PATH의 상대 항목은 버림. 저장소 안의 `git`이 대신 실행되지 않게 함
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(std::env::split_paths(&path).filter(|p| p.is_absolute()))
+            .unwrap_or_default();
+
+        let mut git_dir = std::ffi::OsString::from("--git-dir=");
+        git_dir.push(&self.git_dir);
+
+        let mut cmd = Command::new("git");
+        cmd.env_clear()
+            .env("PATH", path)
+            .env("LC_ALL", "C")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_GRAFT_FILE", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            // 빈 목록이면 어떤 전송 방식도 쓰지 못함. 저장소의 `protocol.*.allow`보다 셈
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .args([
+                "--no-pager",
+                "--no-replace-objects",
+                "--no-lazy-fetch",
+                "--no-optional-locks",
+                "--literal-pathspecs",
+            ]);
+        for setting in [
+            "core.hooksPath=/dev/null",
+            "core.fsmonitor=false",
+            "core.pager=cat",
+            "core.attributesFile=/dev/null",
+            "log.showSignature=false",
+            "gpg.program=false",
+            "diff.renames=true",
+            "diff.renameLimit=0",
+        ] {
+            cmd.args(["-c", setting]);
+        }
+        cmd.arg(git_dir)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(Error::Spawn)?;
+        let stdout = drain(child.stdout.take().expect("piped"), MAX_OUTPUT + 1);
+        let stderr = drain(child.stderr.take().expect("piped"), 4096);
+
+        let deadline = Instant::now() + TIMEOUT;
+        let mut kill = |error: Error| {
+            let _ = child.kill();
+            let _ = child.wait();
+            error
+        };
+        let out = match stdout.recv_timeout(TIMEOUT) {
+            Ok(out) => out,
+            Err(_) => return Err(kill(Error::Timeout)),
+        };
+        if out.len() as u64 > MAX_OUTPUT {
+            return Err(kill(Error::OutputTooLarge));
+        }
+        let status = loop {
+            match child.try_wait().map_err(Error::Spawn)? {
+                Some(status) => break status,
+                None if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::Timeout);
+                }
+            }
+        };
+        Ok(Output {
+            status,
+            stdout: out,
+            stderr: stderr
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap_or_default(),
+        })
+    }
+
+    /// 성공해야 하는 호출
+    pub(crate) fn run(&self, args: &[&str]) -> Result<Vec<u8>, Error> {
+        let out = self.output(args)?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(Error::Git(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            ))
+        }
+    }
+
+    fn verify_commit(&self, rev: &str) -> Result<Option<CommitId>, Error> {
+        let spec = format!("{rev}^{{commit}}");
+        let out = self.output(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ])?;
+        Ok(out
+            .status
+            .success()
+            .then(|| CommitId(String::from_utf8_lossy(&out.stdout).trim().to_owned())))
+    }
+
+    /// 해시 모양의 값을 커밋으로 바꿈. 모양이 다르거나 없으면 `None`
+    pub fn resolve_commit(&self, hash: &str) -> Result<Option<CommitId>, Error> {
+        if !is_hash(hash) {
+            return Ok(None);
+        }
+        let hash = hash.to_ascii_lowercase();
+        // 해시처럼 생긴 브랜치 이름이 먼저 잡힐 수 있어 앞부분을 다시 견줌
+        Ok(self
+            .verify_commit(&hash)?
+            .filter(|c| c.0.starts_with(&hash)))
+    }
+
+    /// 마지막으로 받은 원격 기본 브랜치의 이름과 커밋. 받는 일은 부르는 쪽이 함
+    pub fn default_branch(&self) -> Result<(String, CommitId), Error> {
+        let out = self.output(&["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])?;
+        let full = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let name = full
+            .strip_prefix("refs/remotes/")
+            .filter(|n| out.status.success() && n.starts_with("origin/"))
+            .ok_or(Error::NoDefaultBranch)?;
+        let commit = self.verify_commit(&full)?.ok_or(Error::NoDefaultBranch)?;
+        Ok((name.to_owned(), commit))
+    }
+
+    pub(crate) fn is_ancestor(&self, a: &CommitId, b: &CommitId) -> Result<bool, Error> {
+        let out = self.output(&["merge-base", "--is-ancestor", a.as_str(), b.as_str()])?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(Error::Git(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            )),
+        }
+    }
+
+    /// 커밋의 일반 파일. 링크, 폴더, submodule은 `None`
+    pub(crate) fn file(&self, commit: &str, path: &str) -> Result<Option<Blob>, Error> {
+        let out = self.run(&["ls-tree", "-z", "--full-tree", commit, "--", path])?;
+        for entry in out.split(|b| *b == 0) {
+            let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+                continue;
+            };
+            let meta = String::from_utf8_lossy(&entry[..tab]);
+            let mut meta = meta.split(' ');
+            let (mode, kind, id) = (meta.next(), meta.next(), meta.next());
+            if &entry[tab + 1..] != path.as_bytes()
+                || !matches!(mode, Some("100644" | "100755"))
+                || kind != Some("blob")
+            {
+                continue;
+            }
+            let id = id.unwrap_or_default().to_owned();
+            let content = self.run(&["cat-file", "blob", &id])?;
+            return Ok(Some(Blob { id, content }));
+        }
+        Ok(None)
+    }
+}
+
+pub(crate) struct Blob {
+    pub id: String,
+    pub content: Vec<u8>,
+}
+
+fn drain(pipe: impl Read + Send + 'static, limit: u64) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.take(limit).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    rx
+}
