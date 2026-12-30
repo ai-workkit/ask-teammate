@@ -1,24 +1,34 @@
-//! Claude Code의 세션 기록. 2.1.358의 `-p` 시험 세션에서 본 모양만 읽음
+//! Claude Code의 세션 기록. 2.1.357과 2.1.358에서 본 모양을 읽음.
+//!
+//! 뽑는 내용과 무관한 종류가 새로 생기면 세고 지나감. 누가 한 말인지, 성공 여부,
+//! 경로, 명령을 정하는 자리의 모르는 값과 글을 담은 모르는 줄에서는 멈춤
 
-use crate::record::{Cursor, each_line};
+use crate::record::{Cursor, count_unknown, each_line};
 use crate::{Error, Event, Limits, Record, Tool, What};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 /// 내용을 읽지 않는 줄. 사람과 AI의 말, 도구 호출은 여기에 없음
 const IGNORED_ROWS: &[&str] = &[
+    "ai-title",
     "api-request",
     "api-request-blob",
     "api-request-route",
     "api-request-shape",
+    "artifact-autoreact-ledger",
     "atis-latch",
     "call-started",
     "cost-state",
+    "curious-sprout",
     "data-flow-records",
     "derived-from",
+    "file-history-delta",
+    "file-history-snapshot",
     "last-prompt",
     "mode",
+    "permission-mode",
+    "pr-link",
     "queue-operation",
     "session-owner",
     "system",
@@ -27,6 +37,15 @@ const IGNORED_ROWS: &[&str] = &[
 
 /// 내용을 읽지 않는 덧붙임. `queued_command`는 사람의 말을 담을 수 있어 따로 봄
 const IGNORED_ATTACHMENTS: &[&str] = &[
+    "account_memory_recall",
+    "auto_mode",
+    "auto_mode_rules",
+    "command_permissions",
+    "edited_text_file",
+    "invoked_skills",
+    "memory_location_notice",
+    "silent_turn_reminder",
+    "task_status",
     "agent_listing_delta",
     "budget_usd",
     "compact_file_reference",
@@ -62,6 +81,8 @@ struct Reader {
     /// 실패한 읽기와 고치기는 `None`으로 지움
     events: Vec<Option<Event>>,
     pending: HashMap<String, Pending>,
+    unknown: BTreeMap<String, usize>,
+    skipped: BTreeMap<&'static str, usize>,
 }
 
 /// `root`(`~/.claude/projects`) 안의 기록 파일 하나를 읽음
@@ -71,6 +92,8 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
         session_id: None,
         events: Vec::new(),
         pending: HashMap::new(),
+        unknown: BTreeMap::new(),
+        skipped: BTreeMap::new(),
     };
     let cut_tail = each_line(root, path, limits, |line, row| {
         reader.at.line = line;
@@ -92,6 +115,8 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
         commit: None,
         forked_from: None,
         events: reader.events.into_iter().flatten().collect(),
+        unknown: reader.unknown,
+        skipped: reader.skipped,
         cut_tail,
     })
 }
@@ -103,7 +128,12 @@ impl Reader {
             return Ok(());
         }
         if !matches!(kind, "user" | "assistant" | "attachment") {
-            return Err(self.at.unknown("type", kind));
+            // 글을 담은 줄을 지나치면 말을 놓침
+            if row.get("message").is_some() {
+                return Err(self.at.unknown("type", kind));
+            }
+            count_unknown(&mut self.unknown, "type", kind);
+            return Ok(());
         }
         self.at.version = self.at.str(row, "version")?.to_owned();
         let session = self.at.str(row, "sessionId")?;
@@ -124,11 +154,47 @@ impl Reader {
         }
     }
 
-    fn wrong_source(&self, source: Option<&str>) -> Error {
-        match source {
-            Some(name) => self.at.unknown("promptSource", name),
-            None => self.at.shape("promptSource", "없음"),
+    fn skip(&mut self, why: &'static str) -> Result<(), Error> {
+        *self.skipped.entry(why).or_default() += 1;
+        Ok(())
+    }
+
+    /// 누가 한 말인지 정해 적음. `origin`이 있으면 그것만 보고, 없으면 `source`로 정함
+    fn speak(
+        &mut self,
+        meta: &Event,
+        origin: Option<&Value>,
+        source: Option<&str>,
+        text: &str,
+    ) -> Result<(), Error> {
+        // `/compact` 같은 내장 명령과 그 출력, 중단 표시
+        if text.starts_with("<command-name>") || text.starts_with("<local-command-") {
+            return self.skip("command");
         }
+        if text.starts_with("[Request interrupted") {
+            return self.skip("interrupted");
+        }
+        let text = text.to_owned();
+        let suggested = source == Some("suggestion_accepted");
+        let what = match origin.filter(|o| !o.is_null()) {
+            Some(origin) => match self.at.str(origin, "origin.kind")? {
+                "human" if suggested => What::Suggested(text),
+                "human" => What::Person(text),
+                "peer" => return self.skip("peer"),
+                "task-notification" => return self.skip("task-notification"),
+                "auto-continuation" => return self.skip("auto-continuation"),
+                other => return Err(self.at.unknown("origin.kind", other)),
+            },
+            None => match source {
+                Some("typed" | "queued" | "sdk") => What::Person(text),
+                Some("suggestion_accepted") => What::Suggested(text),
+                Some("system") => return self.skip("system"),
+                Some(other) => return Err(self.at.unknown("promptSource", other)),
+                None => What::Unattributed(text),
+            },
+        };
+        self.push(meta, what);
+        Ok(())
     }
 
     fn push(&mut self, meta: &Event, what: What) -> usize {
@@ -143,7 +209,7 @@ impl Reader {
         let message = self.at.object(row, "message")?;
         for block in self.at.array(message, "message.content")? {
             match self.at.str(block, "message.content.type")? {
-                "thinking" => {}
+                "thinking" | "redacted_thinking" => {}
                 "text" => {
                     let text = self.at.str(block, "message.content.text")?.to_owned();
                     self.push(&meta, What::Ai(text));
@@ -207,30 +273,19 @@ impl Reader {
             return Ok(());
         }
         let source = self.at.opt_str(row, "promptSource")?;
+        let origin = row.get("origin");
         if let Some(text) = content.and_then(Value::as_str) {
-            match source {
-                Some("sdk") => {
-                    self.push(&meta, What::Person(text.to_owned()));
-                }
-                // 작업 알림처럼 프로그램이 넣은 글
-                Some("system") => {}
-                // `/compact` 같은 내장 명령과 그 출력
-                None if text.starts_with("<command-name>")
-                    || text.starts_with("<local-command-") => {}
-                _ => return Err(self.wrong_source(source)),
-            }
-            return Ok(());
+            return self.speak(&meta, origin, source, text);
         }
         for block in self.at.array(message, "message.content")? {
             match self.at.str(block, "message.content.type")? {
                 "tool_result" => self.tool_result(row, block)?,
                 "text" => {
                     let text = self.at.str(block, "message.content.text")?;
-                    if source == Some("sdk") {
-                        self.push(&meta, What::Person(text.to_owned()));
-                    } else if !text.starts_with("[Request interrupted") {
-                        return Err(self.wrong_source(source));
-                    }
+                    self.speak(&meta, origin, source, text)?;
+                }
+                kind @ ("image" | "document") => {
+                    count_unknown(&mut self.unknown, "content.type", kind);
                 }
                 other => return Err(self.at.unknown("message.content.type", other)),
             }
@@ -277,21 +332,41 @@ impl Reader {
         let attachment = self.at.object(row, "attachment")?;
         match self.at.str(attachment, "attachment.type")? {
             // 도구가 도는 중에 끼어든 말
-            "queued_command" => {
-                let mode = self.at.str(attachment, "attachment.commandMode")?;
-                let from_person = attachment.get("origin").is_none_or(Value::is_null);
-                match mode {
-                    "prompt" if from_person => {
-                        let text = self.at.str(attachment, "attachment.prompt")?.to_owned();
-                        self.push(&meta, What::Person(text));
-                    }
-                    "task-notification" => {}
-                    other => return Err(self.at.unknown("attachment.commandMode", other)),
+            "queued_command" => self.queued(attachment, &meta),
+            kind if IGNORED_ATTACHMENTS.contains(&kind) => Ok(()),
+            other => {
+                if attachment.get("message").is_some() || attachment.get("prompt").is_some() {
+                    return Err(self.at.unknown("attachment.type", other));
                 }
+                count_unknown(&mut self.unknown, "attachment.type", other);
                 Ok(())
             }
-            kind if IGNORED_ATTACHMENTS.contains(&kind) => Ok(()),
-            other => Err(self.at.unknown("attachment.type", other)),
         }
+    }
+
+    fn queued(&mut self, attachment: &Value, meta: &Event) -> Result<(), Error> {
+        match self.at.str(attachment, "attachment.commandMode")? {
+            "prompt" => {}
+            "task-notification" => {
+                return self.skip("task-notification");
+            }
+            other => return Err(self.at.unknown("attachment.commandMode", other)),
+        }
+        let origin = attachment.get("origin");
+        // 그림을 붙여 넣으면 글이 블록 목록으로 옴
+        if let Some(text) = attachment.get("prompt").and_then(Value::as_str) {
+            return self.speak(meta, origin, None, text);
+        }
+        for block in self.at.array(attachment, "attachment.prompt")? {
+            match self.at.str(block, "attachment.prompt.type")? {
+                "text" => {
+                    let text = self.at.str(block, "attachment.prompt.text")?;
+                    self.speak(meta, origin, None, text)?;
+                }
+                "image" | "document" => {}
+                other => return Err(self.at.unknown("attachment.prompt.type", other)),
+            }
+        }
+        Ok(())
     }
 }

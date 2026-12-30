@@ -1,6 +1,7 @@
 //! 두 도구의 기록에서 읽어 낸 것과, 믿지 못할 파일을 읽는 공통부
 
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
@@ -22,6 +23,10 @@ pub struct Record {
     /// 이 세션이 갈라져 나온 세션. Codex의 복사 세션은 앞 이력을 담지 않음
     pub forked_from: Option<String>,
     pub events: Vec<Event>,
+    /// 처음 보지만 뽑는 내용과 무관해 지나간 종류와 그 수. 부르는 쪽이 알림
+    pub unknown: BTreeMap<String, usize>,
+    /// 사람의 말이 아니라고 보고 뺀 글의 까닭과 그 수
+    pub skipped: BTreeMap<&'static str, usize>,
     /// 쓰는 중이라 마지막 줄이 잘려 있었음
     pub cut_tail: bool,
 }
@@ -38,6 +43,10 @@ pub struct Event {
 pub enum What {
     /// 사람이 쓴 글
     Person(String),
+    /// 도구가 제안한 글을 사람이 받아들임
+    Suggested(String),
+    /// 누가 썼는지 알 수 없는 글. 사람의 말로 다루지 않음
+    Unattributed(String),
     /// AI가 쓴 글
     Ai(String),
     /// 대화를 압축하며 AI가 만든 요약
@@ -127,6 +136,28 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// 종류 이름처럼 생겼으면 그대로, 아니면 가린 이름. 오류와 개수에 내용이 새지 않게 함
+pub(crate) fn kind_name(name: &str) -> &str {
+    let plain = name.len() <= 40
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if plain {
+        name
+    } else {
+        "(이름이 아닌 값)"
+    }
+}
+
+/// 처음 보는 종류를 셈. 이름 가짓수에 상한을 둠
+pub(crate) fn count_unknown(unknown: &mut BTreeMap<String, usize>, at: &str, name: &str) {
+    let mut key = format!("{at}={}", kind_name(name));
+    if unknown.len() >= 200 && !unknown.contains_key(&key) {
+        key = "(그 밖의 종류)".to_owned();
+    }
+    *unknown.entry(key).or_default() += 1;
+}
+
 /// 모양을 확인하며 값을 꺼냄. 오류에 값을 싣지 않음
 pub(crate) struct Cursor {
     pub tool: Tool,
@@ -155,18 +186,7 @@ impl Cursor {
 
     /// 모르는 종류 이름. 이름처럼 생기지 않았으면 옮기지 않음
     pub fn unknown(&self, at: &'static str, name: &str) -> Error {
-        let plain = name.len() <= 40
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
-        self.shape(
-            at,
-            if plain {
-                name
-            } else {
-                "(이름이 아닌 값)"
-            },
-        )
+        self.shape(at, kind_name(name))
     }
 
     fn wrong(&self, at: &'static str, value: Option<&Value>) -> Error {

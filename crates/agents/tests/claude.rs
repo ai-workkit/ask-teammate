@@ -140,7 +140,7 @@ fn reads_words_paths_and_commands() {
             What::Person("값을 고쳐 줘".into()),
             What::Ai("읽어 볼게요".into()),
             What::Read("/work/repo/a.sh".into()),
-            What::Person("짧게".into()),
+            What::Unattributed("짧게".into()),
             What::Edit("/work/repo/a.sh".into()),
             command("ls nope", Some(2)),
             command("git log", Some(0)),
@@ -197,12 +197,12 @@ fn only_what_happened_is_reported() {
 fn an_unknown_shape_stops_and_says_where_without_the_content() {
     let cases = [
         (
-            json!({"type": "brand-new-row", "text": SECRET}),
+            json!({"type": "new-row", "message": {"role": "user", "content": SECRET}}),
             "type",
-            "brand-new-row",
+            "new-row",
         ),
         (
-            attachment(json!({"type": "new_attachment", "text": SECRET})),
+            attachment(json!({"type": "new_attachment", "prompt": SECRET})),
             "attachment.type",
             "new_attachment",
         ),
@@ -214,20 +214,31 @@ fn an_unknown_shape_stops_and_says_where_without_the_content() {
             "new-mode",
         ),
         (
+            attachment(
+                json!({"type": "queued_command", "commandMode": "prompt", "prompt": SECRET, "origin": {"kind": "robot"}}),
+            ),
+            "origin.kind",
+            "robot",
+        ),
+        (
             ai(json!({"type": "new_block", "text": SECRET})),
             "message.content.type",
             "new_block",
         ),
         (
-            user(json!(SECRET), json!({"promptSource": "typed"})),
+            user(json!(SECRET), json!({"promptSource": "telepathy"})),
             "promptSource",
-            "typed",
+            "telepathy",
         ),
-        (user(json!(SECRET), json!({})), "promptSource", "없음"),
         (
-            user(json!([{"type": "image"}]), json!({})),
+            user(json!(SECRET), json!({"origin": {"kind": "robot"}})),
+            "origin.kind",
+            "robot",
+        ),
+        (
+            user(json!([{"type": "new_block"}]), json!({})),
             "message.content.type",
-            "image",
+            "new_block",
         ),
         (
             ai(json!({"type": "text", "text": {"k": SECRET}})),
@@ -265,6 +276,130 @@ fn an_unknown_shape_stops_and_says_where_without_the_content() {
             other => panic!("{at}: {other:?}"),
         }
     }
+}
+
+#[test]
+fn unrelated_new_kinds_are_counted_not_read() {
+    let mut rows = vec![says("앞 줄")];
+    // 대화형에서 본 종류. 아는 것이라 세지 않음
+    for kind in [
+        "permission-mode",
+        "ai-title",
+        "pr-link",
+        "curious-sprout",
+        "file-history-snapshot",
+        "file-history-delta",
+        "artifact-autoreact-ledger",
+    ] {
+        rows.push(json!({"type": kind, "sessionId": "s-1"}));
+    }
+    for kind in [
+        "task_status",
+        "auto_mode",
+        "auto_mode_rules",
+        "account_memory_recall",
+        "invoked_skills",
+        "edited_text_file",
+        "command_permissions",
+        "memory_location_notice",
+        "silent_turn_reminder",
+    ] {
+        rows.push(attachment(json!({"type": kind})));
+    }
+    rows.push(json!({"type": "tomorrow-row", "x": SECRET}));
+    rows.push(json!({"type": "tomorrow-row"}));
+    rows.push(json!({"type": SECRET}));
+    rows.push(attachment(
+        json!({"type": "tomorrow_attachment", "content": "x"}),
+    ));
+    rows.push(user(
+        json!([{"type": "image", "source": {}}]),
+        json!({"promptSource": "typed"}),
+    ));
+    rows.push(ai(json!({"type": "redacted_thinking", "data": "x"})));
+    let record = read(&rows).unwrap();
+    assert_eq!(whats(&record), [What::Person("앞 줄".into())]);
+    let counted: Vec<(&str, usize)> = record
+        .unknown
+        .iter()
+        .map(|(k, n)| (k.as_str(), *n))
+        .collect();
+    assert_eq!(
+        counted,
+        [
+            ("attachment.type=tomorrow_attachment", 1),
+            ("content.type=image", 1),
+            ("type=(이름이 아닌 값)", 1),
+            ("type=tomorrow-row", 2),
+        ]
+    );
+}
+
+#[test]
+fn only_a_human_origin_is_a_persons_word() {
+    let from = |kind: &str, extra: Value| {
+        let mut r = user(json!(format!("{kind} 글")), extra);
+        r["origin"] = json!({"kind": kind});
+        r
+    };
+    let queued = |mode: &str, origin: Value, text: &str| {
+        attachment(
+            json!({"type": "queued_command", "commandMode": mode, "origin": origin, "prompt": text}),
+        )
+    };
+    let record = read(&[
+        from("human", json!({"promptSource": "typed"})),
+        from("human", json!({"promptSource": "suggestion_accepted"})),
+        from("human", json!({"promptSource": "queued"})),
+        from("human", json!({"promptSource": "system"})),
+        from("peer", json!({"promptSource": "typed"})),
+        from("task-notification", json!({"promptSource": "system"})),
+        from("auto-continuation", json!({})),
+        user(json!("typed"), json!({"promptSource": "typed"})),
+        user(json!("sdk"), json!({"promptSource": "sdk"})),
+        user(json!("system"), json!({"promptSource": "system"})),
+        user(json!("이름 없는 글"), json!({})),
+        user(
+            json!([{"type": "text", "text": "[Request interrupted by user]"}]),
+            json!({}),
+        ),
+        user(
+            json!([{"type": "text", "text": "다른 에이전트"}]),
+            json!({"origin": {"kind": "peer"}}),
+        ),
+        queued("prompt", json!({"kind": "human"}), "끼어든 사람"),
+        queued("prompt", json!({"kind": "peer"}), "끼어든 에이전트"),
+        queued(
+            "task-notification",
+            json!({"kind": "task-notification"}),
+            "알림",
+        ),
+        queued("prompt", Value::Null, "끼어든 누군가"),
+        attachment(
+            json!({"type": "queued_command", "commandMode": "prompt", "origin": {"kind": "human"},
+                          "prompt": [{"type": "text", "text": "그림과 함께"}, {"type": "image"}]}),
+        ),
+    ])
+    .unwrap();
+    assert_eq!(
+        whats(&record),
+        [
+            What::Person("human 글".into()),
+            What::Suggested("human 글".into()),
+            What::Person("human 글".into()),
+            What::Person("human 글".into()),
+            What::Person("typed".into()),
+            What::Person("sdk".into()),
+            What::Unattributed("이름 없는 글".into()),
+            What::Person("끼어든 사람".into()),
+            What::Unattributed("끼어든 누군가".into()),
+            What::Person("그림과 함께".into()),
+        ]
+    );
+    assert_eq!(record.skipped.get("peer"), Some(&3));
+    assert_eq!(record.skipped.get("task-notification"), Some(&2));
+    assert_eq!(record.skipped.get("auto-continuation"), Some(&1));
+    assert_eq!(record.skipped.get("system"), Some(&1));
 }
 
 #[test]
