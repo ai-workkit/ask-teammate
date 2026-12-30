@@ -1,0 +1,275 @@
+//! 두 도구의 기록에서 읽어 낸 것과, 믿지 못할 파일을 읽는 공통부
+
+use serde_json::Value;
+use std::fmt;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    ClaudeCode,
+    Codex,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    pub tool: Tool,
+    pub tool_version: String,
+    pub session_id: String,
+    /// 세션을 시작한 커밋. Claude Code 기록에는 없음
+    pub commit: Option<String>,
+    /// 이 세션이 갈라져 나온 세션. Codex의 복사 세션은 앞 이력을 담지 않음
+    pub forked_from: Option<String>,
+    pub events: Vec<Event>,
+    /// 쓰는 중이라 마지막 줄이 잘려 있었음
+    pub cut_tail: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    pub at: String,
+    pub cwd: Option<String>,
+    pub branch: Option<String>,
+    pub what: What,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum What {
+    /// 사람이 쓴 글
+    Person(String),
+    /// AI가 쓴 글
+    Ai(String),
+    /// 대화를 압축하며 AI가 만든 요약
+    Summary(String),
+    /// 도구가 읽은 경로
+    Read(String),
+    /// 도구가 고친 경로
+    Edit(String),
+    /// 돌린 명령. 종료 코드를 알 수 없으면 `None`
+    Command {
+        command: String,
+        exit_code: Option<i32>,
+    },
+}
+
+/// 파일 하나를 읽는 상한(시작값)
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub line_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            line_bytes: 8 * 1024 * 1024,
+            total_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    /// 링크를 푼 경로가 기록 폴더 밖임
+    Outside,
+    NotAFile,
+    Io(std::io::ErrorKind),
+    LineTooLong {
+        line: usize,
+    },
+    TooLarge,
+    /// JSON이 아니거나 너무 깊음
+    Broken {
+        line: usize,
+        column: usize,
+    },
+    /// 모르는 모양. `at`은 자리, `found`는 종류 이름만 담음
+    Shape {
+        tool: Tool,
+        version: String,
+        line: usize,
+        at: &'static str,
+        found: String,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Outside => write!(f, "기록 폴더 밖을 가리킴"),
+            Self::NotAFile => write!(f, "일반 파일이 아님"),
+            Self::Io(kind) => write!(f, "기록을 읽지 못함: {kind}"),
+            Self::LineTooLong { line } => write!(f, "{line}번째 줄이 상한보다 긺"),
+            Self::TooLarge => write!(f, "기록이 상한보다 큼"),
+            Self::Broken { line, column } => {
+                write!(f, "{line}번째 줄 {column}칸에서 JSON을 읽지 못함")
+            }
+            Self::Shape {
+                tool,
+                version,
+                line,
+                at,
+                found,
+            } => {
+                let tool = match tool {
+                    Tool::ClaudeCode => "Claude Code",
+                    Tool::Codex => "Codex",
+                };
+                write!(
+                    f,
+                    "모르는 기록 모양: {tool} {version}, {line}번째 줄, {at} = {found}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// 모양을 확인하며 값을 꺼냄. 오류에 값을 싣지 않음
+pub(crate) struct Cursor {
+    pub tool: Tool,
+    pub version: String,
+    pub line: usize,
+}
+
+impl Cursor {
+    pub fn new(tool: Tool) -> Self {
+        Self {
+            tool,
+            version: "판 모름".to_owned(),
+            line: 0,
+        }
+    }
+
+    pub fn shape(&self, at: &'static str, found: impl Into<String>) -> Error {
+        Error::Shape {
+            tool: self.tool,
+            version: self.version.clone(),
+            line: self.line,
+            at,
+            found: found.into(),
+        }
+    }
+
+    /// 모르는 종류 이름. 이름처럼 생기지 않았으면 옮기지 않음
+    pub fn unknown(&self, at: &'static str, name: &str) -> Error {
+        let plain = name.len() <= 40
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        self.shape(
+            at,
+            if plain {
+                name
+            } else {
+                "(이름이 아닌 값)"
+            },
+        )
+    }
+
+    fn wrong(&self, at: &'static str, value: Option<&Value>) -> Error {
+        let found = match value {
+            None => "없음",
+            Some(Value::Null) => "null",
+            Some(Value::Bool(_)) => "참거짓",
+            Some(Value::Number(_)) => "수",
+            Some(Value::String(_)) => "글",
+            Some(Value::Array(_)) => "목록",
+            Some(Value::Object(_)) => "묶음",
+        };
+        self.shape(at, found)
+    }
+
+    /// `at`의 마지막 조각이 `v`에서 꺼낼 이름
+    fn get<'a>(&self, v: &'a Value, at: &'static str) -> Option<&'a Value> {
+        v.get(at.rsplit('.').next().unwrap_or(at))
+    }
+
+    pub fn str<'a>(&self, v: &'a Value, at: &'static str) -> Result<&'a str, Error> {
+        let got = self.get(v, at);
+        got.and_then(Value::as_str)
+            .ok_or_else(|| self.wrong(at, got))
+    }
+
+    /// 없거나 null이면 `None`
+    pub fn opt_str<'a>(&self, v: &'a Value, at: &'static str) -> Result<Option<&'a str>, Error> {
+        match self.get(v, at) {
+            None | Some(Value::Null) => Ok(None),
+            got => self.str(v, at).map(Some).map_err(|_| self.wrong(at, got)),
+        }
+    }
+
+    pub fn flag(&self, v: &Value, at: &'static str) -> Result<bool, Error> {
+        match self.get(v, at) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            got => Err(self.wrong(at, got)),
+        }
+    }
+
+    pub fn array<'a>(&self, v: &'a Value, at: &'static str) -> Result<&'a [Value], Error> {
+        let got = self.get(v, at);
+        got.and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .ok_or_else(|| self.wrong(at, got))
+    }
+
+    pub fn object<'a>(&self, v: &'a Value, at: &'static str) -> Result<&'a Value, Error> {
+        let got = self.get(v, at);
+        got.filter(|g| g.is_object())
+            .ok_or_else(|| self.wrong(at, got))
+    }
+}
+
+/// `root` 안의 일반 파일을 줄마다 넘김. 마지막 줄이 잘렸으면 `true`
+pub(crate) fn each_line(
+    root: &Path,
+    path: &Path,
+    limits: Limits,
+    mut row: impl FnMut(usize, Value) -> Result<(), Error>,
+) -> Result<bool, Error> {
+    let io = |e: std::io::Error| Error::Io(e.kind());
+    let root = root.canonicalize().map_err(io)?;
+    let path = path.canonicalize().map_err(io)?;
+    if !path.starts_with(&root) {
+        return Err(Error::Outside);
+    }
+    // FIFO를 열면 멈추므로 열기 전에 봄
+    if !path.metadata().map_err(io)?.is_file() {
+        return Err(Error::NotAFile);
+    }
+    let mut reader = BufReader::new(File::open(&path).map_err(io)?);
+    let mut buf = Vec::new();
+    let mut total = 0;
+    for line in 1.. {
+        buf.clear();
+        let n = (&mut reader)
+            .take(limits.line_bytes + 1)
+            .read_until(b'\n', &mut buf)
+            .map_err(io)? as u64;
+        if n == 0 {
+            break;
+        }
+        if n > limits.line_bytes {
+            return Err(Error::LineTooLong { line });
+        }
+        total += n;
+        if total > limits.total_bytes {
+            return Err(Error::TooLarge);
+        }
+        match serde_json::from_slice(&buf) {
+            Ok(value) => row(line, value)?,
+            // 줄바꿈이 없는 마지막 줄은 아직 쓰는 중
+            Err(_) if buf.last() != Some(&b'\n') => return Ok(true),
+            Err(e) => {
+                return Err(Error::Broken {
+                    line,
+                    column: e.column(),
+                });
+            }
+        }
+    }
+    Ok(false)
+}
