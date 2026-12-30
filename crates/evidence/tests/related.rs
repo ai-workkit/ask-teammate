@@ -378,7 +378,8 @@ fn nothing_to_search_for_cannot_confirm() {
 #[test]
 fn a_line_without_a_name_cannot_confirm_even_if_the_claim_has_one() {
     let (f, mut r) = setup();
-    f.write("src/n.ts", "function n() {\n  return 3;\n}\n");
+    // 감싼 함수의 이름은 찾을 수 있음. 근거 줄에 이름이 없는 것만으로 낮아야 함
+    f.write("src/n.ts", "function retryCount() {\n  return 3;\n}\n");
     r.commit = f.commit("함수");
     r.path = "src/n.ts".into();
     r.lines = [2, 2];
@@ -802,24 +803,53 @@ fn a_korean_word_attached_to_others_in_prose_is_passed_over() {
     }
 }
 
-/// 아주 긴 한글 낱말과 많은 이름이 만나도 낱말 길이에 비례해 끝남
+/// 아주 긴 한글 낱말과 많은 이름이 만나도 입력 크기에 비례해 끝남.
+///
+/// 낱말 길이와 이름 수를 함께 8배로 늘림. 비례하면 8배, 둘을 곱한 만큼 걸리면 64배.
+/// 바쁜 컴퓨터에서 흔들리지 않게 작은 것과 큰 것을 번갈아 재 가장 짧은 값으로 판단함
 #[test]
 fn a_very_long_korean_word_and_many_names_end_soon() {
-    // 조사로 끝나지 않는 두 글자 이름 900개와, 그 첫 글자만 이어진 긴 낱말
-    let names: Vec<String> = (0..900)
-        .map(|i| {
-            let second = char::from_u32('똠' as u32 + i).unwrap();
-            format!("갂{second}")
-        })
-        .collect();
-    let long = format!("{}{}", "갂".repeat(1_000_000), names[899]);
+    // 조사로 끝나지 않는 두 글자 이름들과, 그 첫 글자만 이어진 긴 낱말
+    let sized = |scale: u32| {
+        let names: Vec<String> = (0..112 * scale)
+            .map(|i| {
+                let second = char::from_u32('똠' as u32 + i).unwrap();
+                format!("갂{second}")
+            })
+            .collect();
+        let long = "갂".repeat(125_000 * scale as usize);
+        let line = format!("{long}{}\n", names.last().unwrap());
+        let f = Fixture::new();
+        f.write("a.py", "max_limit = 3\n");
+        f.write("b.py", "\n");
+        let r = cite(&f.commit("처음"), "a.py", 1);
+        f.write("b.py", &line);
+        f.commit("바꿈");
+        (f, r, names.join(" "))
+    };
+    let time = |(f, r, claim): &(Fixture, CodeRef, String)| {
+        let started = std::time::Instant::now();
+        let (_, got) = judge(&f.path(), r, claim);
+        let took = started.elapsed();
+        assert_eq!(got.related.len(), 1, "{got:?}");
+        assert!(got.complete, "{got:?}");
+        took
+    };
+    let (small, large) = (sized(1), sized(8));
+    let (mut fast, mut slow) = (std::time::Duration::MAX, std::time::Duration::MAX);
     let started = std::time::Instant::now();
-    let got = after_change(&names.join(" "), "b.py", &format!("{long}\n"));
-    let took = started.elapsed();
-    println!("긴 낱말과 이름 900개: {took:?}");
-    assert_eq!(got.related.len(), 1, "{got:?}");
-    assert!(got.complete, "{got:?}");
-    assert!(took.as_secs() < 4, "{took:?}");
+    for round in 1..=10 {
+        fast = fast.min(time(&small));
+        slow = slow.min(time(&large));
+        if round >= 3 && slow < fast * 16 {
+            println!("긴 낱말과 이름: {fast:?}에서 {slow:?}");
+            return;
+        }
+        if round >= 3 && started.elapsed() > std::time::Duration::from_secs(30) {
+            break;
+        }
+    }
+    panic!("크기를 8배로 했을 때 {fast:?}에서 {slow:?}로 늘어남");
 }
 
 /// 같은 이름이 아주 많은 긴 줄도 줄 길이에 비례해 끝남
@@ -1055,4 +1085,206 @@ fn running_out_of_time_for_the_anchor_lowers_only_that_evidence() {
     let check = check_code_with(&repo, &target, &on, &mut anchors).unwrap();
     let search = related_to_claim(&repo, &target, CLAIM, &[(&on, &check)]).unwrap();
     assert_eq!(status(&check, &search, &[], true).0, Status::Confirmed);
+}
+
+// 아래는 규칙 하나를 빼면 「확인됨」이 되거나 맞는 근거를 잃는 입력. 시험마다 그 규칙만 결과를 가름
+
+/// 관련 변경을 모두 읽은 뒤의 상태
+fn status_after_reading(check: &CodeCheck, search: &Search) -> Status {
+    status(check, search, &commits(search), true).0
+}
+
+#[test]
+fn a_line_that_is_now_in_two_places_is_only_a_record() {
+    let f = Fixture::new();
+    f.write("a.ts", "goHome(LIMIT);\n");
+    let r = cite(&f.commit("처음"), "a.ts", 1);
+    f.write("a.ts", "x();\ngoHome(LIMIT);\ny();\ngoHome(LIMIT);\n");
+    f.commit("한 번 더");
+    let (check, search) = judge(&f.path(), &r, CLAIM);
+    assert_eq!(check.state, EvidenceState::Ambiguous);
+    assert!(search.complete, "{search:?}");
+    assert_eq!(status_after_reading(&check, &search), Status::RecordOnly);
+}
+
+#[test]
+fn a_removed_line_is_a_related_change() {
+    let (got, search) = changed_elsewhere(
+        &[
+            ("a.ts", "goHome(LIMIT);\n"),
+            ("b.ts", "a();\nset({LIMIT});\nb();\n"),
+        ],
+        ("a.ts", 1),
+        "b.ts",
+        "a();\nb();\n",
+    );
+    assert_eq!(search.related.len(), 1, "{search:?}");
+    assert_eq!(got, Status::RecordOnly);
+}
+
+/// 근거 줄의 이름을 뽑지 못할 만큼 길면, 다른 곳의 상수가 바뀌어도 알 수 없음
+#[test]
+fn cited_lines_too_long_to_search_cannot_confirm() {
+    let f = Fixture::new();
+    let long: String = (0..100)
+        .map(|i| format!("goHome{i}(LIMIT{i}); // {}\n", "x".repeat(400)))
+        .collect();
+    f.write("a.ts", &long);
+    f.write("b.ts", "const LIMIT7 = 3;\n");
+    let r = CodeRef {
+        lines: [1, 100],
+        ..cite(&f.commit("처음"), "a.ts", 1)
+    };
+    f.write("b.ts", "const LIMIT7 = 9;\n");
+    f.commit("바꿈");
+    let (check, search) = judge(&f.path(), &r, CLAIM);
+    assert_eq!(check.state, EvidenceState::Same);
+    assert!(!search.complete, "{search:?}");
+    assert_eq!(status_after_reading(&check, &search), Status::RecordOnly);
+}
+
+/// 파일을 옮긴 뒤 새 경로의 파일만 바뀌고, 바뀐 줄에 찾는 이름이 없는 경우
+#[test]
+fn a_change_at_the_new_path_of_a_moved_file_is_related() {
+    let pads = "pad1();\npad2();\npad3();\npad4();\n";
+    let f = Fixture::new();
+    f.write("src/a.ts", &format!("goHome(LIMIT);\n{pads}pad5();\n"));
+    let r = cite(&f.commit("처음"), "src/a.ts", 1);
+    f.git(&["mv", "src/a.ts", "src/b.ts"]);
+    let moved = f.commit("옮김");
+    f.write(
+        "src/b.ts",
+        &format!("goHome(LIMIT);\n{pads}return override(9);\n"),
+    );
+    let changed = f.commit("바꿈");
+    let (check, search) = judge(&f.path(), &r, CLAIM);
+    assert!(commits(&search).contains(&changed.as_str()), "{search:?}");
+    // 옮긴 커밋만 읽은 것으로는 모자람
+    assert_eq!(
+        status(&check, &search, &[&moved], true).0,
+        Status::RecordOnly
+    );
+}
+
+/// 문장의 글에만 있는 낱말이 문서에 홀로 서 있음
+#[test]
+fn a_korean_word_of_the_claim_that_stands_alone_in_prose_is_related() {
+    let got = after_change("재시도는 3번이에요.", "b.md", "재시도: 9\n");
+    assert_eq!(got.related.len(), 1, "{got:?}");
+}
+
+/// 내용은 그대로 두고 이름만 바꾼 파일도 지운 줄과 더한 줄로 봄
+#[test]
+fn a_file_that_was_only_renamed_is_searched_by_its_lines() {
+    let constant = format!("const LIMIT = 3;\n{}", "pad();\n".repeat(20));
+    let f = Fixture::new();
+    f.write("a.ts", "goHome(LIMIT);\n");
+    f.write("old.ts", &constant);
+    let r = cite(&f.commit("처음"), "a.ts", 1);
+    f.git(&["mv", "old.ts", "new.ts"]);
+    let renamed = f.commit("이름만 바꿈");
+    let (check, search) = judge(&f.path(), &r, CLAIM);
+    assert_eq!(commits(&search), [renamed.as_str()]);
+    assert_eq!(status(&check, &search, &[], true).0, Status::RecordOnly);
+}
+
+/// `/* … */` 뒤에 코드가 이어진 줄은 주석 줄이 아니라, 붙은 한글 이름도 찾음
+#[test]
+fn a_korean_name_after_a_closed_comment_is_searched_as_code() {
+    let (_, search) = changed_elsewhere(
+        &[
+            ("a.ts", "goHome(최대횟수, LIMIT);\n"),
+            ("b.ts", "/* 설정 */ const v = {최대횟수값: 3};\n"),
+        ],
+        ("a.ts", 1),
+        "b.ts",
+        "/* 설정 */ const v = {최대횟수값: 9};\n",
+    );
+    assert_eq!(search.related.len(), 1, "{search:?}");
+}
+
+/// 근거 줄을 감싼 키의 이름이 너무 짧아 찾을 수 없으면, 그 키에 값을 더해도 알 수 없음
+#[test]
+fn an_enclosing_key_without_a_searchable_name_cannot_confirm() {
+    let f = Fixture::new();
+    f.write("a.yml", "ab:\n  - goHome\n");
+    let r = cite(&f.commit("처음"), "a.yml", 2);
+    f.write("u.py", "cfg[\"ab\"].append(9)\n");
+    f.commit("더함");
+    let (check, search) = judge(&f.path(), &r, CLAIM);
+    assert!(!search.complete, "{search:?}");
+    assert_eq!(status_after_reading(&check, &search), Status::RecordOnly);
+}
+
+/// 엇갈린 병합으로 갈라진 자리가 여럿이면 대신 삼을 커밋을 정하지 않음
+#[test]
+fn a_history_with_two_fork_points_has_no_anchor() {
+    let f = Fixture::new();
+    f.write("a.ts", "goHome(LIMIT);\n");
+    f.write("u.ts", "const LIMIT = 3;\n");
+    f.commit("처음");
+    f.git(&["switch", "-q", "-c", "feat"]);
+    f.write("f1", "1");
+    let on_feat = f.commit("f1");
+    f.git(&["switch", "-q", "main"]);
+    f.write("m1", "1");
+    let on_main = f.commit("m1");
+    f.git(&["merge", "-q", "--no-edit", "--no-ff", &on_feat]);
+    f.git(&["switch", "-q", "feat"]);
+    f.git(&["merge", "-q", "--no-edit", "--no-ff", &on_main]);
+    f.write("f2", "1");
+    let read = f.commit("f2");
+    f.git(&["switch", "-q", "main"]);
+    f.write("m2", "1");
+    f.commit("m2");
+    let (check, search) = judge(&f.path(), &cite(&read, "a.ts", 1), CLAIM);
+    assert!(check.anchor.is_none(), "{:?}", check.anchor);
+    assert_eq!(status_after_reading(&check, &search), Status::RecordOnly);
+}
+
+/// 지웠다가 다시 넣은 파일을 그 뒤에 옮겨도 따라감
+#[test]
+fn a_file_removed_added_again_and_moved_is_still_followed() {
+    let f = Fixture::new();
+    f.write("a.ts", "goHome(LIMIT);\n");
+    let r = cite(&f.commit("처음"), "a.ts", 1);
+    f.remove("a.ts");
+    f.commit("지움");
+    f.write("a.ts", "goHome(LIMIT);\n");
+    f.commit("다시 넣음");
+    f.git(&["mv", "a.ts", "n.ts"]);
+    f.commit("옮김");
+    let (check, _) = judge(&f.path(), &r, CLAIM);
+    assert_eq!(check.state, EvidenceState::Same);
+    assert_eq!(check.moved_to.expect("옮긴 곳").path, "n.ts");
+}
+
+/// 갈라진 자리에 같은 줄이 두 곳이면, 지금 남은 것이 근거의 줄인지 알 수 없어 대신 삼지 않음
+#[test]
+fn a_fork_point_with_the_line_twice_has_no_anchor() {
+    let one = "top();\ngoHome(LIMIT);\nmid();\nend();\n";
+    let two = "top();\ngoHome(LIMIT);\nmid();\ngoHome(LIMIT);\nend();\n";
+    // 가지에서 뒤의 것과 앞의 것 가운데 어느 쪽을 남겨도 같음
+    for (kept, line) in [(one, 2), ("top();\nmid();\ngoHome(LIMIT);\nend();\n", 3)] {
+        let f = Fixture::new();
+        f.write("a.ts", one);
+        f.commit("처음");
+        f.git(&["switch", "-q", "-c", "side"]);
+        f.write("a.ts", two);
+        let side = f.commit("두 곳");
+        f.git(&["switch", "-q", "main"]);
+        f.write("z", "2");
+        f.commit("z");
+        f.git(&["merge", "-q", "--no-commit", "--no-ff", &side]);
+        f.write("a.ts", one);
+        f.commit("한 곳만 남긴 병합");
+        f.git(&["switch", "-q", "-c", "feat", &side]);
+        f.write("a.ts", kept);
+        let read = f.commit("가지에서 하나를 지움");
+        f.git(&["switch", "-q", "main"]);
+        let (check, search) = judge(&f.path(), &cite(&read, "a.ts", line), CLAIM);
+        assert_eq!(check.state, EvidenceState::Same, "{line}");
+        assert!(check.anchor.is_none(), "{line} {:?}", check.anchor);
+        assert_eq!(status_after_reading(&check, &search), Status::RecordOnly);
+    }
 }
