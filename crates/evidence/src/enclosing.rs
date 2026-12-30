@@ -292,8 +292,11 @@ pub(crate) fn enclosing(
         {
             continue;
         }
-        // `) -> u32 {`, `} else {`, 따로 둔 `{`는 같은 깊이의 윗줄에서 시작한 것
-        if matches!(rest.first(), Some(b')' | b']' | b'}' | b'{')) {
+        // `) -> u32 {`, `} else {`, 따로 둔 `{`, 러스트의 `where`는 같은 깊이의 윗줄에서 시작한 것
+        let clause = rest
+            .strip_prefix(b"where")
+            .is_some_and(|r| r.first().is_none_or(u8::is_ascii_whitespace));
+        if clause || matches!(rest.first(), Some(b')' | b']' | b'}' | b'{')) {
             level = depth + 1;
             continue;
         }
@@ -362,6 +365,14 @@ mod tests {
                 "Handle",
             ),
             ("def delay(n):\n    # 설명\n    x", "delay"),
+            (
+                "pub fn drain<T>(value: T) -> u32\nwhere\n    T: Into<u32>,\n{\n    x",
+                "drain",
+            ),
+            (
+                "pub fn drain<T>(value: T) -> u32\nwhere T: Into<u32> {\n    x",
+                "drain",
+            ),
             (
                 "export async function load() {\n  try {\n  } catch {\n    x",
                 "load",
