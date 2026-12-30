@@ -104,6 +104,28 @@ pub(crate) struct Output {
     stderr: Vec<u8>,
 }
 
+/// 연결된 작업 폴더가 함께 쓰는 git dir. `git_dir`은 링크를 푼 경로
+fn common_dir(git_dir: &Path) -> PathBuf {
+    std::fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .and_then(|c| git_dir.join(c.trim()).canonicalize().ok())
+        .unwrap_or_else(|| git_dir.to_owned())
+}
+
+/// `.git` 폴더나 `gitdir:`을 적은 `.git` 파일이 가리키는 곳
+fn linked_git_dir(dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    if dot_git.is_dir() {
+        return dot_git.canonicalize().ok();
+    }
+    if !dot_git.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let target = text.strip_prefix("gitdir:")?.trim();
+    dir.join(target).canonicalize().ok()
+}
+
 /// 저장소에 딸린 폴더. 여기 있거나 여기를 거쳐 가는 `git`은 실행하지 않음
 fn repo_roots(dir: &Path, git_dir: &Path) -> Vec<PathBuf> {
     let mut roots = vec![dir.to_owned()];
@@ -111,10 +133,7 @@ fn repo_roots(dir: &Path, git_dir: &Path) -> Vec<PathBuf> {
         return roots;
     };
     // 연결된 작업 폴더의 git dir에는 공용 git dir을 가리키는 `commondir`이 있음
-    let common = std::fs::read_to_string(git_dir.join("commondir"))
-        .ok()
-        .and_then(|c| git_dir.join(c.trim()).canonicalize().ok())
-        .unwrap_or_else(|| git_dir.clone());
+    let common = common_dir(&git_dir);
     // `.git` 위의 폴더는 원래 작업 폴더(submodule이면 바깥 저장소)
     roots.extend(
         common
@@ -204,6 +223,50 @@ impl Repo {
             roots,
             limits: Limits::default(),
         })
+    }
+
+    /// 그 폴더가 이 저장소의 작업 폴더 안인지. 연결된 작업 폴더도 같은 저장소임. 위로 올라가다
+    /// 처음 만나는 `.git`으로 정해 안에 든 다른 저장소와 submodule은 아님. 없어진 폴더는 아님
+    pub fn owns(&self, dir: &Path) -> bool {
+        let Ok(dir) = dir.canonicalize() else {
+            return false;
+        };
+        let Ok(mine) = self.git_dir.canonicalize() else {
+            return false;
+        };
+        dir.is_absolute()
+            && dir.is_dir()
+            && dir
+                .ancestors()
+                .find(|a| a.join(".git").symlink_metadata().is_ok())
+                .and_then(linked_git_dir)
+                .is_some_and(|theirs| common_dir(&theirs) == common_dir(&mine))
+    }
+
+    /// 이 저장소의 작업 폴더들. 원래 작업 폴더와 git이 적어 둔 연결된 작업 폴더
+    pub fn work_dirs(&self) -> Vec<PathBuf> {
+        let Ok(git_dir) = self.git_dir.canonicalize() else {
+            return Vec::new();
+        };
+        let common = common_dir(&git_dir);
+        let linked = std::fs::read_dir(common.join("worktrees"))
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path().join("gitdir")).ok())
+            .filter_map(|text| Path::new(text.trim()).parent().map(Path::to_owned));
+        let mut dirs: Vec<PathBuf> = common
+            .parent()
+            .filter(|_| common.file_name() == Some(OsStr::new(".git")))
+            .map(Path::to_owned)
+            .into_iter()
+            .chain(linked)
+            .chain(self.roots.first().cloned())
+            .filter_map(|d| d.canonicalize().ok())
+            .filter(|d| self.owns(d))
+            .collect();
+        dirs.sort();
+        dirs.dedup();
+        dirs
     }
 
     /// `path`에서 실행 파일을 찾음. 저장소 안의 것은 git을 찾을 때와 같은 규칙으로 버림

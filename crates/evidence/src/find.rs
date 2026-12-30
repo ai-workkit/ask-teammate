@@ -112,7 +112,7 @@ const SECRET_EXTENSIONS: [&str; 20] = [
 pub type Mask<'a> = &'a dyn Fn(&str) -> String;
 
 /// 개인 키가 든 글. PEM과 PGP의 머리말
-fn has_private_key(text: &[u8]) -> bool {
+pub fn has_private_key(text: &[u8]) -> bool {
     [&b"PRIVATE KEY-----"[..], b"PRIVATE KEY BLOCK-----"]
         .iter()
         .any(|header| text.windows(header.len()).any(|w| w == *header))
@@ -485,6 +485,42 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn a_folder_belongs_to_the_repository_by_the_first_git_above_it() {
+        let top = tempfile::tempdir().unwrap();
+        let repo_dir = top.path().join("repo");
+        let tree = top.path().join("tree");
+        let other = repo_dir.join("vendor/other");
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&repo_dir, &["init", "-q"]);
+        git(&repo_dir, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        git(
+            &repo_dir,
+            &["worktree", "add", "-q", tree.to_str().unwrap()],
+        );
+        git(&other, &["init", "-q"]);
+        for opened in [&repo_dir, &tree] {
+            let repo = Repo::open(opened).unwrap();
+            assert!(repo.owns(&repo_dir) && repo.owns(&repo_dir.join("src")) && repo.owns(&tree));
+            assert!(!repo.owns(&other), "안에 든 다른 저장소");
+            assert!(!repo.owns(top.path()) && !repo.owns(&repo_dir.join("gone")));
+            assert!(!repo.owns(std::path::Path::new("src")) || opened == &repo_dir);
+            let dirs = repo.work_dirs();
+            assert_eq!(dirs.len(), 2, "{dirs:?}");
+        }
     }
 
     /// 비밀 파일로 빠져야 하는 경로

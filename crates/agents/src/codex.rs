@@ -129,19 +129,72 @@ struct Reader {
 
 /// `root`(`~/.codex/sessions`) 안의 기록 파일 하나를 읽음
 pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
-    let mut reader = Reader {
-        at: Cursor::new(Tool::Codex),
-        session: None,
-        events: Vec::new(),
-        answered: false,
-        unknown: BTreeMap::new(),
-        skipped: BTreeMap::new(),
-        turns: Vec::new(),
-        spoke: false,
-        held: 0,
+    read_cut(root, path, limits, None)
+}
+
+/// 뒤의 파일이 이어 받은 자리까지만 읽음. 그 뒤는 되감아 버린 말일 수 있음.
+/// 자리를 알 수 없으면 아무것도 읽지 않고 오류를 냄
+pub fn read_before(
+    root: &Path,
+    path: &Path,
+    limits: Limits,
+    base: &HistoryBase,
+) -> Result<Record, Error> {
+    read_cut(root, path, limits, Some(base))
+}
+
+/// 첫 줄에서 아는, 내용을 읽기 전의 것
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Head {
+    pub session_id: String,
+    /// 세션을 시작한 작업 폴더
+    pub cwd: String,
+    pub history_base: Option<HistoryBase>,
+}
+
+/// 파일의 첫 줄만 읽음
+pub fn head(root: &Path, path: &Path, limits: Limits) -> Result<Head, Error> {
+    let mut found = None;
+    let first = each_line(root, path, limits, u64::MAX, |_, row| {
+        let mut reader = Reader::new();
+        reader.row(&row)?;
+        found = reader.session.map(|s| Head {
+            session_id: s.id,
+            cwd: s.cwd,
+            history_base: s.history_base,
+        });
+        // 첫 줄에서 그침
+        Err(Error::TooLarge)
+    });
+    match (found, first) {
+        (Some(head), _) => Ok(head),
+        (None, Err(e)) if e != Error::TooLarge => Err(e),
+        _ => Err(Cursor::new(Tool::Codex).shape("session_meta", "없음")),
+    }
+}
+
+fn read_cut(
+    root: &Path,
+    path: &Path,
+    limits: Limits,
+    cut: Option<&HistoryBase>,
+) -> Result<Record, Error> {
+    let until_ordinal = cut.and_then(|c| c.end_ordinal_exclusive);
+    let until_byte = match cut {
+        Some(c) => c
+            .end_byte_offset
+            .unwrap_or(if until_ordinal.is_some() { u64::MAX } else { 0 }),
+        None => u64::MAX,
     };
-    let cut_tail = each_line(root, path, limits, |line, row| {
+    let mut reader = Reader::new();
+    let cut_tail = each_line(root, path, limits, until_byte, |line, row| {
         reader.at.line = line;
+        // 자리를 모르는 줄은 앞의 것인지 알 수 없어 뺌
+        if until_ordinal
+            .is_some_and(|end| line > 1 && row["ordinal"].as_u64().is_none_or(|n| n >= end))
+        {
+            return Ok(());
+        }
         reader.row(&row)?;
         if reader.held > limits.result_bytes {
             return Err(Error::ResultTooLarge);
@@ -151,7 +204,7 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
     let Some(session) = reader.session else {
         return Err(reader.at.shape("session_meta", "없음"));
     };
-    if reader.answered && !reader.spoke && !cut_tail {
+    if reader.answered && !reader.spoke && !cut_tail && cut.is_none() {
         return Err(reader.at.shape("item_completed", "AI의 글 없음"));
     }
     Ok(Record {
@@ -171,6 +224,20 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
 }
 
 impl Reader {
+    fn new() -> Self {
+        Reader {
+            at: Cursor::new(Tool::Codex),
+            session: None,
+            events: Vec::new(),
+            answered: false,
+            unknown: BTreeMap::new(),
+            skipped: BTreeMap::new(),
+            turns: Vec::new(),
+            spoke: false,
+            held: 0,
+        }
+    }
+
     fn row(&mut self, row: &Value) -> Result<(), Error> {
         let kind = self.at.str(row, "type")?;
         if self.session.is_none() {
