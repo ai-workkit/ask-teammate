@@ -69,13 +69,14 @@ git -C ../shop fetch origin && askt verify --repo ../shop --fetched list.json
 git -C ../shop fetch origin && askt ask --local --repo ../shop --fetched "결제 재시도는 몇 번까지야?"
 ```
 
-시험용으로 지어낸 저장소에서 돌린 출력
+출력의 모양. 지어낸 저장소와 지어낸 AI 답으로 냄
 
 ```console
 이 저장소에서만 찾음. 기록은 보지 않음
 
-  서버 timeout은 conf.yml에 30s(30초)로 설정되어 있습니다.
-    근거 줄은 있음, 문장이 맞는지는 확인하지 않음 [1]
+  서버 timeout은 conf.yml에 30s(30초)로 설정되어 있습니다. [1]
+
+  번호는 근거 줄을 가리킴. 문장이 맞는지는 확인하지 않음
 
  [1] conf.yml:1-3
       | server:
@@ -84,10 +85,13 @@ git -C ../shop fetch origin && askt ask --local --repo ../shop --fetched "결제
 
 origin/main dd3ea033c71d 기준
 AI가 쓴 답이며 사람이 확인하지 않음
-비용 $0.0083 (상한 $0.20), 4.2초
+비용 $0.0083 (상한 $0.20), 5.5초
 ```
 
 `--records`를 주면 저장소로 답하지 못하거나 까닭을 물을 때, 이 저장소에서 한 내 Claude Code와 Codex 대화도 찾음. 사람과 AI의 글을 가린 뒤 조각만 AI에게 보냄. 기록에서 온 문장은 언제 한 말인지 적고 「확인 못 함」으로 냄. 읽는 범위와 한계는 [기술 설계](docs/05-기술-설계.md#내-기록-잇기--records)에 있음
+
+- 근거 조각은 문장마다 낱말과 수가 맞는 줄 둘레 3줄만 보임. 맞는 줄이 없으면 다 보임. `--full`은 늘 다 보이고 커밋 본문도 보임
+- `--fetched`가 없으면 지금도 맞는지는 확인 못 함이라고 답 아래에 한 번 적음
 
 | 종료 코드 | 뜻 |
 |---|---|
