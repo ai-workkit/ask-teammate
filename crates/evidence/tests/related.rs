@@ -3,8 +3,8 @@
 mod support;
 
 use askt_evidence::{
-    Caveat, CodeCheck, CodeRef, Repo, Search, Support, check_code, claim_status, names_in,
-    related_to_claim,
+    Anchors, Caveat, CodeCheck, CodeRef, Repo, Search, Support, check_code, check_code_with,
+    claim_status, names_in, related_to_claim,
 };
 use askt_proto::{EvidenceState, Status};
 use std::collections::HashSet;
@@ -291,16 +291,14 @@ fn an_oversized_claim_or_too_many_names_cannot_confirm() {
     }
 }
 
-/// 합쳐 넣기(squash) 뒤에도 가지의 커밋이 남아 있는 경우. 줄은 같아도 기본 브랜치의 커밋이 아님
+/// 기본 브랜치와 이어지지 않은 커밋. 줄은 같아도 대신 삼을 커밋이 없음
 #[test]
 fn a_commit_outside_the_default_branch_cannot_confirm() {
     let (f, _) = setup();
-    f.git(&["switch", "-q", "-c", "feat"]);
-    f.write("note", "x\n");
+    f.git(&["switch", "-q", "--orphan", "feat"]);
+    f.write(FILE, "export const MAX_RETRY = 3;\n");
     let on_branch = f.commit("가지의 커밋");
     f.git(&["switch", "-q", "main"]);
-    f.git(&["merge", "-q", "--squash", "feat"]);
-    f.commit("squash");
     let r = CodeRef {
         commit: on_branch,
         path: FILE.into(),
@@ -309,6 +307,7 @@ fn a_commit_outside_the_default_branch_cannot_confirm() {
     };
     let (check, search) = judge(&f.path(), &r, CLAIM);
     assert_eq!(check.state, EvidenceState::Same);
+    assert!(check.anchor.is_none());
     assert!(!search.complete);
     let read: Vec<&str> = commits(&search);
     let (got, caveats) = status(&check, &search, &read, true);
@@ -563,4 +562,497 @@ fn a_use_with_a_dollar_sign_in_the_middle_is_found() {
     );
     assert_eq!(search.related.len(), 1);
     assert_eq!(got, Status::RecordOnly);
+}
+
+/// 근거(`limit = 3`) 뒤에 `path`를 `after`로 바꿨을 때 `claim`의 탐색
+fn after_change(claim: &str, path: &str, after: &str) -> Search {
+    let f = Fixture::new();
+    f.write("a.py", "max_limit = 3\n");
+    f.write(path, "\n");
+    let r = CodeRef {
+        commit: f.commit("처음"),
+        path: "a.py".into(),
+        lines: [1, 1],
+        text: None,
+    };
+    f.write(path, after);
+    f.commit("바꿈");
+    judge(&f.path(), &r, claim).1
+}
+
+#[test]
+fn a_korean_word_of_the_claim_in_prose_is_not_related() {
+    let claim = "재시도 값은 설정에서 정해요.";
+    for (path, after) in [
+        ("doc.md", "이 설정의 값은 아래에서 정함\n"),
+        ("b.py", "# 설정 값은 여기서 읽음\n"),
+        ("c.ts", "// 설정 파일이 없음\n"),
+    ] {
+        let got = after_change(claim, path, after);
+        assert!(got.complete && got.related.is_empty(), "{after} {got:?}");
+    }
+}
+
+/// 백틱 없이 문장에만 적은 한글 식별자도 코드에 홀로 선 곳은 찾음
+#[test]
+fn a_korean_identifier_only_in_the_claim_is_still_found() {
+    let claim = "최대횟수는 3이에요.";
+    for after in [
+        "최대횟수 = 9\n",
+        "return 최대횟수\n",
+        "run(최대횟수)\n",
+        "x = config.최대횟수 + 1\n",
+        "{\"최대횟수\": 9}\n",
+        "echo \"$최대횟수\"\n",
+        "최대횟수: 9\n",
+        "def 최대횟수():\n",
+    ] {
+        let got = after_change(claim, "b.py", after);
+        assert_eq!(got.related.len(), 1, "{after}");
+    }
+}
+
+/// 백틱 안에 적었거나 근거 줄에도 있는 한글 낱말은 글월 속에서도 찾음
+#[test]
+fn a_quoted_or_cited_korean_word_is_searched_in_prose_too() {
+    let got = after_change("`설정`에서 정해요.", "doc.md", "이 설정 파일을 바꿈\n");
+    assert_eq!(got.related.len(), 1);
+
+    let (_, got) = changed_elsewhere(
+        &[("a.py", "limit = load('설정')\n"), ("doc.md", "\n")],
+        ("a.py", 1),
+        "doc.md",
+        "이 설정 파일을 바꿈\n",
+    );
+    assert_eq!(got.related.len(), 1);
+}
+
+/// 근거 줄에는 흔한 이름뿐이고 감싼 함수를 부르는 곳만 바뀜
+#[test]
+fn a_change_to_the_callers_of_the_enclosing_function_is_related() {
+    for (file, source, line, caller) in [
+        (
+            "a.rs",
+            "pub fn retry_delay() -> Duration {\n    Duration::from_secs(3)\n}\n",
+            2,
+            "sleep(retry_delay());\n",
+        ),
+        (
+            "a.rs",
+            "impl Backoff {\n    pub fn new() -> Duration {\n        Duration::from_secs(3)\n    }\n}\n",
+            3,
+            "sleep(Backoff::new());\n",
+        ),
+        (
+            "a.go",
+            "func (c *Client) retryDelay() time.Duration {\n\tif c.fast {\n\t\treturn 3 * time.Second\n\t}\n\treturn 0\n}\n",
+            3,
+            "time.Sleep(c.retryDelay())\n",
+        ),
+        (
+            "a.py",
+            "def retry_delay(\n    attempt,\n):\n    return timedelta(seconds=3)\n",
+            4,
+            "sleep(retry_delay(1))\n",
+        ),
+        (
+            "a.ts",
+            "export const retryDelay = () => {\n  return Duration.ofSeconds(3);\n};\n",
+            2,
+            "sleep(retryDelay());\n",
+        ),
+    ] {
+        let doubled = caller
+            .replace(");", ") * 2);")
+            .replace("1))\n", "1) * 2)\n");
+        let doubled = if doubled == caller {
+            format!("for _ in range(2):\n    {caller}")
+        } else {
+            doubled
+        };
+        let (got, search) = changed_elsewhere(
+            &[(file, source), ("use", caller)],
+            (file, line),
+            "use",
+            &doubled,
+        );
+        assert_eq!(search.related.len(), 1, "{source}");
+        assert_eq!(got, Status::RecordOnly, "{source}");
+    }
+}
+
+#[test]
+fn an_enclosing_function_without_a_searchable_name_cannot_confirm() {
+    let (got, search) = changed_elsewhere(
+        &[
+            ("a.py", "def ok():\n    return timedelta(seconds=3)\n"),
+            ("use", "wait(1)\n"),
+        ],
+        ("a.py", 2),
+        "use",
+        "wait(2)\n",
+    );
+    assert!(!search.complete);
+    assert_ne!(got, Status::Confirmed);
+}
+
+/// 감싼 함수 이름에 한글과 ASCII가 섞여도 부르는 곳을 찾음
+#[test]
+fn a_mixed_script_function_name_is_searched_by_its_words() {
+    let (got, search) = changed_elsewhere(
+        &[
+            (
+                "a.py",
+                "def 대기delay():\n    return timedelta(seconds=3)\n",
+            ),
+            ("use", "sleep(대기delay())\n"),
+        ],
+        ("a.py", 2),
+        "use",
+        "sleep(대기delay() * 2)\n",
+    );
+    assert_eq!(search.related.len(), 1, "{search:?}");
+    assert_eq!(got, Status::RecordOnly);
+}
+
+/// 감싼 함수 하나라도 이름으로 찾을 수 없으면 바깥 이름을 찾아도 다 살핀 것이 아님
+#[test]
+fn one_unsearchable_enclosing_function_is_enough_to_stay_unfinished() {
+    for (source, line) in [
+        (
+            "def retry_all():\n    def ok():\n        return timedelta(seconds=3)\n    return ok\n",
+            3,
+        ),
+        (
+            "class Client:\n    def ok(self):\n        return timedelta(seconds=3)\n",
+            3,
+        ),
+    ] {
+        let (got, search) = changed_elsewhere(
+            &[("a.py", source), ("use", "wait(1)\n")],
+            ("a.py", line),
+            "use",
+            "wait(2)\n",
+        );
+        assert!(!search.complete, "{source} {search:?}");
+        assert_ne!(got, Status::Confirmed, "{source}");
+    }
+}
+
+/// 감싼 줄을 살피는 일이 입력 크기의 제곱이 되지 않고, 너무 깊으면 다 못 한 것으로 봄
+#[test]
+fn the_worst_shape_around_a_cited_line_ends_soon() {
+    let head = format!("impl<{}", "a,".repeat(2000));
+    let mut source = String::new();
+    for depth in 0..900 {
+        source.push_str(&format!("{}{head}\n", " ".repeat(depth)));
+    }
+    source.push_str(&format!("{}retry(LIMIT);\n", " ".repeat(900)));
+    let f = Fixture::new();
+    f.write("a.rs", &source);
+    let r = CodeRef {
+        commit: f.commit("처음"),
+        path: "a.rs".into(),
+        lines: [901, 901],
+        text: None,
+    };
+    let started = std::time::Instant::now();
+    let (check, search) = judge(&f.path(), &r, CLAIM);
+    let took = started.elapsed();
+    println!("감싼 900겹: {took:?}");
+    assert_eq!(check.state, EvidenceState::Same);
+    assert!(!search.complete);
+    assert!(took.as_secs() < 5, "{took:?}");
+}
+
+/// 코드에서는 조사나 다른 낱말이 붙은 꼴도 관련 변경
+#[test]
+fn a_korean_word_attached_to_others_in_code_is_related() {
+    for claim in ["최대횟수는 3이에요.", "`최대횟수`는 3이에요."] {
+        for (path, after) in [
+            ("b.py", "최대횟수계산 = 9\n"),
+            ("b.py", "새최대횟수 = 9\n"),
+            ("b.py", "print(\"최대횟수를 올림\")\n"),
+            ("b.py", "이름 최대횟수 값\n"),
+            ("c.ts", "throw new Error('최대횟수 넘음');\n"),
+            ("b.ts", "const x = 1; // 최대횟수를 올림\n"),
+            ("최대횟수설정.py", "x = 1\n"),
+        ] {
+            let got = after_change(claim, path, after);
+            assert_eq!(got.related.len(), 1, "{claim} {path} {after}");
+        }
+    }
+}
+
+/// 문서와 주석의 글월에서는 붙은 꼴을 넘김
+#[test]
+fn a_korean_word_attached_to_others_in_prose_is_passed_over() {
+    for (path, after) in [
+        ("doc.md", "최대횟수를 올림\n"),
+        ("b.py", "# 최대횟수를 올림\n"),
+        ("b.ts", "// 최대횟수를 올림\n"),
+        ("b.ts", " * 최대횟수를 올림\n"),
+        ("b.sql", "-- 최대횟수를 올림\n"),
+    ] {
+        let got = after_change("최대횟수는 3이에요.", path, after);
+        assert!(
+            got.complete && got.related.is_empty(),
+            "{path} {after} {got:?}"
+        );
+    }
+}
+
+/// 아주 긴 한글 낱말과 많은 이름이 만나도 낱말 길이에 비례해 끝남
+#[test]
+fn a_very_long_korean_word_and_many_names_end_soon() {
+    // 조사로 끝나지 않는 두 글자 이름 900개와, 그 첫 글자만 이어진 긴 낱말
+    let names: Vec<String> = (0..900)
+        .map(|i| {
+            let second = char::from_u32('똠' as u32 + i).unwrap();
+            format!("갂{second}")
+        })
+        .collect();
+    let long = format!("{}{}", "갂".repeat(1_000_000), names[899]);
+    let started = std::time::Instant::now();
+    let got = after_change(&names.join(" "), "b.py", &format!("{long}\n"));
+    let took = started.elapsed();
+    println!("긴 낱말과 이름 900개: {took:?}");
+    assert_eq!(got.related.len(), 1, "{got:?}");
+    assert!(got.complete, "{got:?}");
+    assert!(took.as_secs() < 4, "{took:?}");
+}
+
+/// 같은 이름이 아주 많은 긴 줄도 줄 길이에 비례해 끝남
+#[test]
+fn a_very_long_line_of_one_name_repeated_ends_soon() {
+    for unit in ["name,", "x name; "] {
+        let line = unit.repeat(20_000);
+        let started = std::time::Instant::now();
+        let (got, search) = changed_elsewhere(
+            &[("a.py", "send_payload(name)\n"), ("b.py", "\n")],
+            ("a.py", 1),
+            "b.py",
+            &format!("{line}\n"),
+        );
+        let took = started.elapsed();
+        println!("같은 이름이 많은 긴 줄 {unit:?}: {took:?}");
+        assert_eq!(search.related.len(), 1, "{unit}");
+        assert_eq!(got, Status::RecordOnly, "{unit}");
+        assert!(took.as_secs() < 4, "{unit} {took:?}");
+    }
+}
+
+/// 가지에서 `files`를 커밋하고, `review`로 고친 뒤 main에 squash함.
+/// 돌려주는 것은 가지의 첫 커밋(세션이 읽은 것)과 squash 커밋
+fn squashed(f: &Fixture, files: &[(&str, &str)], review: &[(&str, &str)]) -> (String, String) {
+    f.git(&["switch", "-q", "-c", "feat"]);
+    for (p, c) in files {
+        f.write(p, c);
+    }
+    let read = f.commit("가지의 커밋");
+    for (p, c) in review {
+        f.write(p, c);
+    }
+    f.commit("리뷰 반영");
+    f.git(&["switch", "-q", "main"]);
+    f.git(&["merge", "-q", "--squash", "feat"]);
+    (read, f.commit("squash"))
+}
+
+fn cite(commit: &str, path: &str, line: u32) -> CodeRef {
+    CodeRef {
+        commit: commit.into(),
+        path: path.into(),
+        lines: [line, line],
+        text: None,
+    }
+}
+
+fn base_repo() -> Fixture {
+    let f = Fixture::new();
+    f.write("README", "x\n");
+    f.commit("처음");
+    f
+}
+
+/// 리뷰에서 고친 값은 근거 커밋과의 차이를 읽어야 함
+#[test]
+fn a_value_fixed_in_review_is_not_confirmed_until_the_difference_is_read() {
+    for (cited, before, after) in [
+        ("limit = BASE * 2\n", "BASE = 3\n", "BASE = 9\n"),
+        ("send_payload(status)\n", "status = 3\n", "status = 9\n"),
+    ] {
+        // 정의가 같은 파일에 있을 때와 다른 파일에 있을 때
+        for same_file in [true, false] {
+            let f = base_repo();
+            type Files = Vec<(&'static str, String)>;
+            let (first, fixed): (Files, Files) = if same_file {
+                (
+                    vec![("a.py", format!("{cited}{before}"))],
+                    vec![("a.py", format!("{cited}{after}"))],
+                )
+            } else {
+                (
+                    vec![("a.py", cited.into()), ("b.py", before.into())],
+                    vec![("b.py", after.into())],
+                )
+            };
+            fn borrow<'a>(v: &'a [(&'static str, String)]) -> Vec<(&'a str, &'a str)> {
+                v.iter().map(|(p, c)| (*p, c.as_str())).collect()
+            }
+            let (read, merged) = squashed(&f, &borrow(&first), &borrow(&fixed));
+            let r = cite(&read, "a.py", 1);
+            let (check, search) = judge(&f.path(), &r, CLAIM);
+            let difference = format!("{read}..{merged}");
+            assert_eq!(
+                commits(&search),
+                [difference.as_str()],
+                "{cited}{same_file}"
+            );
+            assert!(search.complete);
+            assert_eq!(
+                status(&check, &search, &[], true),
+                (Status::RecordOnly, vec![Caveat::Unread(1)])
+            );
+            // squash 커밋을 읽은 것은 차이를 읽은 것이 아님
+            assert_eq!(
+                status(&check, &search, &[&merged, &read], true).0,
+                Status::RecordOnly
+            );
+            assert_eq!(
+                status(&check, &search, &[&difference], true),
+                (Status::Confirmed, vec![])
+            );
+        }
+    }
+}
+
+#[test]
+fn a_squash_without_a_change_is_confirmed_and_later_commits_are_still_searched() {
+    let f = base_repo();
+    let (read, _) = squashed(&f, &[("a.py", "max_limit = 3\n")], &[]);
+    let r = cite(&read, "a.py", 1);
+    let (check, search) = judge(&f.path(), &r, CLAIM);
+    assert!(search.complete && search.related.is_empty(), "{search:?}");
+    assert_eq!(status(&check, &search, &[], true).0, Status::Confirmed);
+
+    f.write("b.py", "run(max_limit + 1)\n");
+    let later = f.commit("늘림");
+    let (check, search) = judge(&f.path(), &r, CLAIM);
+    assert_eq!(commits(&search), [later.as_str()]);
+    assert_eq!(status(&check, &search, &[], true).0, Status::RecordOnly);
+}
+
+/// 넣은 커밋 뒤에 파일 이름이 바뀌어도 찾음
+#[test]
+fn the_commit_that_put_the_line_is_found_through_a_rename() {
+    let f = base_repo();
+    let (read, merged) = squashed(&f, &[("a.py", "max_limit = 3\n")], &[]);
+    f.git(&["mv", "a.py", "c.py"]);
+    f.commit("이름 바꿈");
+    let (check, _) = judge(&f.path(), &cite(&read, "a.py", 1), CLAIM);
+    assert_eq!(check.anchor.expect("anchor").merged, merged);
+}
+
+#[test]
+fn a_line_that_cannot_be_told_apart_stays_low() {
+    // 지금 두 곳
+    let f = base_repo();
+    let (read, _) = squashed(&f, &[("a.py", "max_limit = 3\n")], &[]);
+    f.write("a.py", "max_limit = 3\nother = 1\nmax_limit = 3\n");
+    f.commit("한 번 더");
+    // 먼저 것을 지워 한 곳이 됐지만 남은 것이 어느 것인지 알 수 없음
+    let after_removal = |f: &Fixture| {
+        f.write("a.py", "other = 1\nmax_limit = 3\n");
+        f.commit("앞의 것을 지움");
+    };
+    for step in [false, true] {
+        if step {
+            after_removal(&f);
+        }
+        let (check, search) = judge(&f.path(), &cite(&read, "a.py", 1), CLAIM);
+        assert!(check.anchor.is_none(), "{step}");
+        assert_ne!(status(&check, &search, &[], true).0, Status::Confirmed);
+    }
+}
+
+/// 근거 줄이 가지를 따기 전부터 있으면 갈라진 자리를 기준으로, 가지의 변경은 차이로 봄
+#[test]
+fn an_old_line_read_on_an_unmerged_branch_is_compared_from_the_fork() {
+    let f = base_repo();
+    f.write("a.py", "limit = BASE * 2\n");
+    f.write("b.py", "BASE = 3\n");
+    let fork = f.commit("원래 있던 줄");
+    f.git(&["switch", "-q", "-c", "feat"]);
+    f.write("b.py", "BASE = 9\n");
+    let read = f.commit("가지에서만 9");
+    f.git(&["switch", "-q", "main"]);
+    let (check, search) = judge(&f.path(), &cite(&read, "a.py", 1), CLAIM);
+    assert_eq!(check.anchor.as_ref().expect("anchor").merged, fork);
+    assert_eq!(commits(&search), [format!("{read}..{fork}")]);
+    assert_eq!(status(&check, &search, &[], true).0, Status::RecordOnly);
+}
+
+/// 근거 줄에 다른 이름이 함께 있어도 흔한 이름은 어디에서 바뀌든 걸림.
+/// 정의처럼 생긴 줄만 고르면 여기의 모양들이 읽지 않고 「확인됨」이 됨
+#[test]
+fn a_common_name_beside_a_specific_one_is_matched_wherever_it_changes() {
+    for (name, before) in [
+        ("status", "options.set(\"status\", 3);"),
+        ("status", "return status + 3"),
+        ("status", "print(x.status, 3)"),
+        ("size", "  fun size() = 3"),
+        ("size", "  int size() { return 3; }"),
+        ("size", "  get size() { return 3 }"),
+        ("status", "  status TEXT DEFAULT 3"),
+        ("status", "INSERT INTO t (id, status) VALUES (1, 3);"),
+        ("status", "reply({ status, code3 });"),
+        ("size", "parser.add_argument(\"--size\", default=3)"),
+        ("size", "    Cfg::builder().size(3).finish()"),
+        ("size", "app --size 3"),
+        ("url", "app.set(\"url\", \"http://a3\");"),
+        ("count", "  count++;  // 3"),
+    ] {
+        let cited = format!("send_payload({name})\n");
+        let (got, search) = changed_elsewhere(
+            &[("a.py", &cited), ("b.txt", &format!("{before}\n"))],
+            ("a.py", 1),
+            "b.txt",
+            &format!("{}\n", before.replace('3', "9").replace("++", "--")),
+        );
+        assert_eq!(search.related.len(), 1, "{before}");
+        assert_eq!(got, Status::RecordOnly, "{before}");
+    }
+}
+
+/// 흔한 이름뿐인 줄은 쓰는 곳도 걸림
+#[test]
+fn a_line_of_only_common_names_is_searched_widely() {
+    let (_, search) = changed_elsewhere(
+        &[("a.py", "log(status)\n"), ("b.py", "\n")],
+        ("a.py", 1),
+        "b.py",
+        "return status\n",
+    );
+    assert_eq!(search.related.len(), 1);
+}
+
+/// 대신 삼을 커밋을 찾는 시간을 다 쓰면 그 근거만 낮추고, 다른 근거는 그대로 판정함
+#[test]
+fn running_out_of_time_for_the_anchor_lowers_only_that_evidence() {
+    let f = base_repo();
+    let (read, squash) = squashed(&f, &[("a.py", "max_limit = 3\n")], &[]);
+    let repo = Repo::open(&f.path()).unwrap();
+    let head = support::git_in(&f.path(), &["rev-parse", "HEAD"]);
+    let target = repo.resolve_commit(&head).unwrap().unwrap();
+    let mut anchors = Anchors::new(std::time::Duration::ZERO);
+
+    let off = check_code_with(&repo, &target, &cite(&read, "a.py", 1), &mut anchors).unwrap();
+    assert_eq!(off.state, EvidenceState::Same);
+    assert!(off.anchor.is_none() && off.reason.is_none(), "{off:?}");
+
+    let on = cite(&squash, "a.py", 1);
+    let check = check_code_with(&repo, &target, &on, &mut anchors).unwrap();
+    let search = related_to_claim(&repo, &target, CLAIM, &[(&on, &check)]).unwrap();
+    assert_eq!(status(&check, &search, &[], true).0, Status::Confirmed);
 }
