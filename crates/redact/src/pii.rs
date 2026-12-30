@@ -1,4 +1,4 @@
-//! 모양이 정해진 개인 정보: 전자우편, 전화번호(`docs/06`의 범위)
+//! 모양이 정해진 개인 정보: 전자우편, 전화번호(`docs/06`의 범위), 주민등록번호, 외국인등록번호
 
 use std::sync::LazyLock;
 
@@ -44,6 +44,14 @@ static DATE_OR_IP: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
+/// 주민등록번호, 외국인등록번호: 생년월일 여섯 자리와 1~8로 시작하는 일곱 자리.
+/// 뒤를 별표로 가린 것도 생년월일이 남음. 길이가 정해져 있음
+static RESIDENT: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r"(?P<birth>[0-9]{{6}})(?P<cut> ?{DASH} ?)?[1-8](?:[0-9]{{6}}|[*●]{{6}})"
+    ))
+});
+
 pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
     for found in EMAIL.captures_iter(text) {
         let (Some(all), Some(local), Some(domain)) =
@@ -55,6 +63,13 @@ pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
             spans.push((all.range(), Some("email")));
         }
     }
+    scan(text, &RESIDENT, |start, end| {
+        let stands = resident(text, start, end);
+        if stands {
+            spans.push((start..end, Some("resident-id")));
+        }
+        stands
+    });
     // 국제 표기가 끝난 자리. 차례로 담겨 있음
     let mut abroad = Vec::new();
     for found in ABROAD.find_iter(text) {
@@ -66,7 +81,7 @@ pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
         }
     }
     let mut last = None;
-    phones(text, &FIXED, |start, end| {
+    scan(text, &FIXED, |start, end| {
         let listed = last == Some(start.wrapping_sub(1))
             || abroad.binary_search(&start.wrapping_sub(1)).is_ok();
         let stands = stands_alone(text, start, end, listed);
@@ -76,6 +91,50 @@ pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
         }
         stands
     });
+}
+
+/// 날짜가 맞고, 다른 수의 일부가 아님. 검증 번호는 2020년 10월 뒤의 발급분에 맞지 않아 보지 않음
+fn resident(text: &str, start: usize, end: usize) -> bool {
+    let number = &text[start..end];
+    let two = |at: usize| number[at..at + 2].parse::<u8>().unwrap_or_default();
+    let last = match two(2) {
+        2 => 29,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return false,
+    };
+    if !(1..=last).contains(&two(4)) {
+        return false;
+    }
+    let before = text[..start].chars().next_back();
+    let mut after = text[end..].chars();
+    let next = after.next();
+    // 붙임표 없이 적은 것은 낱말, 수, 소수의 일부가 아닐 때만
+    let plain = number.bytes().all(|b| b.is_ascii_digit());
+    if plain {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let decimal = before == Some('.')
+            && text[..start - 1].ends_with(|c: char| c.is_ascii_digit())
+            || next == Some('.') && after.next().is_some_and(|c| c.is_ascii_digit());
+        if before.is_some_and(word) || next.is_some_and(word) || decimal {
+            return false;
+        }
+        // 2017~2033년의 13자리 밀리초 시각. 번호라고 적혀 있으면 가림
+        return !matches!(&number[..2], "15" | "16" | "17" | "18" | "19") || labelled(text, start);
+    }
+    !before.is_some_and(|c| c.is_ascii_digit()) && !next.is_some_and(|c| c.is_ascii_digit())
+}
+
+/// 바로 앞에 주민등록번호나 외국인등록번호라고 적음
+fn labelled(text: &str, at: usize) -> bool {
+    let mut from = at.saturating_sub(40);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    let head = text[from..at].to_ascii_lowercase();
+    ["주민", "외국인등록", "외국인 등록", "rrn"]
+        .iter()
+        .any(|word| head.contains(word))
 }
 
 /// 국제 번호는 숫자가 9개 이상. 점으로만 끊은 것은 소수와 가리려고 점이 셋 이상
@@ -102,7 +161,7 @@ fn glued_before(text: &str, start: usize) -> bool {
 
 /// 맞는 자리를 차례로 봄. 받지 않은 자리는 통째로 넘기지 않고 바로 뒤에서 다시 찾음.
 /// 번호의 길이에 끝이 있어 글 길이에 비례함
-fn phones(text: &str, pattern: &Regex, mut take: impl FnMut(usize, usize) -> bool) {
+fn scan(text: &str, pattern: &Regex, mut take: impl FnMut(usize, usize) -> bool) {
     let mut from = 0;
     while let Some(found) = pattern.find_at(text, from) {
         from = if take(found.start(), found.end()) {
