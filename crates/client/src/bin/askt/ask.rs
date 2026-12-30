@@ -494,7 +494,7 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
                     s.lines[1]
                 );
                 for line in found.shown().lines() {
-                    let _ = writeln!(out, "      | {}", clean(line));
+                    let _ = writeln!(out, "      | {}", clean(line.trim_end_matches('\r')));
                 }
             }
             Found::Commit(m) => {
