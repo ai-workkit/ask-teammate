@@ -4,6 +4,7 @@
 //! 다른지 알리며 멈춤. 오류에는 대화 내용을 싣지 않음
 
 pub mod claude;
+pub mod codex;
 mod record;
 
 pub use record::{Error, Event, Limits, Record, Tool, What};
