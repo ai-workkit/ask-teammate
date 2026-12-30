@@ -408,11 +408,6 @@ fn an_unknown_shape_stops_and_says_where_without_the_content() {
             "new-row",
         ),
         (
-            attachment(json!({"type": "new_attachment", "prompt": SECRET})),
-            "attachment.type",
-            "new_attachment",
-        ),
-        (
             attachment(
                 json!({"type": "queued_command", "commandMode": "new-mode", "prompt": SECRET}),
             ),
@@ -466,16 +461,6 @@ fn an_unknown_shape_stops_and_says_where_without_the_content() {
             json!({"type": "new-row", "command": SECRET}),
             "type",
             "new-row",
-        ),
-        (
-            attachment(json!({"type": "new_attachment", "content": SECRET})),
-            "attachment.type",
-            "new_attachment",
-        ),
-        (
-            attachment(json!({"type": "new_attachment", "role": "user"})),
-            "attachment.type",
-            "new_attachment",
         ),
     ];
     for (bad, at, found) in cases {
@@ -705,4 +690,134 @@ fn what_is_taken_out_is_bounded() {
 #[test]
 fn a_file_of_a_gigabyte_is_allowed() {
     assert_eq!(Limits::default().total_bytes, 1 << 30);
+}
+
+fn human(content: Value) -> Value {
+    user(
+        content,
+        json!({"promptSource": "typed", "origin": {"kind": "human"}}),
+    )
+}
+
+fn person(t: &str) -> What {
+    What::Person(t.into())
+}
+
+#[test]
+fn what_a_tool_attached_is_not_the_persons_word() {
+    let record = read(&[
+        human(json!([
+            {"type": "text", "text": "<ide_selection>The user selected:\npassword=1</ide_selection>"},
+            {"type": "text", "text": "<ide_opened_file>열었음</ide_opened_file>고쳐 줘"},
+        ])),
+        human(json!("앞 <terminal name=\"a\">출력</terminal> 뒤")),
+        human(json!("<browser>쪽</browser><browser_instruction>지시</browser_instruction>")),
+        human(json!("<ide_selection>닫히지 않음")),
+        human(json!("<bash-stdout>out</bash-stdout><bash-stderr></bash-stderr>")),
+        user(json!("<local-command-stdout>out</local-command-stdout>"), json!({})),
+        user(json!("<local-command-caveat>주의</local-command-caveat>"), json!({})),
+        user(json!("<bash-input>ls -a</bash-input>"), json!({})),
+    ])
+    .unwrap();
+    assert_eq!(
+        whats(&record),
+        [
+            person("고쳐 줘"),
+            person("앞"),
+            person("뒤"),
+            command("ls -a", Outcome::Unknown),
+        ]
+    );
+    assert_eq!(record.skipped.get("attached"), Some(&6));
+    assert_eq!(record.skipped.get("command-output"), Some(&4));
+}
+
+#[test]
+fn pasted_text_is_kept_apart_from_what_the_person_typed() {
+    let record = read(&[
+        human(json!(
+            "이거 봐\n<pasted_content id=\"a1\">\n남의 글 </pasted_content id=\"zz\"> 계속\n</pasted_content id=\"a1\">\n어때?"
+        )),
+        human(json!("<pasted_content>id 없음</pasted_content>")),
+        human(json!("내 말 <pasted_content id=\"b\">닫히지 않은 글")),
+        user(
+            json!("<pasted_content id=\"c\">x</pasted_content id=\"c\">"),
+            json!({"origin": {"kind": "peer"}}),
+        ),
+    ])
+    .unwrap();
+    assert_eq!(
+        whats(&record),
+        [
+            person("이거 봐"),
+            What::Pasted("남의 글 </pasted_content id=\"zz\"> 계속".into()),
+            person("어때?"),
+            What::Pasted("id 없음".into()),
+            person("내 말"),
+            What::Pasted("닫히지 않은 글".into()),
+        ]
+    );
+}
+
+#[test]
+fn old_and_new_attachments_do_not_stop() {
+    let mut rows = vec![says("q")];
+    for kind in ["agent-name", "data-flow-incomplete"] {
+        rows.push(json!({"type": kind, "sessionId": "s-1"}));
+    }
+    for (kind, field) in [
+        ("file", "content"),
+        ("task_reminder", "content"),
+        ("nested_memory", "content"),
+        ("hook_cancelled", "command"),
+        ("batching_reminder_sent", "x"),
+        ("bash_output_audience_note", "x"),
+        ("session_cron_carry", "x"),
+    ] {
+        rows.push(attachment(json!({"type": kind, field: "x"})));
+    }
+    let known = read(&rows).unwrap();
+    assert!(known.unknown.is_empty(), "{:?}", known.unknown);
+    rows.push(attachment(
+        json!({"type": "tomorrow", "content": SECRET, "prompt": SECRET, "role": "user"}),
+    ));
+    let record = read(&rows).unwrap();
+    assert_eq!(whats(&record), [person("q")]);
+    assert_eq!(record.unknown.get("attachment.type=tomorrow"), Some(&1));
+}
+
+#[test]
+fn a_summary_is_not_a_persons_turn() {
+    let mut boundary = linked(
+        row("system", json!({"subtype": "compact_boundary"})),
+        "5",
+        None,
+    );
+    boundary["logicalParentUuid"] = json!("4");
+    let record = read(&[
+        linked(says("P1"), "1", None),
+        linked(text("A2"), "2", Some("1")),
+        linked(says("P3"), "3", Some("2")),
+        linked(text("A4"), "4", Some("3")),
+        boundary,
+        linked(
+            user(json!("요약"), json!({"isCompactSummary": true})),
+            "6",
+            Some("5"),
+        ),
+        linked(says("P7"), "7", Some("4")),
+    ])
+    .unwrap();
+    assert_eq!(record.events.len(), 6, "{:?}", whats(&record));
+}
+
+#[test]
+fn a_new_top_level_row_with_words_inside_stops() {
+    for row in [
+        json!({"type": "user-v2", "payload": {"message": "x"}}),
+        json!({"type": "user-v2", "a": {"b": {"content": "x"}}}),
+        json!({"type": "user-v2", "items": [{"prompt": "x"}]}),
+    ] {
+        assert!(read(&[says("a"), row.clone()]).is_err(), "{row}");
+    }
 }

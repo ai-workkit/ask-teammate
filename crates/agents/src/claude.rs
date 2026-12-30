@@ -3,7 +3,7 @@
 //! 뽑는 내용과 무관한 종류가 새로 생기면 세고 지나감. 누가 한 말인지, 성공 여부,
 //! 경로, 명령을 정하는 자리의 모르는 값과 글을 담은 모르는 줄에서는 멈춤
 
-use crate::record::{Cursor, count_unknown, each_line, kind_name, may_carry};
+use crate::record::{Cursor, count_unknown, each_line, kind_name, may_carry_within};
 use crate::{Error, Event, Limits, Outcome, Record, Tool, What};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -11,6 +11,7 @@ use std::path::Path;
 
 /// 내용을 읽지 않는 줄. 사람과 AI의 말, 도구 호출은 여기에 없음
 const IGNORED_ROWS: &[&str] = &[
+    "agent-name",
     "ai-title",
     "api-request",
     "api-request-blob",
@@ -21,6 +22,7 @@ const IGNORED_ROWS: &[&str] = &[
     "call-started",
     "cost-state",
     "curious-sprout",
+    "data-flow-incomplete",
     "data-flow-records",
     "derived-from",
     "file-history-delta",
@@ -40,11 +42,14 @@ const IGNORED_ATTACHMENTS: &[&str] = &[
     "account_memory_recall",
     "auto_mode",
     "auto_mode_rules",
+    "bash_output_audience_note",
+    "batching_reminder_sent",
     "command_permissions",
     "edited_text_file",
     "invoked_skills",
     "memory_location_notice",
     "silent_turn_reminder",
+    "task_reminder",
     "task_status",
     "agent_listing_delta",
     "budget_usd",
@@ -55,19 +60,111 @@ const IGNORED_ATTACHMENTS: &[&str] = &[
     "deferred_tools_delta",
     "deferred_tools_record",
     "environment",
+    "file",
+    "hook_cancelled",
     "hook_additional_context",
     "hook_success",
     "hook_system_message",
     "instructions",
     "mcp_instructions_delta",
+    "nested_memory",
     "model",
     "prompt_snapshot",
     "remote_session_change",
     "session_context",
+    "session_cron_carry",
     "skill_listing",
     "thinking_drop",
     "total_tokens_reminder",
 ];
+
+enum Piece<'a> {
+    Typed(&'a str),
+    Pasted(&'a str),
+    BashInput(&'a str),
+    /// 도구가 붙였거나 명령이 낸 글. 사람의 말에서 뺌
+    Dropped(&'static str),
+}
+
+const TAGS: &[(&str, Option<&str>)] = &[
+    ("pasted_content", None),
+    ("bash-input", None),
+    ("ide_opened_file", Some("attached")),
+    ("ide_selection", Some("attached")),
+    ("terminal", Some("attached")),
+    ("browser", Some("attached")),
+    ("browser_instruction", Some("attached")),
+    ("bash-stdout", Some("command-output")),
+    ("bash-stderr", Some("command-output")),
+    ("local-command-stdout", Some("command-output")),
+    ("local-command-stderr", Some("command-output")),
+    ("local-command-caveat", Some("command-output")),
+];
+
+/// `<name …>`로 시작하면 속성과 그 뒤를 나눔
+fn open_tag<'a>(text: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
+    let rest = text.strip_prefix('<')?.strip_prefix(name)?;
+    if !rest.starts_with(|c: char| c == '>' || c.is_whitespace()) {
+        return None;
+    }
+    rest.split_once('>')
+}
+
+fn tag_id(attributes: &str) -> Option<&str> {
+    let value = attributes.split_once("id=")?.1.strip_prefix('"')?;
+    Some(value.split_once('"')?.0)
+}
+
+/// 속성의 `id`가 여는 태그와 같은 첫 닫는 태그를 찾아 안과 뒤를 나눔
+fn close_tag<'a>(body: &'a str, name: &str, id: Option<&str>) -> Option<(&'a str, &'a str)> {
+    body.match_indices("</").find_map(|(at, _)| {
+        let rest = body[at + 2..].strip_prefix(name)?;
+        if !rest.starts_with(|c: char| c == '>' || c.is_whitespace()) {
+            return None;
+        }
+        let (attributes, after) = rest.split_once('>')?;
+        (tag_id(attributes) == id).then_some((&body[..at], after))
+    })
+}
+
+/// 한 덩어리를 직접 쓴 글, 붙여 넣은 글, 도구가 붙인 글로 나눔
+fn pieces(text: &str) -> Vec<Piece<'_>> {
+    fn typed<'a>(out: &mut Vec<Piece<'a>>, t: &'a str) {
+        if !t.trim().is_empty() {
+            out.push(Piece::Typed(t.trim()));
+        }
+    }
+    let mut out = Vec::new();
+    // `start`부터가 아직 내보내지 않은 직접 쓴 글
+    let (mut start, mut from) = (0, 0);
+    while let Some(at) = text[from..].find('<').map(|i| from + i) {
+        from = at + 1;
+        let Some((name, drop, attributes, body)) = TAGS.iter().find_map(|(name, drop)| {
+            let (attributes, body) = open_tag(&text[at..], name)?;
+            Some((*name, *drop, attributes, body))
+        }) else {
+            continue;
+        };
+        let (inside, after) = match close_tag(body, name, tag_id(attributes)) {
+            Some(found) => found,
+            // 닫히지 않은 붙여 넣기는 끝까지 붙여 넣은 글로 봄
+            None if name == "pasted_content" => (body, ""),
+            // 그 밖에는 덩어리를 여는 것만 태그로 봄. 글 가운데의 낱말일 수 있음
+            None if text[..at].trim().is_empty() => (body, ""),
+            None => continue,
+        };
+        typed(&mut out, &text[start..at]);
+        out.push(match drop {
+            Some(why) => Piece::Dropped(why),
+            None if name == "bash-input" => Piece::BashInput(inside.trim()),
+            None => Piece::Pasted(inside.trim()),
+        });
+        start = text.len() - after.len();
+        from = start;
+    }
+    typed(&mut out, &text[start..]);
+    out
+}
 
 /// 결과의 글. 목록이면 첫 글 조각
 fn result_text(block: &Value) -> &str {
@@ -152,7 +249,10 @@ impl Tree {
                 .iter()
                 .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
         });
-        if kind == "user" && !tool_result && row.get("isMeta") != Some(&Value::Bool(true)) {
+        let inserted = ["isMeta", "isCompactSummary"]
+            .iter()
+            .any(|k| row.get(k) == Some(&Value::Bool(true)));
+        if kind == "user" && !tool_result && !inserted {
             self.prompts.push(uuid.clone());
         }
         self.parents.insert(uuid, parent);
@@ -298,6 +398,7 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
         skipped: reader.skipped,
         cut_tail,
         agent_session: false,
+        history_base: None,
     })
 }
 
@@ -312,7 +413,7 @@ impl Reader {
         }
         if !matches!(kind, "user" | "assistant" | "attachment") {
             // 글을 담은 줄을 지나치면 말을 놓침
-            if may_carry(row) {
+            if may_carry_within(row, 2) {
                 return Err(self.at.unknown("type", kind));
             }
             count_unknown(&mut self.unknown, "type", kind);
@@ -354,33 +455,48 @@ impl Reader {
         source: Option<&str>,
         text: &str,
     ) -> Result<(), Error> {
-        // `/compact` 같은 내장 명령과 그 출력, 중단 표시
-        if text.starts_with("<command-name>") || text.starts_with("<local-command-") {
+        // `/compact` 같은 내장 명령, 중단 표시
+        if text.starts_with("<command-name>") {
             return self.skip("command");
         }
         if text.starts_with("[Request interrupted") {
             return self.skip("interrupted");
         }
-        let text = text.to_owned();
         let suggested = source == Some("suggestion_accepted");
-        let what = match origin.filter(|o| !o.is_null()) {
+        let who: fn(String) -> What = match origin.filter(|o| !o.is_null()) {
             Some(origin) => match self.at.str(origin, "origin.kind")? {
-                "human" if suggested => What::Suggested(text),
-                "human" => What::Person(text),
+                "human" if suggested => What::Suggested,
+                "human" => What::Person,
                 "peer" => return self.skip("peer"),
                 "task-notification" => return self.skip("task-notification"),
                 "auto-continuation" => return self.skip("auto-continuation"),
                 other => return Err(self.at.unknown("origin.kind", other)),
             },
             None => match source {
-                Some("typed" | "queued" | "sdk") => What::Person(text),
-                Some("suggestion_accepted") => What::Suggested(text),
+                Some("typed" | "queued" | "sdk") => What::Person,
+                Some("suggestion_accepted") => What::Suggested,
                 Some("system") => return self.skip("system"),
                 Some(other) => return Err(self.at.unknown("promptSource", other)),
-                None => What::Unattributed(text),
+                None => What::Unattributed,
             },
         };
-        self.push(meta, what);
+        for piece in pieces(text) {
+            match piece {
+                Piece::Typed(t) => {
+                    self.push(meta, who(t.to_owned()));
+                }
+                Piece::Pasted(t) => {
+                    self.push(meta, What::Pasted(t.to_owned()));
+                }
+                // 사람이 `!`로 직접 돌린 명령. 결과는 따로 확인하지 않음
+                Piece::BashInput(t) => {
+                    let command = t.to_owned();
+                    let outcome = Outcome::Unknown;
+                    self.push(meta, What::Command { command, outcome });
+                }
+                Piece::Dropped(why) => self.skip(why)?,
+            }
+        }
         Ok(())
     }
 
@@ -512,10 +628,8 @@ impl Reader {
             // 도구가 도는 중에 끼어든 말
             "queued_command" => self.queued(attachment, &meta),
             kind if IGNORED_ATTACHMENTS.contains(&kind) => Ok(()),
+            // 붙임에서 사람의 말을 담는 것은 `queued_command`뿐
             other => {
-                if may_carry(attachment) {
-                    return Err(self.at.unknown("attachment.type", other));
-                }
                 count_unknown(&mut self.unknown, "attachment.type", other);
                 Ok(())
             }
