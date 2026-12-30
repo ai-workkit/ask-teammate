@@ -6,6 +6,7 @@
 //! software-factory의 `redact` 크레이트를 옮겨 온 것. 가리지 못하는 것은 `docs/10-가림.md`에 적음.
 
 mod hidden;
+mod pii;
 mod shapes;
 
 use std::cmp::Reverse;

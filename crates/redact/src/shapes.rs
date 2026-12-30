@@ -677,6 +677,10 @@ pub(crate) fn find(text: &str) -> Vec<Span> {
     if ESCAPE.is_match(text) {
         let split = ESCAPE.replace_all(text, |found: &Captures<'_>| unescaped(&found[0]));
         scan(&split, &mut spans);
+        // 개인 정보는 나눈 글에서만 찾음. 원래 글에서는 `\n`의 `n`이 주소에 붙음
+        crate::pii::find(&split, &mut spans);
+    } else {
+        crate::pii::find(text, &mut spans);
     }
     spans
 }
