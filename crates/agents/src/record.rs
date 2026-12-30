@@ -40,7 +40,8 @@ pub struct Record {
 /// 이 파일 앞에 이어지는 이력의 자리
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryBase {
-    pub session_id: String,
+    /// 앞 이력이 담긴 기록 파일의 번호(rollout id). 세션 번호와 다를 수 있음
+    pub rollout_id: String,
     pub end_ordinal_exclusive: Option<u64>,
     pub end_byte_offset: Option<u64>,
 }

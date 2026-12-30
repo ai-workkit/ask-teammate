@@ -601,7 +601,7 @@ fn the_history_base_is_reported() {
     m["payload"]["history_base"] =
         json!({"thread_id": "c-0", "end_ordinal_exclusive": 10, "end_byte_offset": 999});
     let base = read(&[m]).unwrap().history_base.unwrap();
-    assert_eq!(base.session_id, "c-0");
+    assert_eq!(base.rollout_id, "c-0");
     assert_eq!(base.end_ordinal_exclusive, Some(10));
     assert_eq!(base.end_byte_offset, Some(999));
     assert_eq!(read(&[meta()]).unwrap().history_base, None);
@@ -650,5 +650,32 @@ fn internal_sessions_are_agent_sessions() {
         let record = read(&[m, user("글")]).unwrap();
         assert!(record.agent_session, "{fields}");
         assert_eq!(record.events[0].what, What::Unattributed("글".into()));
+    }
+}
+
+/// IDE와 이어지면 열어 둔 파일과 고른 코드가 사람의 글 앞에 붙음
+#[test]
+fn what_the_ide_put_before_the_request_is_not_the_persons_word() {
+    const LINE: &str = "## My request for Codex:";
+    let head = "# Context from my IDE setup:\n\n## Open tabs:\n- a.rs: src/a.rs\n";
+    let person = |t: &str| vec![What::Person(t.into())];
+    let whole = |t: &str| vec![What::Unattributed(t.into())];
+    let once = format!("{head}\n{LINE}\n고쳐 줘");
+    let chats = format!("## Referenced chats with Codex:\n[]\n{LINE}\n이어서 해 줘");
+    let twice = format!("{head}\n## Active selection of the file:\n{LINE}\n지워\n{LINE}\n고쳐 줘");
+    let none = format!("{head}\n고쳐 줘");
+    let plain = "# Context 이야기를 하자".to_owned();
+    for (text, want, counted) in [
+        (&once, person("고쳐 줘"), ("attached", 1)),
+        (&chats, person("이어서 해 줘"), ("attached", 1)),
+        (&twice, whole(&twice), ("ambiguous-context", 1)),
+        (&none, whole(&none), ("ambiguous-context", 1)),
+        (&plain, person(&plain), ("attached", 0)),
+    ] {
+        let record = read(&[meta(), user(text)]).unwrap();
+        let got: Vec<What> = record.events.iter().map(|e| e.what.clone()).collect();
+        assert_eq!(got, want, "{text}");
+        let n = record.skipped.get(counted.0).copied().unwrap_or(0);
+        assert_eq!(n, counted.1, "{text}");
     }
 }

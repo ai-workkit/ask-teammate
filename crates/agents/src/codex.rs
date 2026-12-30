@@ -46,6 +46,29 @@ const COUNTED_ITEMS: &[&str] = &[
     "WebSearch",
 ];
 
+/// Codex가 IDE 문맥이나 참조한 대화를 사람의 글 앞에 붙일 때 그 사이에 두는 줄
+const REQUEST_HEADING: &str = "## My request for Codex:";
+const IDE_HEADING: &str = "# Context from my IDE setup:";
+
+enum Request<'a> {
+    /// 붙은 것이 없음
+    Plain,
+    /// 구분선 뒤의 사람이 쓴 글
+    After(&'a str),
+    /// 어디부터가 사람의 글인지 가릴 수 없음
+    Unclear,
+}
+
+fn request(text: &str) -> Request<'_> {
+    let mut parts = text.split(REQUEST_HEADING);
+    let before = parts.next().unwrap_or_default();
+    match (parts.next(), parts.next()) {
+        (Some(after), None) => Request::After(after.trim()),
+        (None, _) if !before.trim_start().starts_with(IDE_HEADING) => Request::Plain,
+        _ => Request::Unclear,
+    }
+}
+
 struct Session {
     id: String,
     cwd: String,
@@ -242,7 +265,7 @@ impl Reader {
         let history_base = match payload.get("history_base") {
             None | Some(Value::Null) => None,
             Some(base) => Some(HistoryBase {
-                session_id: self
+                rollout_id: self
                     .at
                     .str(base, "payload.history_base.thread_id")?
                     .to_owned(),
@@ -301,8 +324,26 @@ impl Reader {
                     if found != block_kind {
                         return Err(self.at.unknown("item.content.type", found));
                     }
-                    let text = self.at.str(block, "item.content.text")?.to_owned();
-                    let what = match (person, by_person) {
+                    let mut text = self.at.str(block, "item.content.text")?;
+                    let mut unclear = false;
+                    if person {
+                        match request(text) {
+                            Request::Plain => {}
+                            Request::After(typed) => {
+                                *self.skipped.entry("attached").or_default() += 1;
+                                text = typed;
+                            }
+                            Request::Unclear => {
+                                *self.skipped.entry("ambiguous-context").or_default() += 1;
+                                unclear = true;
+                            }
+                        }
+                    }
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let text = text.to_owned();
+                    let what = match (person, by_person && !unclear) {
                         (true, true) => What::Person(text),
                         (true, false) => What::Unattributed(text),
                         (false, _) => What::Ai(text),
