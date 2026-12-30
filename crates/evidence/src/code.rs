@@ -1,5 +1,6 @@
 //! 코드 근거 판정. docs/05-기술-설계.md 「낡은 근거 판정」 1~4
 
+use crate::enclosing::{Enclosing, enclosing};
 use crate::git::{Blob, CommitId, Error, Repo, Session, is_repo_path};
 use crate::history::{Step, follow};
 use askt_proto::{EvidenceState, Location};
@@ -54,6 +55,8 @@ pub struct CodeCheck {
     pub changed_by: Vec<String>,
     /// 판정에 쓴 줄. 반대 증거를 찾을 이름이 여기서 나옴
     pub cited: Vec<String>,
+    /// 근거 줄을 감싼 정의의 이름. 이것도 반대 증거를 찾는 데 씀
+    pub(crate) enclosing: Enclosing,
 }
 
 impl CodeCheck {
@@ -66,6 +69,7 @@ impl CodeCheck {
             moved_to: None,
             changed_by: Vec::new(),
             cited: Vec::new(),
+            enclosing: Enclosing::default(),
         }
     }
 
@@ -196,6 +200,7 @@ fn judge(repo: &Session, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Er
 
     // 3. 글자 그대로 이어져 있는 곳. 원래 경로에 있으면 그곳을, 없으면 따라간 곳을 봄
     let mut found = None;
+    let mut found_content = Vec::new();
     let mut exists = false;
     for path in candidates.iter() {
         let Some(blob) = repo.file(target.as_str(), path)? else {
@@ -206,6 +211,7 @@ fn judge(repo: &Session, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Er
         if !at.is_empty() {
             let same_blob = original.as_ref().is_some_and(|o| o.id == blob.id);
             found = Some((path.clone(), at, same_blob));
+            found_content = blob.content;
             if same_blob {
                 break;
             }
@@ -214,6 +220,18 @@ fn judge(repo: &Session, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Er
                 break;
             }
         }
+    }
+
+    // 근거 커밋에서 감싼 정의. 뒤에 함수 이름이 바뀌었을 수 있어 지금 자리의 것도 더함
+    let mut around = Enclosing::default();
+    if let Some(blob) = &original {
+        let all = lines(&blob.content);
+        around.add(enclosing(
+            &all,
+            first as usize - 1,
+            last as usize - 1,
+            || repo.check_time(),
+        )?);
     }
 
     let mut check = match found {
@@ -231,6 +249,11 @@ fn judge(repo: &Session, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Er
             };
             match line {
                 Some(line) => {
+                    let start = line as usize - 1;
+                    let now = lines(&found_content);
+                    around.add(enclosing(&now, start, start + count - 1, || {
+                        repo.check_time()
+                    })?);
                     let mut check = CodeCheck::new(EvidenceState::Same);
                     check.moved_to = (path != r.path || line != first).then(|| Location {
                         path,
@@ -258,6 +281,7 @@ fn judge(repo: &Session, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Er
         .iter()
         .map(|l| String::from_utf8_lossy(l).into_owned())
         .collect();
+    check.enclosing = around;
     if let Some(c) = &commit {
         check.commit_found = true;
         check.on_target = repo.is_ancestor(c, target)?;

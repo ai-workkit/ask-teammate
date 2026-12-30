@@ -1,9 +1,11 @@
 //! 근거가 지금 코드에서도 맞는지 판정함. 네트워크도 모델도 쓰지 않음.
 
 mod code;
+mod enclosing;
 mod find;
 mod git;
 mod history;
+mod matcher;
 mod other;
 mod related;
 mod verdict;
