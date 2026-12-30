@@ -8,7 +8,7 @@ on:
 permissions:
   contents: read
 
-# 같은 가지에 새 커밋이 오면 앞의 실행을 취소함. 비공개 저장소는 macOS 실행 시간이 비쌈
+# 같은 가지에 새 커밋이 오면 앞의 실행을 취소함. 지난 커밋의 결과를 기다리느라 실행 시간을 쓰지 않음
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
