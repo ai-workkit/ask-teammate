@@ -324,19 +324,203 @@ fn a_commit_outside_the_default_branch_cannot_confirm() {
 }
 
 #[test]
-fn a_huge_single_line_or_a_very_deep_path_is_not_read_to_the_end() {
-    // 낱말 하나가 600KB인 한 줄, 폴더가 100겹인 경로
+fn a_very_deep_path_is_not_searched_to_the_end() {
+    // 폴더가 100겹인 경로
     let deep = format!("{}end.ts", "d/".repeat(100));
-    let long = "a/".repeat(300_000);
-    for (path, content) in [("big.txt", long.as_str()), (deep.as_str(), "x\n")] {
-        let (f, r) = setup();
-        f.write(path, content);
-        f.commit("큰 것");
-        let started = std::time::Instant::now();
-        let (check, search) = judge(&f.path(), &r, CLAIM);
-        println!("{}: {:?}", &path[..3], started.elapsed());
-        assert!(!search.complete, "{}", &path[..3]);
-        let read: Vec<&str> = commits(&search);
-        assert_ne!(status(&check, &search, &read, true).0, Status::Confirmed);
+    let (f, r) = setup();
+    f.write(&deep, "x\n");
+    f.commit("깊은 것");
+    let (check, search) = judge(&f.path(), &r, CLAIM);
+    assert!(!search.complete);
+    let read: Vec<&str> = commits(&search);
+    assert_ne!(status(&check, &search, &read, true).0, Status::Confirmed);
+}
+
+/// 근거 뒤에 `path`를 `after`로 바꿨을 때의 판정. 관련 커밋은 읽지 않음
+fn changed_elsewhere(
+    files: &[(&str, &str)],
+    cited: (&str, u32),
+    path: &str,
+    after: &str,
+) -> (Status, Search) {
+    let f = Fixture::new();
+    for (p, c) in files {
+        f.write(p, c);
     }
+    let r = CodeRef {
+        commit: f.commit("처음"),
+        path: cited.0.into(),
+        lines: [cited.1, cited.1],
+        text: None,
+    };
+    f.write(path, after);
+    f.commit("바꿈");
+    let (check, search) = judge(&f.path(), &r, "재시도는 3번이에요.");
+    assert_eq!(check.state, EvidenceState::Same, "근거 줄은 그대로");
+    (status(&check, &search, &[], true).0, search)
+}
+
+#[test]
+fn nothing_to_search_for_cannot_confirm() {
+    // 주석의 한글 낱말은 찾을 이름이 있다는 뜻이 아님
+    for line in ["  return 3;\n", "  return 3; // 재시도 횟수\n"] {
+        let cited = format!("export function n() {{\n{line}}}\n");
+        let (got, search) = changed_elsewhere(
+            &[("src/a.ts", &cited), ("src/use.ts", "run(n());\n")],
+            ("src/a.ts", 2),
+            "src/use.ts",
+            "run(n() + 5);\n",
+        );
+        assert!(!search.complete, "{line}");
+        assert_ne!(got, Status::Confirmed, "{line}");
+    }
+}
+
+#[test]
+fn a_line_without_a_name_cannot_confirm_even_if_the_claim_has_one() {
+    let (f, mut r) = setup();
+    f.write("src/n.ts", "function n() {\n  return 3;\n}\n");
+    r.commit = f.commit("함수");
+    r.path = "src/n.ts".into();
+    r.lines = [2, 2];
+    let (_, search) = judge(&f.path(), &r, "`MAX_RETRY`는 3");
+    assert!(!search.complete);
+}
+
+#[test]
+fn a_name_that_is_not_ascii_is_searched_or_the_search_is_incomplete() {
+    for line in ["횟수 = 최대횟수\n", "limit = 최대횟수\n"] {
+        let (got, search) = changed_elsewhere(
+            &[("a.py", line), ("b.py", "최대횟수 = 3\n")],
+            ("a.py", 1),
+            "b.py",
+            "최대횟수 = 9\n",
+        );
+        assert_eq!(search.related.len(), 1, "{line}");
+        assert_ne!(got, Status::Confirmed, "{line}");
+    }
+}
+
+#[test]
+fn a_korean_name_in_the_claim_is_searched_without_its_particle() {
+    let (f, r) = setup();
+    f.write("b.py", "최대횟수 = 9\n");
+    let c = f.commit("설정");
+    let (_, search) = judge(&f.path(), &r, "최대횟수는 3이에요. MAX_RETRY는 그대로");
+    assert_eq!(commits(&search), [c.as_str()]);
+}
+
+#[test]
+fn a_dollar_sign_does_not_hide_the_definition() {
+    for (line, def, after) in [
+        (
+            "retry \"$MAX_RETRY\" deploy\n",
+            "MAX_RETRY=3\n",
+            "MAX_RETRY=9\n",
+        ),
+        (
+            "$n = $this->maxRetry;\n",
+            "public $maxRetry = 3;\n",
+            "public $maxRetry = 9;\n",
+        ),
+        ("retry(LIMIT)\n", "$LIMIT = 3\n", "$LIMIT = 9\n"),
+    ] {
+        let (got, search) =
+            changed_elsewhere(&[("use", line), ("def", def)], ("use", 1), "def", after);
+        assert_eq!(search.related.len(), 1, "{line}");
+        assert_eq!(got, Status::RecordOnly, "{line}");
+    }
+}
+
+/// 이음 글자 없는 긴 낱말은 어떤 이름과도 같을 수 없음
+#[test]
+fn a_long_plain_word_in_history_does_not_end_the_search() {
+    let (f, r) = setup();
+    f.write("bundle.min.js", &format!("{}\n", "w".repeat(10_000)));
+    f.write("ko.txt", &format!("{}\n", "가".repeat(3_000)));
+    let c = f.commit("묶음");
+    let (check, search) = judge(&f.path(), &r, CLAIM);
+    assert!(search.complete);
+    assert_eq!(
+        status(&check, &search, &[&c], true),
+        (Status::Confirmed, vec![])
+    );
+}
+
+#[test]
+fn a_name_inside_a_long_joined_word_is_still_found() {
+    let (f, r) = setup();
+    f.write("big.txt", &format!("{}MAX_RETRY\n", "a.".repeat(5_000)));
+    let c = f.commit("긴 줄");
+    let (_, search) = judge(&f.path(), &r, CLAIM);
+    assert!(search.complete);
+    assert_eq!(commits(&search), [c.as_str()]);
+}
+
+#[test]
+fn a_dotted_name_is_matched_as_a_whole() {
+    let (f, r) = setup();
+    f.write("x.ts", "load(app.config.maxRetry);\n");
+    f.commit("읽음");
+    let (_, search) = judge(&f.path(), &r, "`config.maxRetry`를 씀");
+    assert!(
+        search.related[0]
+            .matched
+            .iter()
+            .any(|m| m == "config.maxRetry"),
+        "{search:?}"
+    );
+}
+
+/// 작업 폴더의 `.gitattributes`와 달리 `info/attributes`는 여기서도 읽힘
+#[test]
+fn repository_attributes_cannot_turn_a_change_into_binary() {
+    let (f, r) = setup();
+    std::fs::create_dir_all(f.path().join(".git/info")).unwrap();
+    std::fs::write(f.path().join(".git/info/attributes"), "* -diff\n").unwrap();
+    f.write("src/pay/charge.ts", "loop(MAX_RETRY + 2);\n");
+    let c = f.commit("늘림");
+    let (_, search) = judge(&f.path(), &r, CLAIM);
+    assert_eq!(commits(&search), [c.as_str()]);
+}
+
+#[test]
+fn a_submodule_update_is_related() {
+    let (f, mut r) = setup();
+    let lib = Fixture::new();
+    lib.write("l.ts", "export const BASE = 3;\n");
+    lib.commit("lib");
+    let url = lib.path().display().to_string();
+    f.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        &url,
+        "vendor/lib",
+    ]);
+    r.commit = f.commit("서브모듈");
+    lib.write("l.ts", "export const BASE = 9;\n");
+    let next = lib.commit("9");
+    support::git_in(
+        &f.path().join("vendor/lib"),
+        &["-c", "protocol.file.allow=always", "fetch", "-q"],
+    );
+    support::git_in(&f.path().join("vendor/lib"), &["checkout", "-q", &next]);
+    let c = f.commit("올림");
+    let (check, search) = judge(&f.path(), &r, CLAIM);
+    assert_eq!(commits(&search), [c.as_str()]);
+    assert_eq!(search.related[0].matched, ["vendor/lib"]);
+    assert_eq!(status(&check, &search, &[], true).0, Status::RecordOnly);
+}
+
+/// 찾는 이름은 4KiB보다 짧음. 그보다 긴 이름은 찾았다고 말하지 않음
+#[test]
+fn a_name_of_four_kilobytes_or_more_cannot_confirm() {
+    let (f, r) = setup();
+    let (_, search) = judge(&f.path(), &r, &"n".repeat(4096));
+    assert!(!search.complete);
+    let (_, search) = judge(&f.path(), &r, &"n".repeat(4095));
+    assert!(search.complete);
 }

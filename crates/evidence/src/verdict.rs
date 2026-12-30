@@ -45,8 +45,9 @@ fn of(support: Support) -> Option<Status> {
             EvidenceState::Unverifiable => unverified(c.reason),
             EvidenceState::Unrecognized(_) => Status::Unknown,
         },
+        // 되돌리지 않았다는 것만 봄. 그 뒤에 값이 다시 바뀌었는지는 알 수 없어 확인됨이 아님
         Support::Commit(c) => match c.state {
-            EvidenceState::Same => Status::Confirmed,
+            EvidenceState::Same => Status::RecordOnly,
             EvidenceState::Changed => Status::Changed,
             _ => unverified(c.reason),
         },

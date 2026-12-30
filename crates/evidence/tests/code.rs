@@ -281,3 +281,43 @@ fn lines_or_paths_that_were_never_at_the_commit_are_unverifiable() {
         Some(Unverifiable::Blank)
     );
 }
+
+#[test]
+fn a_citation_may_cover_two_hundred_lines_and_no_more() {
+    let f = Fixture::new();
+    let body: String = (1..=300).map(|i| format!("line {i}\n")).collect();
+    f.write("big", &body);
+    let c = f.commit("처음");
+    let with = |lines| CodeRef {
+        commit: c.clone(),
+        path: "big".into(),
+        lines,
+        text: None,
+    };
+    assert_eq!(check(&f, &with([1, 200])).state, Same);
+    assert_eq!(
+        check(&f, &with([1, 201])).reason,
+        Some(Unverifiable::BadLines)
+    );
+}
+
+/// 앞부분이 되풀이되는 줄 묶음. 어긋났을 때 처음부터 다시 견주면 놓침
+#[test]
+fn a_snippet_that_overlaps_itself_is_still_found() {
+    let f = Fixture::new();
+    f.write("a", "a\na\nb\n");
+    let c = f.commit("처음");
+    f.write("a", "a\na\na\nb\n");
+    f.commit("위에 한 줄");
+    let got = check(
+        &f,
+        &CodeRef {
+            commit: c,
+            path: "a".into(),
+            lines: [1, 3],
+            text: None,
+        },
+    );
+    assert_eq!(got.state, Same);
+    assert_eq!(moved(&got), Some(("a", [2, 4])));
+}

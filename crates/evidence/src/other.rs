@@ -3,7 +3,7 @@
 use crate::Unverifiable;
 use crate::git::{CommitId, Error, Repo, Session, is_hash};
 use askt_proto::EvidenceState;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct CommitCheck {
@@ -46,23 +46,24 @@ fn judge(repo: &Session, target: &CommitId, hash: &str) -> Result<CommitCheck, E
     }
 
     let range = format!("{}..{}", commit.as_str(), target.as_str());
-    let format = "--format=%H%x00%s%x00%b%x00";
+    let format = "--format=%H%x00%P%x00%s%x00%b%x00";
     let parse = |out: Vec<u8>| -> Vec<Message> {
         let text = String::from_utf8_lossy(&out).into_owned();
         let fields: Vec<&str> = text.split('\0').collect();
         fields
-            .as_chunks::<3>()
+            .as_chunks::<4>()
             .0
             .iter()
             .map(|c| Message {
                 id: c[0].trim_start_matches('\n').to_owned(),
-                subject: c[1].to_owned(),
-                body: c[2].to_owned(),
+                parents: c[1].split_whitespace().map(str::to_owned).collect(),
+                subject: c[2].to_owned(),
+                body: c[3].to_owned(),
             })
             .collect()
     };
     let own = parse(repo.run(&["log", "-1", format, "--end-of-options", commit.as_str()])?);
-    // 자식이 부모보다 먼저 나오게 함. 되돌림은 이 순서로 판단함
+    // 자식이 부모보다 먼저 나오게 함. 되돌림과 병합이 들여온 커밋을 이 순서로 판단함
     let later = parse(repo.run(&["log", "--topo-order", format, "--end-of-options", &range])?);
     let changed_by = match own.first() {
         Some(own) => standing_reverts(own, &later),
@@ -81,59 +82,145 @@ fn judge(repo: &Session, target: &CommitId, hash: &str) -> Result<CommitCheck, E
 
 struct Message {
     id: String,
+    parents: Vec<String>,
     subject: String,
     body: String,
 }
 
-/// `git revert`가 설명에 남기는 해시
-fn named_hashes(message: &Message) -> impl Iterator<Item = &str> {
+/// `git revert`가 설명에 남기는 해시와, 병합을 되돌렸으면 남긴 쪽 부모
+fn named_hashes(message: &Message) -> impl Iterator<Item = (&str, Option<&str>)> {
+    fn hash(s: &str) -> &str {
+        s.split(|c: char| !c.is_ascii_hexdigit())
+            .next()
+            .unwrap_or_default()
+    }
     message
         .body
         .split("This reverts commit ")
         .skip(1)
         .map(|rest| {
-            rest.split(|c: char| !c.is_ascii_hexdigit())
-                .next()
-                .unwrap_or_default()
+            let mainline = rest.split_once("changes made to ").map(|(_, p)| hash(p));
+            (hash(rest), mainline)
         })
+        .filter(|(h, _)| h.len() >= 7)
+}
+
+/// GitHub의 되돌리기 PR이 본문에 남기는 `Reverts #12`, `Reverts org/repo#12`
+fn named_pulls(message: &Message) -> impl Iterator<Item = u64> {
+    message.body.lines().filter_map(|line| {
+        let token = line.strip_prefix("Reverts ")?.split_whitespace().next()?;
+        let (repo, number) = token.trim_end_matches(['.', ',']).split_once('#')?;
+        (repo.is_empty() || repo.contains('/'))
+            .then(|| number.parse().ok())
+            .flatten()
+    })
+}
+
+/// squash 병합이 제목 끝에 붙이는 ` (#12)`를 나눔
+fn split_pull(subject: &str) -> (&str, Option<u64>) {
+    subject
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once(" (#"))
+        .and_then(|(title, n)| Some((title, Some(n.parse().ok()?))))
+        .unwrap_or((subject, None))
+}
+
+/// 제목이 말하는 PR 번호
+fn pull_of(subject: &str) -> Option<u64> {
+    match subject.strip_prefix("Merge pull request #") {
+        Some(rest) => rest.split(' ').next()?.parse().ok(),
+        None => split_pull(subject).1,
+    }
+}
+
+/// `Revert "…"`, `Revert "…" (#15)`가 되돌린다고 한 제목
+fn reverted_title(subject: &str) -> Option<&str> {
+    split_pull(subject)
+        .0
+        .strip_prefix("Revert \"")?
+        .strip_suffix('"')
 }
 
 /// `target`을 되돌렸고 그 자신은 다시 되돌려지지 않은 커밋.
 ///
-/// `later`는 새것부터. 새 커밋만 옛 커밋을 되돌릴 수 있어 한 번 훑으면 끝남.
-/// 해시가 없으면 제목(`Revert "…"`)으로 알아봄
+/// `later`는 새것부터이고 자식이 부모보다 먼저임. 새 커밋만 옛 커밋을 되돌릴 수 있어
+/// 한 번 훑으면 끝남. 해시가 없으면 PR 번호나 제목(`Revert "…"`)으로 알아봄
 fn standing_reverts(target: &Message, later: &[Message]) -> Vec<String> {
-    // 살아 있는 더 새 커밋이 되돌린다고 한 해시 앞부분과 제목
+    // `target`을 담은 커밋
+    let mut holds: HashSet<&str> = HashSet::from([target.id.as_str()]);
+    for commit in later.iter().rev() {
+        if commit.parents.iter().any(|p| holds.contains(p.as_str())) {
+            holds.insert(&commit.id);
+        }
+    }
+    let merges: BTreeMap<&str, &Message> = later
+        .iter()
+        .filter(|c| c.parents.len() > 1)
+        .map(|c| (c.id.as_str(), c))
+        .collect();
+
+    // `target`과, 그것을 본선에 들여온 병합의 제목과 PR 번호
+    let brought = merges
+        .values()
+        .filter(|m| holds.contains(m.id.as_str()) && !holds.contains(m.parents[0].as_str()));
+    let own: Vec<&str> = std::iter::once(target)
+        .chain(brought.copied())
+        .map(|m| m.subject.as_str())
+        .collect();
+    let pulls: HashSet<u64> = own.iter().filter_map(|s| pull_of(s)).collect();
+
+    // `hash`가 `target`이거나, 되돌리면 `target`이 빠지는 병합인지
+    let undoes = |hash: &str, mainline: Option<&str>| {
+        if target.id.starts_with(hash) {
+            return true;
+        }
+        let Some((_, merge)) = merges
+            .range(hash..)
+            .next()
+            .filter(|(id, _)| id.starts_with(hash))
+        else {
+            return false;
+        };
+        let kept = mainline
+            .and_then(|m| merge.parents.iter().find(|p| p.starts_with(m)))
+            .unwrap_or(&merge.parents[0]);
+        holds.contains(merge.id.as_str()) && !holds.contains(kept.as_str())
+    };
+
+    // 살아 있는 더 새 커밋이 되돌린다고 한 해시 앞부분, 제목, PR 번호
     let mut hashes: HashSet<&str> = HashSet::new();
     let mut subjects: HashSet<&str> = HashSet::new();
-    let mentioned = |m: &Message, hashes: &HashSet<&str>, subjects: &HashSet<&str>| {
-        (7..=m.id.len()).any(|n| m.id.get(..n).is_some_and(|p| hashes.contains(p)))
-            || subjects.contains(m.subject.as_str())
-    };
+    let mut numbers: HashSet<u64> = HashSet::new();
 
     let mut out = Vec::new();
     for commit in later {
-        if commit.id == target.id || mentioned(commit, &hashes, &subjects) {
+        let undone = (7..=commit.id.len())
+            .any(|n| commit.id.get(..n).is_some_and(|p| hashes.contains(p)))
+            || subjects.contains(commit.subject.as_str())
+            || pull_of(&commit.subject).is_some_and(|n| numbers.contains(&n));
+        if commit.id == target.id || undone {
             continue;
         }
-        let named: Vec<&str> = named_hashes(commit).collect();
-        let reverted_subject = if named.is_empty() {
-            commit
-                .subject
-                .strip_prefix("Revert \"")
-                .and_then(|s| s.strip_suffix('"'))
+        let named: Vec<(&str, Option<&str>)> = named_hashes(commit).collect();
+        if named.is_empty() {
+            let refs: Vec<u64> = named_pulls(commit).collect();
+            let title = reverted_title(&commit.subject);
+            let by_title = title.is_some_and(|t| {
+                own.iter()
+                    // 본문이 PR을 가리키면 번호를 뗀 제목으로는 견주지 않음
+                    .any(|s| *s == t || (refs.is_empty() && split_pull(s).0 == t))
+            });
+            if by_title || refs.iter().any(|n| pulls.contains(n)) {
+                out.push(commit.id.clone());
+            }
+            subjects.extend(title);
+            numbers.extend(refs);
         } else {
-            None
-        };
-        if named
-            .iter()
-            .any(|h| h.len() >= 7 && target.id.starts_with(h))
-            || reverted_subject == Some(target.subject.as_str())
-        {
-            out.push(commit.id.clone());
+            if named.iter().any(|(h, mainline)| undoes(h, *mainline)) {
+                out.push(commit.id.clone());
+            }
+            hashes.extend(named.into_iter().map(|(h, _)| h));
         }
-        hashes.extend(named.into_iter().filter(|h| h.len() >= 7));
-        subjects.extend(reverted_subject);
     }
     out
 }
@@ -197,6 +284,7 @@ mod tests {
     fn msg(i: usize, reverting: &[usize]) -> Message {
         Message {
             id: id(i),
+            parents: Vec::new(),
             subject: format!("c{i}"),
             body: reverting
                 .iter()

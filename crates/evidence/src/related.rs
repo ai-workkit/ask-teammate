@@ -13,11 +13,17 @@ const MAX_TEXT: usize = 32 * 1024;
 const MAX_NAMES: usize = 1000;
 /// `.` `/` `-`로 이은 이름을 낱말 안에서 찾을 때 잇는 조각 수
 const MAX_PARTS: usize = 8;
-/// 바뀐 줄과 설명의 낱말 하나, 경로의 길이와 깊이 상한(시작값)
+/// 찾는 이름은 이보다 짧음. 경로의 길이와 깊이 상한이기도 함(시작값)
 const MAX_TOKEN: usize = 4096;
 const MAX_DEPTH: usize = 64;
 /// 이만큼 처리할 때마다 마감 시각을 봄
 const TIME_CHECK_BYTES: usize = 64 * 1024;
+
+/// ASCII가 아닌 이름 뒤에 붙는 조사. 뗀 것도 함께 찾음
+const PARTICLES: &[&str] = &[
+    "은", "는", "이", "가", "을", "를", "의", "에", "도", "로", "와", "과", "만", "으로", "에서",
+    "부터", "까지",
+];
 
 /// 검색에 쓰지 않는 흔한 낱말
 const COMMON: &[&str] = &[
@@ -96,21 +102,39 @@ fn is_word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '$'
 }
 
-/// 글에서 코드 이름과 경로처럼 보이는 것. 영어 낱말도 걸리며, 넓게 걸리는 쪽을 택함
+/// ASCII가 아닌 글자. ASCII 낱말과 나눠 뽑아야 `MAX_RETRY는`에서 이름이 남음
+fn is_foreign(c: char) -> bool {
+    !c.is_ascii() && c.is_alphabetic()
+}
+
+/// 글에서 코드 이름과 경로처럼 보이는 것. 영어와 한글 낱말도 걸리며, 넓게 걸리는 쪽을 택함
 pub fn names_in(text: &str) -> Vec<String> {
     let mut out = BTreeSet::new();
     let mut add = |s: &str| {
-        if s.len() >= 3
-            && s.chars().any(|c| c.is_ascii_alphabetic())
-            && !COMMON.contains(&s.to_ascii_lowercase().as_str())
-        {
-            out.insert(s.to_owned());
+        // 셸과 PHP의 `$name`은 `name`으로 정의함
+        let bare = s.trim_start_matches('$');
+        if COMMON.contains(&bare.to_ascii_lowercase().as_str()) {
+            return;
+        }
+        for name in [s, bare] {
+            if name.len() >= 3 && name.chars().any(|c| c.is_ascii_alphabetic()) {
+                out.insert(name.to_owned());
+            }
         }
     };
     for token in text.split(|c: char| !(is_word(c) || matches!(c, '.' | '/' | '-'))) {
         let token = token.trim_matches(['.', '/', '-']);
         add(token);
         token.split(['.', '/', '-']).for_each(&mut add);
+    }
+    for word in text.split(|c: char| !is_foreign(c)) {
+        let stripped = PARTICLES.iter().filter_map(|p| word.strip_suffix(p));
+        for name in std::iter::once(word).chain(stripped) {
+            // 한 글자는 걸리는 곳이 너무 많음
+            if name.chars().nth(1).is_some() {
+                out.insert(name.to_owned());
+            }
+        }
     }
     out.into_iter().collect()
 }
@@ -134,21 +158,16 @@ impl Meter<'_, '_> {
 
 /// 줄을 한 번 낱말로 나눠 `names`에 있는 것을 `hit`에 넘김. 다른 이름의 일부는 걸리지 않음.
 ///
-/// 너무 긴 낱말은 건너뛰고 `false`를 돌려줌
+/// 긴 낱말도 이음 글자에서 나눠 봄. 이름은 `MAX_TOKEN`보다 짧아 그보다 긴 조각은 보지 않음
 fn mentioned<'a>(
     line: &'a str,
     names: &HashSet<&str>,
     meter: &mut Meter,
     mut hit: impl FnMut(&'a str),
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let joint = |c: char| matches!(c, '.' | '/' | '-');
-    let mut all = true;
     for token in line.split(|c: char| !(is_word(c) || joint(c))) {
         meter.add(token.len())?;
-        if token.len() > MAX_TOKEN {
-            all = false;
-            continue;
-        }
         // 낱말 안의 조각 경계. `a.b.c`에서 `b.c`도 찾음
         let mut starts = vec![0];
         let mut ends = Vec::new();
@@ -159,14 +178,41 @@ fn mentioned<'a>(
         ends.push(token.len());
         for (i, &start) in starts.iter().enumerate() {
             for &end in ends[i..].iter().take(MAX_PARTS) {
+                if end - start >= MAX_TOKEN {
+                    break;
+                }
                 meter.add(end - start)?;
-                if names.contains(&token[start..end]) {
-                    hit(&token[start..end]);
+                let part = &token[start..end];
+                let bare = part.trim_start_matches('$');
+                if names.contains(part) {
+                    hit(part);
+                }
+                if bare != part && names.contains(bare) {
+                    hit(bare);
                 }
             }
         }
     }
-    Ok(all)
+    Ok(())
+}
+
+/// ASCII가 아닌 이름. 식별자는 바뀐 줄에 있으므로 커밋 설명의 글에서는 찾지 않음
+fn mentioned_foreign<'a>(
+    line: &'a str,
+    names: &HashSet<&str>,
+    meter: &mut Meter,
+    mut hit: impl FnMut(&'a str),
+) -> Result<(), Error> {
+    if line.is_ascii() {
+        return Ok(());
+    }
+    for word in line.split(|c: char| !is_foreign(c)) {
+        meter.add(word.len())?;
+        if names.contains(word) {
+            hit(word);
+        }
+    }
+    Ok(())
 }
 
 /// 한 문장의 근거들에 대한 반대 증거. `claim`은 답의 문장
@@ -188,13 +234,18 @@ pub fn related_to_claim(
         }
     };
     add(claim);
+    let mut nameless = false;
     for (r, check) in evidence {
-        add(&check.cited.join("\n"));
+        let cited = check.cited.join("\n");
+        add(&cited);
+        // 근거 줄에 찾을 ASCII 이름이 없으면(`return 3;`) 호출하는 곳이 바뀌어도 알 수 없음.
+        // ASCII가 아닌 낱말은 이름인지 주석의 글인지 가리지 못해 세지 않음
+        nameless |= !names_in(&cited).iter().any(|n| n.is_ascii());
         paths.insert(r.path.clone());
         paths.extend(check.moved_to.iter().map(|m| m.path.clone()));
     }
 
-    if names.len() > MAX_NAMES {
+    if nameless || names.len() > MAX_NAMES || names.iter().any(|n| n.len() >= MAX_TOKEN) {
         complete = false;
     }
     let names: HashSet<&str> = names.iter().take(MAX_NAMES).map(String::as_str).collect();
@@ -284,8 +335,8 @@ fn scan(
     let mut meter = Meter { repo, bytes: 0 };
     let mut all = true;
 
-    // 커밋 설명과 건드린 경로
-    let out = log(&["-z", "--format=%x01%H%x00%B", "--name-status"])?;
+    // 커밋 설명과 건드린 경로. `--raw`는 서브모듈을 모드로 알려 줌
+    let out = log(&["-z", "--format=%x01%H%x00%B", "--raw"])?;
     let mut tokens = out.split(|b| *b == 0).map(String::from_utf8_lossy);
     let mut commit = String::new();
     while let Some(token) = tokens.next() {
@@ -294,11 +345,21 @@ fn scan(
             commit = hash.to_owned();
             order.push(commit.clone());
             let message = tokens.next().unwrap_or_default();
-            all &= mentioned(&message, names, &mut meter, |n| {
+            mentioned(&message, names, &mut meter, |n| {
                 hits.entry(commit.clone()).or_default().insert(n.to_owned());
             })?;
         } else if !token.is_empty() {
             let Some(path) = tokens.next() else { break };
+            // `:옛모드 새모드 …`. 서브모듈 안에서 무엇이 바뀌었는지는 볼 수 없음
+            if token
+                .split(' ')
+                .take(2)
+                .any(|mode| mode.trim_start_matches(':') == "160000")
+            {
+                hits.entry(commit.clone())
+                    .or_default()
+                    .insert(path.clone().into_owned());
+            }
             meter.add(path.len())?;
             if path.len() > MAX_TOKEN || path.matches('/').count() >= MAX_DEPTH {
                 all = false;
@@ -327,9 +388,11 @@ fn scan(
             commit = String::from_utf8_lossy(hash).into_owned();
         } else if matches!(line.first(), Some(b'+' | b'-' | b' ')) {
             let line = String::from_utf8_lossy(line);
-            all &= mentioned(&line, names, &mut meter, |n| {
+            let mut hit = |n: &str| {
                 hits.entry(commit.clone()).or_default().insert(n.to_owned());
-            })?;
+            };
+            mentioned(&line, names, &mut meter, &mut hit)?;
+            mentioned_foreign(&line, names, &mut meter, &mut hit)?;
         }
     }
 
@@ -338,4 +401,35 @@ fn scan(
         .filter_map(|c| hits.remove(&c).map(|m| (c, m)))
         .collect();
     Ok((hits, all))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::Limits;
+    use std::time::Duration;
+
+    /// 마감이 지난 뒤에는 긴 줄을 끝까지 읽지 않음
+    #[test]
+    fn a_passed_deadline_stops_reading_a_long_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = std::process::Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(dir.path())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let repo = Repo::open(dir.path()).unwrap().with_limits(Limits {
+            time: Duration::ZERO,
+            ..Limits::default()
+        });
+        let session = repo.session();
+        let mut meter = Meter {
+            repo: &session,
+            bytes: 0,
+        };
+        let line = "word ".repeat(100_000);
+        let got = mentioned(&line, &HashSet::new(), &mut meter, |_| {});
+        assert!(matches!(got, Err(Error::Timeout)), "{got:?}");
+    }
 }
