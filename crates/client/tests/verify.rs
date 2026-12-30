@@ -361,8 +361,10 @@ fn the_text_says_why_it_could_not_confirm() {
         "{text}"
     );
 
-    git(&f.repo(), &["switch", "-q", "-c", "feat"]);
-    fs::write(f.repo().join("note"), "x\n").unwrap();
+    // 기본 브랜치와 이어지지 않은 이력이라 대신 삼을 커밋이 없음
+    git(&f.repo(), &["switch", "-q", "--orphan", "feat"]);
+    fs::create_dir_all(f.repo().join("src")).unwrap();
+    fs::write(f.repo().join(FILE), "export const MAX_RETRY = 3;\n").unwrap();
     git(&f.repo(), &["add", "-A"]);
     git(&f.repo(), &["commit", "-q", "-m", "가지"]);
     let mut outside = f.input();
@@ -370,6 +372,51 @@ fn the_text_says_why_it_could_not_confirm() {
     let (code, text, _) = f.verify(&outside, &["--fetched"]);
     assert_eq!(code, UNDECIDED, "{text}");
     assert!(text.contains("근거 커밋이 기본 브랜치에 없음"), "{text}");
+}
+
+/// squash로 합친 저장소에서는 근거 커밋과의 차이를 읽었다고 `read`에 적어야 「근거 그대로」
+#[test]
+fn the_difference_from_the_evidence_commit_is_named_and_can_be_read() {
+    let f = Fixture::new();
+    git(&f.repo(), &["switch", "-q", "-c", "feat"]);
+    let read_at = f.commit("src/limit.ts", "const LIMIT = MAX_RETRY * BASE;\n");
+    f.commit("src/base.ts", "export const BASE = 9;\n");
+    git(&f.repo(), &["switch", "-q", "main"]);
+    git(&f.repo(), &["merge", "-q", "--squash", "feat"]);
+    git(&f.repo(), &["commit", "-q", "-m", "squash"]);
+    git(
+        &f.repo(),
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    let merged = git(&f.repo(), &["rev-parse", "HEAD"]);
+
+    let mut input = f.input();
+    input["evidence"][0] = json!({"id": "e1", "kind": "code", "commit": read_at, "path": "src/limit.ts", "lines": [1, 1]});
+    let (code, got) = f.judged(&input);
+    assert_eq!(code, UNDECIDED, "{got}");
+    let name = format!("{read_at}..{merged}");
+    assert_eq!(got["claims"][0]["related"][0]["commit"], name.as_str());
+    assert_eq!(got["evidence"][0]["merged_at"], merged.as_str());
+    let (_, text, _) = f.verify(&input, &["--fetched"]);
+    let shown = format!("git diff {}..{}", &read_at[..12], &merged[..12]);
+    assert!(text.contains(&shown), "{text}");
+
+    input["read"] = json!([name]);
+    let (code, got) = f.judged(&input);
+    assert_eq!(code, OK, "{got}");
+
+    for bad in [
+        "a..b".to_owned(),
+        format!("{merged}..HEAD"),
+        format!("{merged}...{merged}"),
+    ] {
+        input["read"] = json!([bad]);
+        assert_eq!(
+            f.verify(&input, &["--fetched", "--json"]).0,
+            INVALID,
+            "{bad}"
+        );
+    }
 }
 
 /// 맞는 코드 근거와 `extra`를 한 문장에 묶음

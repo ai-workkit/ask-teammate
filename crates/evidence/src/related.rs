@@ -6,7 +6,7 @@
 
 use crate::git::{CommitId, Error, Repo, Session};
 use crate::matcher::Matcher;
-use crate::{CodeCheck, CodeRef};
+use crate::{Anchor, CodeCheck, CodeRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -293,7 +293,7 @@ fn quoted_names(claim: &str) -> HashSet<String> {
 #[derive(Default)]
 struct Wanted {
     names: HashSet<String>,
-    /// 문장의 글에만 있는 ASCII가 아닌 낱말. 바뀐 줄에 홀로 선 곳만 걸림
+    /// 문장의 글에만 있는 ASCII가 아닌 낱말. 문서와 주석 줄에서는 홀로 선 곳만 걸림
     loose: HashSet<String>,
     paths: BTreeSet<String>,
 }
@@ -383,6 +383,24 @@ struct Hit {
     submodules: BTreeSet<String>,
 }
 
+/// 한 번에 읽는 범위
+enum Range {
+    /// 커밋 뒤부터 대상까지의 커밋들
+    Since(CommitId),
+    /// 두 커밋의 차이를 커밋 하나처럼 봄
+    Diff(Anchor),
+}
+
+impl Range {
+    /// 보관하는 이름. 차이는 읽었다고 알릴 때 쓰는 이름이기도 함
+    fn key(&self) -> String {
+        match self {
+            Self::Since(c) => c.as_str().to_owned(),
+            Self::Diff(a) => format!("{}..{}", a.read, a.merged),
+        }
+    }
+}
+
 /// 범위 하나를 끝까지 읽어 찾은 것
 struct Scan {
     /// 이것들로 찾았음
@@ -436,7 +454,7 @@ pub struct History {
     target: CommitId,
     /// 미리 알려 준 문장들의 이름과 경로
     expected: Wanted,
-    /// git dir과 근거 커밋마다
+    /// git dir과 범위마다
     kept: HashMap<(PathBuf, String), Scan>,
     /// 보관한 것이 나온 git 출력의 합. 읽는 바이트의 상한까지만 보관함
     held: u64,
@@ -490,7 +508,7 @@ impl History {
         let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut order = Vec::new();
         let mut scanned = HashSet::new();
-        for (r, _) in evidence {
+        for (r, check) in evidence {
             let since = match repo.resolve_commit(&r.commit) {
                 Ok(Some(since)) => since,
                 Ok(None) | Err(Error::Timeout | Error::OutputTooLarge) => {
@@ -499,26 +517,44 @@ impl History {
                 }
                 Err(e) => return Err(e),
             };
-            // 조상이 아니면 그 뒤의 커밋이라는 말이 성립하지 않음
-            if !matches!(repo.is_ancestor(&since, &self.target), Ok(true)) {
-                complete = false;
-            }
-            if !scanned.insert(since.as_str().to_owned()) {
-                continue;
-            }
-            match self.hits(repo, &since, &wanted) {
-                Ok((hits, all)) => {
-                    complete &= all;
-                    for (commit, matched) in hits {
-                        if !found.contains_key(&commit) {
-                            order.push(commit.clone());
-                        }
-                        found.entry(commit).or_default().extend(matched);
-                    }
+            // 대신 삼은 커밋이 있으면 근거 커밋과의 차이를 보고 그 뒤를 봄
+            let anchor = check.anchor.as_ref().filter(|a| a.read == since.as_str());
+            let merged = match anchor {
+                Some(a) => match repo.resolve_commit(&a.merged) {
+                    Ok(merged) => merged,
+                    Err(Error::Timeout | Error::OutputTooLarge) => None,
+                    Err(e) => return Err(e),
+                },
+                None => None,
+            };
+            let ranges = match (anchor, merged) {
+                (Some(a), Some(merged)) => vec![Range::Diff(a.clone()), Range::Since(merged)],
+                _ => vec![Range::Since(since)],
+            };
+            for range in ranges {
+                // 조상이 아니면 그 뒤의 커밋이라는 말이 성립하지 않음
+                if let Range::Since(c) = &range
+                    && !matches!(repo.is_ancestor(c, &self.target), Ok(true))
+                {
+                    complete = false;
                 }
-                // 다 읽지 못함. 「확인됨」을 주지 않게 표시만 남김
-                Err(Error::OutputTooLarge | Error::Timeout | Error::Git(_)) => complete = false,
-                Err(e) => return Err(e),
+                if !scanned.insert(range.key()) {
+                    continue;
+                }
+                match self.hits(repo, &range, &wanted) {
+                    Ok((hits, all)) => {
+                        complete &= all;
+                        for (commit, matched) in hits {
+                            if !found.contains_key(&commit) {
+                                order.push(commit.clone());
+                            }
+                            found.entry(commit).or_default().extend(matched);
+                        }
+                    }
+                    // 다 읽지 못함. 「확인됨」을 주지 않게 표시만 남김
+                    Err(Error::OutputTooLarge | Error::Timeout | Error::Git(_)) => complete = false,
+                    Err(e) => return Err(e),
+                }
             }
         }
         // 잘린 이력에서는 빠진 커밋이 있을 수 있음
@@ -537,14 +573,14 @@ impl History {
         })
     }
 
-    /// `since` 뒤에서 `wanted`에 걸리는 커밋과, 건너뛴 것이 없는지
+    /// `range`에서 `wanted`에 걸리는 커밋과, 건너뛴 것이 없는지
     fn hits(
         &mut self,
         repo: &Session,
-        since: &CommitId,
+        range: &Range,
         wanted: &Wanted,
     ) -> Result<(Hits, bool), Error> {
-        let key = (repo.git_dir().to_owned(), since.as_str().to_owned());
+        let key = (repo.git_dir().to_owned(), range.key());
         if let Some(scan) = self.kept.get(&key).filter(|s| s.wanted.covers(wanted)) {
             // 다시 읽었을 때와 같이 셈. 마감이 지났거나 남은 바이트가 모자라면 실패
             for bytes in scan.bytes {
@@ -560,7 +596,7 @@ impl History {
         {
             self.reads += 1;
         }
-        let scan = scan(repo, since, &self.target, all)?;
+        let scan = scan(repo, range, &self.target, all)?;
         let out = (scan.pick(wanted), scan.all);
         let size: u64 = scan.bytes.iter().sum();
         if self.held + size <= repo.limits().total_bytes {
@@ -583,18 +619,18 @@ pub fn related_to_claim(
 
 type Hits = Vec<(String, BTreeSet<String>)>;
 
-fn scan(
-    repo: &Session,
-    since: &CommitId,
-    target: &CommitId,
-    wanted: Wanted,
-) -> Result<Scan, Error> {
-    let range = format!("{}..{}", since.as_str(), target.as_str());
-    // 병합 커밋은 부모마다 견줌. 한쪽을 그대로 고른 병합도 드러남
+fn scan(repo: &Session, range: &Range, target: &CommitId, wanted: Wanted) -> Result<Scan, Error> {
+    let (command, ends) = match range {
+        // 병합 커밋은 부모마다 견줌. 한쪽을 그대로 고른 병합도 드러남
+        Range::Since(since) => (
+            ["log", "--diff-merges=separate"],
+            vec![format!("{}..{}", since.as_str(), target.as_str())],
+        ),
+        Range::Diff(a) => (["diff-tree", "-r"], vec![a.read.clone(), a.merged.clone()]),
+    };
     let log = |extra: &[&str]| {
-        let mut args = vec![
-            "log",
-            "--diff-merges=separate",
+        let mut args = command.to_vec();
+        args.extend_from_slice(&[
             "--no-renames",
             "--no-ext-diff",
             "--no-textconv",
@@ -604,9 +640,10 @@ fn scan(
             "--no-color",
             "--encoding=UTF-8",
             "-O/dev/null",
-        ];
+        ]);
         args.extend_from_slice(extra);
-        args.extend_from_slice(&["--end-of-options", &range]);
+        args.push("--end-of-options");
+        args.extend(ends.iter().map(String::as_str));
         repo.run(&args)
     };
     let names: HashSet<&str> = wanted
@@ -625,10 +662,17 @@ fn scan(
     let mut all = true;
 
     // 커밋 설명과 건드린 경로. `--raw`는 서브모듈을 모드로 알려 줌
-    let out = log(&["-z", "--format=%x01%H%x00%B", "--raw"])?;
+    // 두 커밋의 차이에는 커밋 머리가 없음
+    let (format, mut commit): (&[&str], _) = match range {
+        Range::Since(_) => (&["--format=%x01%H%x00%B"], String::new()),
+        Range::Diff(_) => (&[], range.key()),
+    };
+    if !commit.is_empty() {
+        order.push(commit.clone());
+    }
+    let out = log(&[&["-z", "--raw"], format].concat())?;
     let mut bytes = [out.len() as u64, 0];
     let mut tokens = out.split(|b| *b == 0).map(String::from_utf8_lossy);
-    let mut commit = String::new();
     while let Some(token) = tokens.next() {
         let token = token.trim_start_matches('\n');
         if let Some(hash) = token.strip_prefix('\u{1}') {
@@ -674,9 +718,12 @@ fn scan(
     }
 
     // 바뀐 줄. `--text`로 저장소 속성이 차이를 숨기지 못하게 함
-    let out = log(&["-p", "--text", "-U0", "--format=%x01%H"])?;
+    let (format, mut commit): (&[&str], _) = match range {
+        Range::Since(_) => (&["--format=%x01%H"], String::new()),
+        Range::Diff(_) => (&[], range.key()),
+    };
+    let out = log(&[&["-p", "--text", "-U0"], format].concat())?;
     bytes[1] = out.len() as u64;
-    let mut commit = String::new();
     // 지금 읽는 파일의 확장자와, `@@` 앞의 머리인지
     let mut kind = String::new();
     let mut header = true;

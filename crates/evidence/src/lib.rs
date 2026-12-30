@@ -10,7 +10,7 @@ mod other;
 mod related;
 mod verdict;
 
-pub use code::{CodeCheck, CodeRef, Unverifiable, check_code};
+pub use code::{Anchor, Anchors, CodeCheck, CodeRef, Unverifiable, check_code, check_code_with};
 pub use find::{Lines, Mask, Message, Snippet, is_secret_path};
 pub use git::{CommitId, Error, Limits, Repo};
 pub use other::{CommitCheck, TestCheck, check_commit, check_test};

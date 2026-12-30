@@ -2,13 +2,64 @@
 
 use crate::enclosing::{Enclosing, enclosing};
 use crate::git::{Blob, CommitId, Error, Repo, Session, is_repo_path};
-use crate::history::{Step, follow};
+use crate::history::{Step, changes, follow, renamed_from};
 use askt_proto::{EvidenceState, Location};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// 근거로 삼는 줄의 수 상한(시작값)
 const MAX_LINES: u32 = 200;
-/// `changed_by`를 찾을 때 파일을 다시 읽는 커밋 수 상한
+/// `changed_by`와 근거 줄을 넣은 커밋을 찾을 때 파일을 다시 읽는 커밋 수 상한
 const MAX_STEPS: usize = 200;
+/// 대신 삼을 커밋을 찾는 데 근거 하나가 쓰는 시간(시작값)
+const ANCHOR_TIME: Duration = Duration::from_secs(5);
+/// 판정 한 번에서 모든 근거가 합쳐 쓰는 시간(시작값)
+const ANCHOR_TOTAL: Duration = Duration::from_secs(30);
+
+/// 판정 한 번에서 근거들이 함께 쓰는 것: 대신 삼을 커밋을 찾는 남은 시간과 읽어 둔 파일.
+///
+/// 찾기가 오래 걸려도 근거의 줄을 판정할 시간이 남게 함. 다 쓰면 그 뒤의 근거는 찾지 않음
+pub struct Anchors {
+    left: Duration,
+    /// blob id마다의 내용. 읽는 바이트의 상한까지만 둠
+    blobs: HashMap<String, Vec<u8>>,
+    held: u64,
+}
+
+impl Anchors {
+    pub fn new(total: Duration) -> Self {
+        Self {
+            left: total,
+            blobs: HashMap::new(),
+            held: 0,
+        }
+    }
+
+    /// blob에 `snippet`이 있는 곳의 수. 두었다 쓰는 내용도 읽은 것으로 셈
+    fn count(&mut self, repo: &Session, id: &str, snippet: &[&[u8]]) -> Result<usize, Error> {
+        if let Some(content) = self.blobs.get(id) {
+            repo.charge(content.len() as u64)?;
+            return Ok(matches(repo, content, snippet)?.len());
+        }
+        let content = repo.run(&["cat-file", "blob", id])?;
+        let size = content.len() as u64;
+        if size > repo.limits().file_bytes {
+            return Err(Error::OutputTooLarge);
+        }
+        let found = matches(repo, &content, snippet)?.len();
+        if self.held + size <= repo.limits().total_bytes {
+            self.held += size;
+            self.blobs.insert(id.to_owned(), content);
+        }
+        Ok(found)
+    }
+}
+
+impl Default for Anchors {
+    fn default() -> Self {
+        Self::new(ANCHOR_TOTAL)
+    }
+}
 
 /// 기록에 적힌 코드 근거. 모든 값이 믿지 못할 입력
 #[derive(Debug, Clone)]
@@ -41,6 +92,15 @@ pub enum Unverifiable {
     NotOnTarget,
 }
 
+/// 근거 커밋이 기본 브랜치에 없을 때 대신 삼은 자리. 둘 다 전체 해시
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Anchor {
+    /// 근거 커밋
+    pub read: String,
+    /// 같은 줄이 있는 기본 브랜치의 커밋. `read`와의 차이도 읽을 관련 변경
+    pub merged: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct CodeCheck {
     pub state: EvidenceState,
@@ -57,6 +117,8 @@ pub struct CodeCheck {
     pub cited: Vec<String>,
     /// 근거 줄을 감싼 정의의 이름. 이것도 반대 증거를 찾는 데 씀
     pub(crate) enclosing: Enclosing,
+    /// 근거 커밋은 기본 브랜치에 없지만 같은 줄을 기본 브랜치에서 하나로 짚었음
+    pub anchor: Option<Anchor>,
 }
 
 impl CodeCheck {
@@ -70,6 +132,7 @@ impl CodeCheck {
             changed_by: Vec::new(),
             cited: Vec::new(),
             enclosing: Enclosing::default(),
+            anchor: None,
         }
     }
 
@@ -127,7 +190,18 @@ fn matches(repo: &Session, content: &[u8], snippet: &[&[u8]]) -> Result<Vec<u32>
 
 /// `r`이 `target`에서도 맞는지 판정함
 pub fn check_code(repo: &Repo, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Error> {
-    match judge(&repo.session(), target, r) {
+    check_code_with(repo, target, r, &mut Anchors::default())
+}
+
+/// 여러 근거를 판정할 때. `anchors`를 함께 쓰면 같은 파일을 다시 읽지 않고,
+/// 대신 삼을 커밋을 찾는 시간이 모두 합쳐 상한을 넘지 않음
+pub fn check_code_with(
+    repo: &Repo,
+    target: &CommitId,
+    r: &CodeRef,
+    anchors: &mut Anchors,
+) -> Result<CodeCheck, Error> {
+    match judge(&repo.session(), target, r, anchors) {
         Err(Error::OutputTooLarge | Error::Timeout) => {
             Ok(CodeCheck::unverifiable(Unverifiable::Limit))
         }
@@ -135,7 +209,12 @@ pub fn check_code(repo: &Repo, target: &CommitId, r: &CodeRef) -> Result<CodeChe
     }
 }
 
-fn judge(repo: &Session, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Error> {
+fn judge(
+    repo: &Session,
+    target: &CommitId,
+    r: &CodeRef,
+    anchors: &mut Anchors,
+) -> Result<CodeCheck, Error> {
     use Unverifiable as U;
 
     if !is_repo_path(&r.path) {
@@ -234,6 +313,8 @@ fn judge(repo: &Session, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Er
         )?);
     }
 
+    // 근거 커밋과 지금 파일 모두에서 줄이 한 곳일 때의 지금 경로
+    let mut single = None;
     let mut check = match found {
         Some((path, at, same_blob)) => {
             let twins = match &original {
@@ -247,6 +328,9 @@ fn judge(repo: &Session, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Er
             } else {
                 None
             };
+            if at.len() == 1 && twins == 1 {
+                single = Some(path.clone());
+            }
             match line {
                 Some(line) => {
                     let start = line as usize - 1;
@@ -285,24 +369,142 @@ fn judge(repo: &Session, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Er
     if let Some(c) = &commit {
         check.commit_found = true;
         check.on_target = repo.is_ancestor(c, target)?;
+        if !check.on_target
+            && let Some(path) = single
+        {
+            // 못 정하면 그대로 낮게 둠. 상한에 닿아도 줄의 판정은 남김
+            let started = Instant::now();
+            let limited = repo.within(ANCHOR_TIME.min(anchors.left));
+            let found = anchor(&limited, anchors, c, target, &r.path, &path, &snippet);
+            anchors.left = anchors.left.saturating_sub(started.elapsed());
+            check.anchor = match found {
+                Ok(anchor) => anchor,
+                Err(Error::OutputTooLarge | Error::Timeout | Error::Git(_)) => None,
+                Err(e) => return Err(e),
+            };
+        }
     }
     Ok(check)
 }
 
+/// `commit`의 `path`에 `snippet`이 있는 곳의 수
+fn count(repo: &Session, commit: &str, path: &str, snippet: &[&[u8]]) -> Result<usize, Error> {
+    match repo.file(commit, path)? {
+        Some(b) => Ok(matches(repo, &b.content, snippet)?.len()),
+        None => Ok(0),
+    }
+}
+
+/// squash처럼 근거 커밋 `read`가 기본 브랜치에 없을 때 대신 삼을 커밋.
+///
+/// 기본 브랜치에 그 줄을 넣은 커밋을 고름. 근거 커밋이 갈라지기 전에 이미 있던 줄이면
+/// 갈라진 자리를 고름. 어느 것이든 `read`와의 차이와 그 뒤의 커밋을 함께 살펴야 함
+fn anchor(
+    repo: &Session,
+    anchors: &mut Anchors,
+    read: &CommitId,
+    target: &CommitId,
+    old_path: &str,
+    path: &str,
+    snippet: &[&[u8]],
+) -> Result<Option<Anchor>, Error> {
+    // 잘린 이력에서는 넣은 커밋처럼 보이는 것이 잘린 자리일 수 있음
+    if repo.is_shallow()? {
+        return Ok(None);
+    }
+    // 이어지지 않은 이력이거나 갈라진 자리가 여럿이면 정하지 않음
+    let Some(base) = repo.merge_base(read, target)? else {
+        return Ok(None);
+    };
+    let Some(put) = put_in(repo, anchors, target, path, snippet)? else {
+        return Ok(None);
+    };
+    let Some(put) = repo.resolve_commit(&put)? else {
+        return Ok(None);
+    };
+    let merged = if repo.is_ancestor(&put, read)? {
+        if count(repo, base.as_str(), old_path, snippet)? != 1 {
+            return Ok(None);
+        }
+        base
+    } else {
+        put
+    };
+    Ok(Some(Anchor {
+        read: read.as_str().to_owned(),
+        merged: merged.as_str().to_owned(),
+    }))
+}
+
+/// `target`의 본선에서 `snippet`을 마지막으로 넣은 커밋.
+///
+/// 그 뒤로 지금까지 늘 한 곳이어야 함. 두 곳이 된 적이 있으면 지금 남은 것이 어느 것인지
+/// 알 수 없어 `None`
+fn put_in(
+    repo: &Session,
+    anchors: &mut Anchors,
+    target: &CommitId,
+    path: &str,
+    snippet: &[&[u8]],
+) -> Result<Option<String>, Error> {
+    let mut path = path.to_owned();
+    let mut tip = target.as_str().to_owned();
+    let mut left = MAX_STEPS;
+    // 이웃한 커밋은 blob을 나눠 가져 한 번만 셈
+    let mut counted: HashMap<String, usize> = HashMap::new();
+    loop {
+        let mut count_of = |id: &Option<String>| -> Result<usize, Error> {
+            let Some(id) = id else { return Ok(0) };
+            if let Some(n) = counted.get(id) {
+                return Ok(*n);
+            }
+            let n = anchors.count(repo, id, snippet)?;
+            counted.insert(id.clone(), n);
+            Ok(n)
+        };
+        let mut renamed = None;
+        for change in changes(repo, &tip, &path, left)? {
+            left -= 1;
+            if count_of(&change.new)? != 1 {
+                return Ok(None);
+            }
+            // 첫 커밋
+            if !change.parent {
+                return Ok(Some(change.commit));
+            }
+            let parent = format!("{}^", change.commit);
+            match count_of(&change.old)? {
+                1 => continue,
+                0 if change.old.is_none() => match renamed_from(repo, &change.commit, &path)? {
+                    Some(old) => match count(repo, &parent, &old, snippet)? {
+                        0 => return Ok(Some(change.commit)),
+                        1 => {
+                            renamed = Some((parent, old));
+                            break;
+                        }
+                        _ => return Ok(None),
+                    },
+                    None => return Ok(Some(change.commit)),
+                },
+                0 => return Ok(Some(change.commit)),
+                _ => return Ok(None),
+            }
+        }
+        match renamed {
+            Some((parent, old)) if left > 0 => (tip, path) = (parent, old),
+            _ => return Ok(None),
+        }
+    }
+}
+
 /// 근거 줄의 수를 줄인 커밋. 못 찾으면 파일을 건드린 커밋 모두
 fn changed_by(repo: &Session, steps: &[Step], snippet: &[&[u8]]) -> Result<Vec<String>, Error> {
-    let count = |rev: &str, path: &str| -> Result<usize, Error> {
-        match repo.file(rev, path)? {
-            Some(b) => Ok(matches(repo, &b.content, snippet)?.len()),
-            None => Ok(0),
-        }
-    };
     let mut out = Vec::new();
     let skipped = steps.len().saturating_sub(MAX_STEPS);
     for step in &steps[skipped..] {
-        let before = count(&format!("{}^", step.commit), &step.before)?;
+        let before = count(repo, &format!("{}^", step.commit), &step.before, snippet)?;
         let after = match &step.after {
-            Some(path) => count(&step.commit, path)?,
+            Some(path) => count(repo, &step.commit, path, snippet)?,
             None => 0,
         };
         if after < before {
@@ -313,4 +515,62 @@ fn changed_by(repo: &Session, steps: &[Step], snippet: &[&[u8]]) -> Result<Vec<S
         out = steps[skipped..].iter().map(|s| s.commit.clone()).collect();
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    /// 같은 파일의 근거들은 파일의 판마다 한 번만 읽음
+    #[test]
+    fn evidence_in_one_file_reads_each_version_once() {
+        let dir = std::env::temp_dir().join(format!("askt-anchors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let commit = |content: &str, message: &str| {
+            std::fs::write(dir.join("a"), content).unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-qm", message, "--allow-empty"]);
+            git(&["rev-parse", "HEAD"])
+        };
+        git(&["init", "-q", "-b", "main"]);
+        commit("x\n", "처음");
+        git(&["switch", "-q", "-c", "feat"]);
+        let read = commit("first = 1\nsecond = 2\n", "가지");
+        git(&["switch", "-q", "main"]);
+        git(&["merge", "-q", "--squash", "feat"]);
+        commit("first = 1\nsecond = 2\n", "squash");
+        let target = commit("first = 1\nsecond = 2\nthird = 3\n", "뒤");
+
+        let repo = Repo::open(&dir).unwrap();
+        let target = repo.resolve_commit(&target).unwrap().unwrap();
+        let mut anchors = Anchors::default();
+        for line in [1, 2] {
+            let r = CodeRef {
+                commit: read.clone(),
+                path: "a".into(),
+                lines: [line, line],
+                text: None,
+            };
+            let check = check_code_with(&repo, &target, &r, &mut anchors).unwrap();
+            assert!(check.anchor.is_some(), "{line}");
+            // 지금, squash, 그 앞의 판
+            assert_eq!(anchors.blobs.len(), 3, "{line}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
