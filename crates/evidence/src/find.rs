@@ -34,17 +34,43 @@ pub struct Message {
     pub text: String,
 }
 
-/// 이름에 이것이 든 파일은 소스 파일일 수 있음
-const SECRET_STEMS: [&str; 3] = ["credentials", "secrets", "service-account"];
+/// 이 낱말이 든 이름은 비밀값을 두는 곳으로 봄
+const SECRET_WORDS: [&str; 6] = [
+    "secret",
+    "secrets",
+    "credential",
+    "credentials",
+    "password",
+    "passwords",
+];
 
-/// 값을 적어 두는 일이 드문 소스 파일의 확장자. 셸 스크립트와 문서는 애매해 넣지 않음
-const SOURCE: [&str; 17] = [
-    "c", "cc", "cpp", "cs", "go", "h", "java", "js", "jsx", "kt", "php", "py", "rb", "rs", "swift",
-    "ts", "tsx",
+/// 위 낱말이 든 이름이라도 남기는 소스와 문서의 확장자. 내용은 가림을 거침.
+/// 셸 스크립트와 자료 파일은 값을 적어 두기 쉬워 넣지 않음
+const SOURCE: [&str; 21] = [
+    "c", "cc", "cjs", "cpp", "cs", "go", "h", "java", "js", "jsx", "kt", "md", "mjs", "php", "py",
+    "rb", "rs", "swift", "ts", "tsx", "vue",
+];
+
+/// 비밀값이 든 파일의 정해진 이름
+const SECRET_FILES: [&str; 14] = [
+    ".docker",
+    ".kube",
+    ".aws",
+    ".ssh",
+    ".my.cnf",
+    ".s3cfg",
+    ".secret",
+    ".secrets",
+    "env",
+    "auth.json",
+    "key.properties",
+    "keystore.properties",
+    "rclone.conf",
+    ".htpasswd",
 ];
 
 /// 점으로 나눈 둘째 조각부터 어디에 있어도 비밀 파일로 봄. `server.key.bak`, `x.tfstate.backup`
-const SECRET_EXTENSIONS: [&str; 19] = [
+const SECRET_EXTENSIONS: [&str; 20] = [
     "pem",
     "key",
     "p8",
@@ -64,6 +90,7 @@ const SECRET_EXTENSIONS: [&str; 19] = [
     "pgpass",
     "htpasswd",
     "dockercfg",
+    "asc",
 ];
 
 /// 저장소의 글을 내보내기 전에 가리는 일. 파일과 설명은 자르기 전의 전체를 넘김.
@@ -77,30 +104,54 @@ fn has_private_key(text: &[u8]) -> bool {
         .any(|header| text.windows(header.len()).any(|w| w == *header))
 }
 
+/// `wg0.conf`처럼 열쇠가 든 WireGuard 설정
+fn is_wireguard(name: &str) -> bool {
+    name.strip_prefix("wg")
+        .and_then(|rest| rest.strip_suffix(".conf"))
+        .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 이름을 `-`, `_`, `.`로 나눈 낱말로 봄. `client_secret.json`, `service-account.yaml`
+fn has_secret_word(name: &str) -> bool {
+    let words: Vec<&str> = name.split(['-', '_', '.']).collect();
+    let pair = |first: &str, second: &str| words.windows(2).any(|w| w == [first, second]);
+    words.iter().any(|w| SECRET_WORDS.contains(w))
+        || words.contains(&"serviceaccount")
+        || pair("service", "account")
+        || pair("private", "key")
+}
+
 /// 비밀값을 두는 파일이나 폴더. 대소문자를 가리지 않음
 pub fn is_secret_path(path: &str) -> bool {
-    let mut parts = path.split('/').map(str::to_ascii_lowercase).peekable();
-    while let Some(part) = parts.next() {
-        let part = part.trim_end_matches('~');
-        let mut pieces = part.split('.');
-        let stem = pieces.next().unwrap_or_default();
-        let starts = [".env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
-        // 같은 이름의 소스 파일은 남김. 폴더는 안에 무엇이 있을지 몰라 뺌
-        let source = parts.peek().is_none()
-            && part
-                .rsplit_once('.')
-                .is_some_and(|(_, extension)| SOURCE.contains(&extension));
-        if pieces.any(|p| SECRET_EXTENSIONS.contains(&p))
-            || starts.iter().any(|s| part.starts_with(s))
-            || stem == "kubeconfig"
-            || part == ".docker"
-            || part.starts_with(".docker.")
-            || (!source && SECRET_STEMS.iter().any(|s| part.starts_with(s)))
-        {
-            return true;
-        }
-    }
-    false
+    let path = path.to_ascii_lowercase();
+    let file = path.rsplit('/').next().unwrap_or_default();
+    let source = file
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| SOURCE.contains(&extension));
+    format!("/{path}").ends_with("/.config/gh/hosts.yml")
+        || path.split('/').any(|part| {
+            let part = part.trim_end_matches('~');
+            let mut pieces = part.split('.');
+            let stem = pieces.next().unwrap_or_default();
+            let starts = [
+                ".env",
+                "env.",
+                ".vault",
+                ".docker.",
+                "id_rsa",
+                "id_dsa",
+                "id_ecdsa",
+                "id_ed25519",
+            ];
+            pieces.any(|p| SECRET_EXTENSIONS.contains(&p))
+                || (starts.iter().any(|s| part.starts_with(s)) && !(source && stem == "env"))
+                || SECRET_FILES.contains(&part)
+                || stem == "kubeconfig"
+                || part.ends_with("_rsa")
+                || part.ends_with("deploy_key")
+                || is_wireguard(part)
+                || (!source && has_secret_word(part))
+        })
 }
 
 /// AI와 화면에 낼 수 없는 경로
@@ -348,6 +399,39 @@ mod tests {
     #[test]
     fn key_and_env_files_are_recognized_in_any_folder() {
         for path in [
+            "secret.yaml",
+            "db-secret.yaml",
+            "app-secrets.yaml",
+            ".secret",
+            ".secrets",
+            "prod-credentials.json",
+            "credential.json",
+            "client_secret.json",
+            "client_secret_123.apps.googleusercontent.com.json",
+            "service_account.json",
+            "gcp-service-account.json",
+            "env",
+            "env.production",
+            "env.sh",
+            ".kube/config",
+            ".aws/config",
+            ".vault-token",
+            ".vault_pass",
+            "deploy_rsa",
+            "home/.config/gh/hosts.yml",
+            ".my.cnf",
+            ".s3cfg",
+            "passwords.txt",
+            "private_key.txt",
+            "private-key.txt",
+            "key.properties",
+            "keystore.properties",
+            "rclone.conf",
+            "wg0.conf",
+            "pgp.asc",
+            "github_deploy_key",
+            "auth.json",
+            "src/secrets/values.yaml",
             ".env",
             "app/.env.local",
             "prod.env",
@@ -364,10 +448,8 @@ mod tests {
             "config/Credentials.yml",
             "credentials",
             "secrets/token.txt",
-            "secrets/loader.rs",
             "secrets.json",
             "secrets.sh",
-            "Secrets.md",
             "service-account.json",
             "gcp/service-account-prod.yaml",
             ".npmrc",
@@ -390,6 +472,17 @@ mod tests {
             assert!(is_secret_path(path), "{path}");
         }
         for path in [
+            "src/secrets/loader.rs",
+            "packages/credentials/index.mjs",
+            "src/secrets/README.md",
+            "app/secrets/Form.vue",
+            "docs/password-policy.md",
+            "src/env.ts",
+            "src/secret_store.py",
+            "nginx.conf",
+            "src/rsa.rs",
+            "config/environment.yml",
+            "tokenizer.json",
             "src/keyboard.ts",
             "src/key.rs",
             "environment.md",

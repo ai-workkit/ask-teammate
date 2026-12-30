@@ -32,6 +32,22 @@ fn fill(template: &str) -> (String, Vec<String>) {
     (text, parts)
 }
 
+/// 줄 수를 지키는 가림의 결과. 줄바꿈을 빼면 `text`와 같고 줄 수는 원문과 같은지도 봄
+fn mask(r: &Redactor, text: &str) -> String {
+    let kept = r.text_keeping_lines(text);
+    assert_eq!(
+        kept.replace('\n', ""),
+        r.text(text).replace('\n', ""),
+        "{text}"
+    );
+    assert_eq!(
+        kept.matches('\n').count(),
+        text.matches('\n').count(),
+        "{text}"
+    );
+    kept
+}
+
 const LEAKS: &[&str] = &[
     // 대화와 마크다운
     "비밀번호: {V}",
@@ -313,7 +329,7 @@ fn nothing_leaks() {
     for template in LEAKS {
         let (text, parts) = fill(template);
         assert!(!parts.is_empty(), "{template}: 값 자리가 없음");
-        let masked = r.text(&text);
+        let masked = mask(&r, &text);
         if parts.iter().any(|part| masked.contains(part)) {
             leaked.push(format!("{template} -> {masked}"));
         }
@@ -468,7 +484,7 @@ fn nothing_hides_behind_a_skipped_form() {
             for joint in ["\\n", "\\t", "\\r\\n", ",", ";", " "] {
                 for secret in secrets {
                     let (text, parts) = fill(&format!("{name}{form}{joint}{secret}"));
-                    let masked = r.text(&text);
+                    let masked = mask(&r, &text);
                     if parts.iter().any(|part| masked.contains(part)) {
                         leaked.push(format!("{text} -> {masked}"));
                     }
@@ -525,7 +541,7 @@ fn nothing_hides_in_an_unfinished_form() {
                 continue;
             }
             let (text, parts) = fill(&format!("{name}{opener}{value}"));
-            let masked = r.text(&text);
+            let masked = mask(&r, &text);
             if parts.iter().any(|part| masked.contains(part)) {
                 leaked.push(format!("{text} -> {masked}"));
             }
@@ -575,7 +591,7 @@ fn nothing_hides_next_to_a_known_word() {
                     format!("{name}{{V}}{joint}{word}"),
                 ] {
                     let (text, parts) = fill(&form);
-                    let masked = r.text(&text);
+                    let masked = mask(&r, &text);
                     if parts.iter().any(|part| masked.contains(part)) {
                         leaked.push(format!("{text} -> {masked}"));
                     }
@@ -590,4 +606,35 @@ fn nothing_hides_next_to_a_known_word() {
         leaked.len(),
         shown.join("\n")
     );
+}
+
+/// 여러 줄에 걸친 값은 표시 뒤에 줄바꿈이 남아 뒤의 줄이 제자리에 있음
+#[test]
+fn masking_that_spans_lines_keeps_every_later_line_in_place() {
+    let header = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+    let footer = ["-----END ", "PRIVATE KEY-----"].concat();
+    let value = ["Zx9qLm2", "Vt7bR4kW"].concat();
+    let body = [value.as_str(); 3].join("\n");
+    let known = ["first-part-Q7", "second-part-Z3"].join("\n");
+    let joined = format!("export DB_PASSWORD={}\\\n{}", &value[..7], &value[7..]);
+    let r = Redactor::new([known.as_str()]);
+    let cases = [
+        format!("a\n{header}\n{body}\n{footer}\nlast"),
+        // 꼬리가 없으면 끝까지 가림
+        format!("a\n{header}\n{body}\nlast\n"),
+        format!("a\n{known}\nb\n{known}\nlast"),
+        format!("{joined}\nlast"),
+        format!("{known} password={value}\n{header}\n{body}\n{footer}\n{known}\nlast"),
+        format!("\r\n{header}\r\n{body}\r\n{footer}\r\nlast"),
+    ];
+    for text in cases {
+        let kept = mask(&r, &text);
+        assert!(!kept.contains(&value), "{kept}");
+        assert!(!kept.contains("second-part"), "{kept}");
+        // 끝 줄이 남는 글에서는 원문과 같은 줄 번호에 있음
+        if kept.ends_with("last") {
+            let line = text.split('\n').count() - 1;
+            assert_eq!(kept.split('\n').nth(line), Some("last"), "{kept}");
+        }
+    }
 }

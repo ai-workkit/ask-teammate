@@ -5,13 +5,14 @@
 
 use crate::ai::{Claude, Failed};
 use crate::verify::{
-    Checked, Failure, InEvidence, Judge, MEANING, UNDECIDED, clean, git_failure, invalid, label,
-    report, short,
+    Checked, Failure, InEvidence, Judge, UNDECIDED, clean, git_failure, invalid, label, report,
+    short,
 };
 use askt_evidence::{
     CodeCheck, CodeRef, History, Mask, Message, Repo, Search, Snippet, claim_status,
 };
 use askt_proto::{EvidenceKind, Status};
+use askt_redact::Redactor;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
@@ -49,7 +50,8 @@ const USAGE: &str = "사용법: askt ask --local [<옵션>] \"<질문>\"
 원격 기본 브랜치의 커밋에서 근거를 찾음. AI에게는 도구를 주지 않고 질문, 파일 경로
 목록, 찾은 조각만 넘김. 기록은 아직 보지 않음
 
-종료 코드: 0 모든 문장이 근거 그대로, 2 모름이나 확인 못 함, 3 명령이나 입력이 잘못됨
+종료 코드: 0 답이 있고 모든 문장에 근거 줄이 있음(문장이 맞다는 뜻이 아님),
+2 모름이나 확인 못 함, 3 명령이나 입력이 잘못됨
 ";
 
 /// 저장소의 글은 JSON 값으로만 넣어 구분을 흉내 낼 수 없게 함
@@ -181,14 +183,37 @@ fn terms_of(question: &str, suggested: &Value) -> Vec<String> {
     out
 }
 
-type Masker = Box<dyn Fn(&str) -> String>;
+/// 이름이 이렇게 끝나거나 `_`로 나눈 조각이 이런 환경 변수의 값은 비밀값으로 알고 가림
+const SECRET_NAMES: [&str; 11] = [
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "KEY",
+    "PASS",
+    "PW",
+    "AUTH",
+    "CREDENTIAL",
+    "CREDENTIALS",
+    "COOKIE",
+];
 
-/// 저장소의 글과 질문이 AI와 화면으로 나가기 전에 거치는 가림.
-///
-/// TODO(#22): `askt_redact`를 여기에 이음. 줄 수를 지키는 가림이어야 함. 잇기 전에는 저장소의
-/// 글을 보내지 않고 오류로 끝남
-fn masker() -> Option<Masker> {
-    None
+fn is_secret_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.split('_').any(|part| SECRET_NAMES.contains(&part))
+        || ["TOKEN", "SECRET", "PASSWORD", "APIKEY"]
+            .iter()
+            .any(|end| name.ends_with(end))
+}
+
+/// 저장소의 글과 질문이 AI와 화면으로 나가기 전에 거치는 가림. 줄 수를 지킴.
+/// 이 프로세스의 환경에 있는 비밀값과 모양으로 찾은 값을 가림
+fn masker() -> impl Fn(&str) -> String {
+    let known = std::env::vars_os().filter_map(|(name, value)| {
+        is_secret_name(name.to_str()?).then(|| value.into_string().ok())?
+    });
+    let redactor = Redactor::new(known);
+    move |text| redactor.text_keeping_lines(text)
 }
 
 /// AI에게 번호를 붙여 보여 주는 근거. 안의 글은 원문이며 근거 판정에만 그대로 씀
@@ -279,9 +304,41 @@ fn words(text: &str) -> BTreeSet<String> {
     out
 }
 
+/// 근거의 글에서 수와 단위를 견주는 낱말을 더함. `30s`는 `30`과 `s`, `30_000`은 `30000`,
+/// `10 MB`는 `10mb`. 숫자로 시작하지 않는 이름(`sha256`)은 나누지 않음
+fn add_quantities(text: &str, out: &mut BTreeSet<String>) {
+    let mut number: Option<String> = None;
+    for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if token.is_empty() {
+            continue;
+        }
+        let token = token.to_ascii_lowercase();
+        if let Some(n) = number.take()
+            && token.len() <= 3
+            && token.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            out.insert(n + &token);
+        }
+        if !token.starts_with(|c: char| c.is_ascii_digit()) {
+            continue;
+        }
+        let digits = |c: char| c.is_ascii_digit() || c == '_';
+        let (value, unit) = token.split_at(token.find(|c| !digits(c)).unwrap_or(token.len()));
+        let value: String = value.chars().filter(|c| *c != '_').collect();
+        if unit.is_empty() {
+            number = Some(value.clone());
+        } else if unit.bytes().all(|b| b.is_ascii_alphabetic()) {
+            out.insert(format!("{value}{unit}"));
+            out.insert(unit.to_owned());
+        }
+        out.insert(value);
+    }
+}
+
 /// 문장의 숫자, 영문 이름, 경로의 조각이 모두 근거의 글에 낱말로 있는지
 fn grounded(claim: &str, evidence: &str) -> bool {
-    let have = words(evidence);
+    let mut have = words(evidence);
+    add_quantities(evidence, &mut have);
     claim
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|t| !t.is_empty())
@@ -290,7 +347,27 @@ fn grounded(claim: &str, evidence: &str) -> bool {
 
 fn asks_why(question: &str) -> bool {
     let q = question.to_lowercase();
-    ["왜", "이유", "까닭", "why"].iter().any(|w| q.contains(w))
+    [
+        "왜",
+        "이유",
+        "까닭",
+        "배경",
+        "어째서",
+        "때문",
+        "의도",
+        "why",
+    ]
+    .iter()
+    .any(|w| q.contains(w))
+}
+
+/// 문장 아래의 표시. `ask`의 문장은 AI가 쓴 것이라 근거가 낡지 않아도 맞다고 말하지 않음.
+/// 「근거 그대로」는 `askt verify`만 씀
+fn mark(status: &Status) -> &'static str {
+    match status {
+        Status::Confirmed => "근거 줄은 있음, 문장이 맞는지는 확인하지 않음",
+        other => label(other),
+    }
 }
 
 struct Judged {
@@ -376,26 +453,30 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
         model: o.model.clone(),
         path,
     };
-    // 가림이 없으면 저장소의 글을 하나도 보내지 않음
-    let mask = masker().ok_or_else(|| Failure {
-        code: UNDECIDED,
-        message: "저장소의 글을 가리는 단계가 아직 없어 AI에 보내지 않음".to_owned(),
-    })?;
-    let mask: Mask = &*mask;
+    let mask: Mask = &masker();
     let mut spent = Spent::default();
     let outcome = think(o, mask, &claude, &target, deadline, &mut spent)?;
 
     let mut out = String::from("이 저장소에서만 찾음. 기록은 보지 않음\n\n");
     let status = Status::lowest(outcome.claims.iter().map(|c| &c.status));
     if outcome.claims.is_empty() {
-        let why = outcome.stopped.as_deref().unwrap_or("근거를 찾지 못함");
+        let why = outcome
+            .stopped
+            .as_deref()
+            .unwrap_or(if outcome.dropped > 0 {
+                "답은 있었으나 근거 확인에 걸려 뺌"
+            } else if outcome.found.is_empty() {
+                "근거를 찾지 못함"
+            } else {
+                "찾은 근거로는 알 수 없음"
+            });
         let _ = writeln!(out, "  모름: {}", clean(why));
     }
     let mut cited = BTreeSet::new();
     for claim in &outcome.claims {
-        let _ = writeln!(out, "  {}", clean(&claim.text));
+        let _ = writeln!(out, "  {}", clean(&mask(&claim.text)));
         let numbers: String = claim.numbers.iter().map(|n| format!("[{n}]")).collect();
-        let _ = writeln!(out, "    {} {numbers}", label(&claim.status));
+        let _ = writeln!(out, "    {} {numbers}", mark(&claim.status));
         cited.extend(claim.numbers.iter().copied());
     }
     if !cited.is_empty() {
@@ -432,19 +513,19 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
         let _ = writeln!(out, "\n  근거 확인에 걸려 뺀 문장 {}개", outcome.dropped);
     }
     if asks_why(&o.question) && !outcome.claims.is_empty() {
-        out.push_str("\n  까닭을 묻는 질문임. 저장소의 글만으로는 「근거 그대로」를 내지 않음\n");
+        out.push_str("\n  까닭을 묻는 질문임. 저장소의 글만으로는 확인 못 함으로 냄\n");
     }
     let _ = write!(
         out,
         "\n{} {} 기준",
-        clean(&reference),
+        clean(&mask(&reference)),
         short(target.as_str())
     );
     if !o.fetched {
         out.push_str(". 원격을 방금 받지 않음(`git fetch` 뒤 `--fetched`)");
     }
     if !outcome.claims.is_empty() {
-        let _ = write!(out, "\n{MEANING}. AI가 쓴 답이며 사람이 확인하지 않음");
+        out.push_str("\nAI가 쓴 답이며 사람이 확인하지 않음");
     }
     let more = if spent.unknown {
         " 이상(알리지 않고 끝난 호출이 있음)"
