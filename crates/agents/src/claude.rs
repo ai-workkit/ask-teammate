@@ -82,14 +82,19 @@ enum Piece<'a> {
     Typed(&'a str),
     Pasted(&'a str),
     BashInput(&'a str),
+    /// 어디까지가 누구의 글인지 가릴 수 없는 부분
+    Ambiguous(&'a str),
     /// 도구가 붙였거나 명령이 낸 글. 사람의 말에서 뺌
     Dropped(&'static str),
 }
 
 const PASTED: &str = "pasted_content";
+const BASH_INPUT: &str = "bash-input";
 
-/// 도구가 붙이는 태그. `id`가 없어 본문의 가짜 닫는 태그와 가릴 수 없음
-const TOOL_TAGS: &[(&str, &str)] = &[
+/// 아는 태그와, 그 조각을 사람의 말에서 빼고 셀 때의 이름
+const TAGS: &[(&str, &str)] = &[
+    (PASTED, ""),
+    (BASH_INPUT, ""),
     ("ide_opened_file", "attached"),
     ("ide_selection", "attached"),
     ("terminal", "attached"),
@@ -102,20 +107,16 @@ const TOOL_TAGS: &[(&str, &str)] = &[
     ("local-command-caveat", "command-output"),
 ];
 
-/// 태그 속성 길이의 상한. 넘으면 태그로 보지 않음
+/// 태그 속성 길이의 상한
 const ATTRIBUTES: usize = 256;
 
-/// `<name …>`의 이름 뒤를 속성과 나머지로 나눔
-fn end_tag(rest: &str) -> Option<(&str, &str)> {
-    if !rest.starts_with(|c: char| c == '>' || c.is_whitespace()) {
-        return None;
-    }
-    let at = rest.bytes().take(ATTRIBUTES).position(|b| b == b'>')?;
-    Some((&rest[..at], &rest[at + 1..]))
-}
-
-fn open_tag<'a>(text: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
-    end_tag(text.strip_prefix('<')?.strip_prefix(name)?)
+struct Tag<'a> {
+    closing: bool,
+    name: &'static str,
+    why: &'static str,
+    /// 붙여 넣기의 `id`. 다른 태그는 늘 `None`
+    id: Option<&'a str>,
+    len: usize,
 }
 
 fn tag_id(attributes: &str) -> Option<&str> {
@@ -123,115 +124,97 @@ fn tag_id(attributes: &str) -> Option<&str> {
     Some(value.split_once('"')?.0)
 }
 
-/// 닫는 태그의 자리(시작, 끝)
-type Spans = Vec<(usize, usize)>;
-
-/// 붙여 넣기의 닫는 태그는 `id`별로, 도구 태그의 것은 이름별로 한 번에 모음
-fn closers(text: &str) -> (HashMap<Option<&str>, Spans>, Vec<Spans>) {
-    let mut pasted: HashMap<Option<&str>, Spans> = HashMap::new();
-    let mut tools: Vec<Spans> = vec![Vec::new(); TOOL_TAGS.len()];
-    for (at, _) in text.match_indices("</") {
-        let rest = &text[at + 2..];
-        if let Some((attributes, after)) = rest.strip_prefix(PASTED).and_then(end_tag) {
-            let span = (at, text.len() - after.len());
-            pasted.entry(tag_id(attributes)).or_default().push(span);
-            continue;
-        }
-        for (i, (name, _)) in TOOL_TAGS.iter().enumerate() {
-            if let Some((_, after)) = rest.strip_prefix(name).and_then(end_tag) {
-                tools[i].push((at, text.len() - after.len()));
-                break;
-            }
-        }
-    }
-    (pasted, tools)
-}
-
-/// 붙여 넣기를 닫는 자리. `id`가 있으면 같은 `id`의 첫 태그, 없으면 마지막 태그
-fn close_pasted(
-    closers: &HashMap<Option<&str>, Spans>,
-    id: Option<&str>,
-    body: usize,
-) -> Option<(usize, usize)> {
-    let spans = closers.get(&id)?;
-    let found = match id {
-        Some(_) => spans.get(spans.partition_point(|(start, _)| *start < body)),
-        None => spans.last(),
+/// `<`로 시작하는 자리의 아는 태그. 상한 안에서 `>`를 못 찾으면 `Some(None)`
+fn tag_at(text: &str) -> Option<Option<Tag<'_>>> {
+    let rest = text.strip_prefix('<')?;
+    let (closing, rest) = match rest.strip_prefix('/') {
+        Some(rest) => (true, rest),
+        None => (false, rest),
     };
-    found.copied().filter(|(start, _)| *start >= body)
+    let (name, why, rest) = TAGS.iter().find_map(|(name, why)| {
+        let rest = rest.strip_prefix(name)?;
+        rest.starts_with(|c: char| c == '>' || c.is_whitespace())
+            .then_some((*name, *why, rest))
+    })?;
+    let Some(end) = rest.bytes().take(ATTRIBUTES).position(|b| b == b'>') else {
+        return Some(None);
+    };
+    let id = (name == PASTED).then(|| tag_id(&rest[..end])).flatten();
+    let len = text.len() - rest.len() + end + 1;
+    Some(Some(Tag {
+        closing,
+        name,
+        why,
+        id,
+        len,
+    }))
 }
 
 /// 한 덩어리를 직접 쓴 글, 붙여 넣은 글, 도구가 붙인 글로 나눔.
 ///
-/// 본문이 가짜 닫는 태그로 그 뒤를 사람의 말로 만들 수 없게, 붙여 넣기는 `id`가 같은
-/// 태그로만 닫고 도구 태그는 그 이름의 마지막 태그까지로 봄
+/// 애매하면 사람의 말로 적지 않음. 아는 태그가 여닫기 한 쌍씩 차례로 오지 않으면
+/// 첫 태그부터 끝까지를 「누구인지 모름」으로 둠
 fn pieces(text: &str) -> Vec<Piece<'_>> {
-    // 사람이 `!`로 돌린 명령은 덩어리 전체가 그 태그일 때만
-    let whole = text.trim();
-    if let Some((_, body)) = open_tag(whole, "bash-input")
-        && let Some(command) = body.strip_suffix("</bash-input>")
-    {
-        return vec![Piece::BashInput(command.trim())];
-    }
-
-    fn typed<'a>(out: &mut Vec<Piece<'a>>, t: &'a str) {
-        if !t.trim().is_empty() {
-            out.push(Piece::Typed(t.trim()));
+    fn typed<'a>(out: &mut Vec<Piece<'a>>, t: &'a str) -> bool {
+        let t = t.trim();
+        if !t.is_empty() {
+            out.push(Piece::Typed(t));
         }
+        !t.is_empty()
     }
-    let (pasted, mut tools) = closers(text);
-    // 닫힌 붙여 넣기 안의 닫는 태그는 남의 글이므로 도구 태그를 닫지 못함
-    let mut regions: Spans = Vec::new();
-    let mut covered = 0;
-    for (at, _) in text.match_indices('<') {
-        if at >= covered
-            && let Some((attributes, rest)) = open_tag(&text[at..], PASTED)
-            && let Some((_, end)) =
-                close_pasted(&pasted, tag_id(attributes), text.len() - rest.len())
-        {
-            regions.push((at, end));
-            covered = end;
-        }
-    }
-    for spans in &mut tools {
-        spans.retain(|(start, _)| {
-            let i = regions.partition_point(|(from, _)| from <= start);
-            i == 0 || regions[i - 1].1 <= *start
-        });
-    }
-
-    let first = text.len() - text.trim_start().len();
+    let text = text.trim();
     let mut out = Vec::new();
-    // `start`부터가 아직 내보내지 않은 직접 쓴 글
-    let (mut start, mut from) = (0, 0);
-    while let Some(at) = text[from..].find('<').map(|i| from + i) {
-        from = at + 1;
-        let (piece, end) = if let Some((attributes, rest)) = open_tag(&text[at..], PASTED) {
-            let body = text.len() - rest.len();
-            // 닫히지 않은 붙여 넣기는 끝까지 붙여 넣은 글로 봄
-            let (inside, end) =
-                close_pasted(&pasted, tag_id(attributes), body).unwrap_or((text.len(), text.len()));
-            (Piece::Pasted(text[body..inside].trim()), end)
-        } else {
-            let Some((i, why, rest)) = TOOL_TAGS
-                .iter()
-                .enumerate()
-                .find_map(|(i, (name, why))| Some((i, *why, open_tag(&text[at..], name)?.1)))
-            else {
-                continue;
-            };
-            let body = text.len() - rest.len();
-            match tools[i].last().filter(|(close, _)| *close >= body) {
-                Some((_, end)) => (Piece::Dropped(why), *end),
-                // 닫히지 않으면 덩어리를 여는 것만 태그로 봄. 글 가운데의 낱말일 수 있음
-                None if at == first => (Piece::Dropped(why), text.len()),
-                None => continue,
-            }
+    // 열린 조각: 여는 태그, 그 자리
+    let mut open: Option<(Tag<'_>, usize)> = None;
+    // 아직 내보내지 않은 직접 쓴 글의 시작
+    let mut start = 0;
+    // 지금까지의 직접 쓴 글 수와, `id` 없는 태그가 마지막으로 닫힐 때의 수
+    let mut words = 0;
+    let mut closed: HashMap<&str, usize> = HashMap::new();
+    // 첫 태그의 자리. 닫는 태그가 먼저 오면 그 앞도 믿지 않음
+    let mut first = None;
+    let ambiguous = |first: usize| {
+        let mut out = Vec::new();
+        typed(&mut out, &text[..first]);
+        out.push(Piece::Ambiguous(&text[first..]));
+        out
+    };
+    for (at, _) in text.match_indices('<') {
+        let Some(found) = tag_at(&text[at..]) else {
+            continue;
         };
-        typed(&mut out, &text[start..at]);
-        out.push(piece);
-        start = end;
-        from = end;
+        let closing = found.as_ref().is_some_and(|t| t.closing);
+        let first = *first.get_or_insert(if closing { 0 } else { at });
+        let Some(tag) = found else {
+            return ambiguous(first);
+        };
+        match open.take() {
+            None if !tag.closing => {
+                words += usize::from(typed(&mut out, &text[start..at]));
+                // 같은 태그 사이의 글은 앞 조각의 본문일 수 있음
+                if tag.id.is_none() && closed.get(tag.name).is_some_and(|n| words > *n) {
+                    return ambiguous(first);
+                }
+                open = Some((tag, at));
+            }
+            Some((from, begin)) if tag.closing && tag.name == from.name && tag.id == from.id => {
+                let inside = text[begin + from.len..at].trim();
+                let end = at + tag.len;
+                out.push(match from.name {
+                    PASTED => Piece::Pasted(inside),
+                    // 사람이 `!`로 돌린 명령은 덩어리 전체가 그 태그일 때만
+                    BASH_INPUT if begin == 0 && end == text.len() => Piece::BashInput(inside),
+                    BASH_INPUT => return ambiguous(first),
+                    _ => Piece::Dropped(from.why),
+                });
+                closed.insert(from.name, words);
+                start = end;
+            }
+            _ => return ambiguous(first),
+        }
+    }
+    if open.is_some() {
+        return ambiguous(first.unwrap_or(0));
     }
     typed(&mut out, &text[start..]);
     out
@@ -571,6 +554,10 @@ impl Reader {
                     let command = t.to_owned();
                     let outcome = Outcome::Unknown;
                     self.push(meta, What::Command { command, outcome });
+                }
+                Piece::Ambiguous(t) => {
+                    self.skip("ambiguous-tags")?;
+                    self.push(meta, What::Unattributed(t.to_owned()));
                 }
                 Piece::Dropped(why) => self.skip(why)?,
             }
