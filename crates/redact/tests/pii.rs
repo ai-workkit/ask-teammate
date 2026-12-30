@@ -417,3 +417,126 @@ fn minus_sign_splits_numbers() {
         assert_masked(&[(same.clone(), same)]);
     }
 }
+
+/// 붙여 쓴 `17` 번호는 이름표가 있어야 가려지므로 이름표마다 따로 지켜짐
+#[test]
+fn each_resident_label_counts() {
+    let plain = ["17", "0315", "3", "234567"].concat();
+    let cases: Vec<(String, String)> =
+        ["외국인등록 ", "외국인 등록 ", "rrn=", "RRN: ", "Resident "]
+            .iter()
+            .map(|label| {
+                (
+                    format!("{label}{plain}"),
+                    format!("{label}[가림:resident-id]"),
+                )
+            })
+            .collect();
+    assert_masked(&cases);
+}
+
+#[test]
+fn thirty_first_of_a_short_month_is_not_a_date() {
+    let tail = ["1", "234", "567"].concat();
+    let mut cases = Vec::new();
+    for month in ["04", "06", "09", "11"] {
+        let text = format!("90{month}31-{tail}");
+        cases.push((text.clone(), text));
+        cases.push((
+            format!("90{month}30-{tail}"),
+            "[가림:resident-id]".to_owned(),
+        ));
+    }
+    assert_masked(&cases);
+}
+
+#[test]
+fn split_number_followed_by_a_digit_stays() {
+    let (birth, tail) = birth_and_tail();
+    let cases: Vec<(String, String)> = ["-", " "]
+        .iter()
+        .map(|cut| {
+            let text = format!("{birth}{cut}{tail}8");
+            (text.clone(), text)
+        })
+        .collect();
+    assert_masked(&cases);
+}
+
+#[test]
+fn other_blanks_split_numbers() {
+    let (birth, tail) = birth_and_tail();
+    let id = "[가림:resident-id]".to_owned();
+    let phone = "[가림:phone]".to_owned();
+    let mut cases = Vec::new();
+    for blank in [
+        "\t", "\u{a0}", "\u{3000}", "\u{202f}", "\u{2009}", "\u{2007}",
+    ] {
+        cases.push((format!("{birth}{blank}{tail}"), id.clone()));
+        cases.push((format!("{birth}{blank}-{blank}{tail}"), id.clone()));
+        cases.push((format!("010{blank}2345{blank}6789"), phone.clone()));
+        cases.push((format!("010{blank}-{blank}2345-6789"), phone.clone()));
+        cases.push((format!("(02){blank}345-6789"), phone.clone()));
+        cases.push((format!("+82{blank}10{blank}2345{blank}6789"), phone.clone()));
+        cases.push((format!("+1 415{blank}-{blank}555-2671"), phone.clone()));
+    }
+    // diff로 더한 날짜와 IP는 뒤의 빈칸이 달라도 남음
+    for text in ["+2026-12-30\u{a0}10:20:30", "+192.168.100.200\u{3000}8080"] {
+        cases.push((text.to_owned(), text.to_owned()));
+    }
+    assert_masked(&cases);
+}
+
+/// diff로 더한 줄의 날짜는 남음
+#[test]
+fn added_date_columns_stay() {
+    let cases: Vec<(String, String)> = [
+        "+1969-12-29\t1",
+        "+1969-12-29 1",
+        "a\n+2026-12-30\t12\t345\n",
+        "+2026-12-30\t2026-12-31\t1",
+        "+192.168.100.200\t8080\t1",
+    ]
+    .iter()
+    .map(|text| ((*text).to_owned(), (*text).to_owned()))
+    .collect();
+    assert_masked(&cases);
+}
+
+/// 날짜나 IP 뒤 칸의 번호는 가림
+#[test]
+fn a_number_after_an_added_date_is_masked() {
+    let cases: Vec<(String, String)> = ["+1969-12-29\t", "+2026-12-30 ", "a\n+192.168.100.200\t"]
+        .iter()
+        .flat_map(|head| {
+            ["82-10-2345-6789", "82\t10\t2345\t6789", "345-6789"]
+                .iter()
+                .map(move |number| (format!("{head}{number}"), format!("{head}[가림:phone]")))
+        })
+        .collect();
+    assert_masked(&cases);
+}
+
+/// 탭으로 띄워도 전화번호 꼴이면 가림. 정수 열과 구분되지 않으면 가리는 쪽
+#[test]
+fn tabbed_international_numbers_are_masked() {
+    let phone = "[가림:phone]";
+    assert_masked(&[
+        ("+82\t10-2345-6789".to_owned(), phone.to_owned()),
+        ("+82\t10\t2345\t6789".to_owned(), phone.to_owned()),
+        ("a\n+82\t10\t2345\t6789".to_owned(), format!("a\n{phone}")),
+        ("+33\t1\t23\t45\t67\t89".to_owned(), phone.to_owned()),
+        ("+1\t234\t567\t890".to_owned(), phone.to_owned()),
+        (
+            "이름\t+82\t10\t2345\t6789".to_owned(),
+            format!("이름\t{phone}"),
+        ),
+        // 번호 뒤에 한 자리 칸이 이어지는 꼴. 정수 열도 국제 번호와 구분되지 않아 가림
+        ("+12345676789\t0\t8".to_owned(), phone.to_owned()),
+        ("+82\t10\t2345\t6789\t0\t8".to_owned(), phone.to_owned()),
+        ("+1\t0\t3\t4500\t12000".to_owned(), phone.to_owned()),
+        ("x +12345676789\t0\t8".to_owned(), format!("x {phone}")),
+        // 줄 가운데의 날짜 꼴은 예외가 아님
+        ("x +1969-12-29 1".to_owned(), format!("x {phone}")),
+    ]);
+}

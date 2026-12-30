@@ -13,15 +13,19 @@ static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
 /// 붙임표, 긴 줄표, 빼기 기호(U+2212)
 const DASH: &str = "[-‐‑‒–—―－\u{2212}]";
 
+/// 번호를 띄우는 빈칸: 보통 빈칸, 탭, 줄바꿈 없는 빈칸(U+00A0, U+202F, U+2007), 전각 빈칸(U+3000),
+/// 좁은 빈칸(U+2009)
+const BLANK: &str = "[ \t\u{a0}\u{3000}\u{202f}\u{2009}\u{2007}]";
+
 /// 모양이 정해진 번호: 휴대전화, 지역 번호, 070·080·050x
 static FIXED: LazyLock<Regex> = LazyLock::new(|| {
     // 지역 번호와 앞자리
     let code = r"(?:01[016789]|02|0[3-6][1-5]|0(?:70|80|50\d))";
     // 줄표(앞뒤 빈칸 하나까지), 또는 빈칸
-    let cut = format!("(?: ?{DASH} ?| )");
+    let cut = format!("(?:{BLANK}?{DASH}{BLANK}?|{BLANK})");
     re(&[
         // `02)…`, `(010) …`
-        format!(r"\(?{code}\) ?\d{{3,4}}{cut}\d{{4}}"),
+        format!(r"\(?{code}\){BLANK}?\d{{3,4}}{cut}\d{{4}}"),
         format!(r"{code}{cut}\d{{3,4}}{cut}\d{{4}}"),
         r"01[016789]\.\d{3,4}\.\d{4}|010\d{8}".to_owned(),
     ]
@@ -32,15 +36,15 @@ static FIXED: LazyLock<Regex> = LazyLock::new(|| {
 /// 나누지 않고 함께 가림
 static ABROAD: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"\+[1-9](?:(?: ?{DASH} ?|[ .])?(?:\(\d{{1,4}}\)|\d))+"
+        r"\+[1-9](?:(?:{BLANK}?{DASH}{BLANK}?|{BLANK}|\.)?(?:\(\d{{1,4}}\)|\d))+"
     ))
 });
 
-/// diff로 더한 줄의 날짜와 네 칸짜리 IP. 국제 번호가 아님
+/// diff로 더한 줄 맨 앞의 날짜나 네 칸짜리 IP. 그것만 국제 번호가 아니고 뒤의 숫자는 따로 봄
 static DATE_OR_IP: LazyLock<Regex> = LazyLock::new(|| {
     let octet = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)";
     re(&format!(
-        r"^\+(?:20\d\d-\d\d-\d\d|{octet}(?:\.{octet}){{3}})(?: |$)"
+        r"^\+(?:(?:19|20)\d\d-\d\d-\d\d|{octet}(?:\.{octet}){{3}})(?:{BLANK}|$)"
     ))
 });
 
@@ -49,9 +53,12 @@ static DATE_OR_IP: LazyLock<Regex> = LazyLock::new(|| {
 static RESIDENT: LazyLock<Regex> = LazyLock::new(|| {
     let hide = "[*＊●○•xX#]";
     re(&format!(
-        r"(?P<birth>[0-9]{{6}})(?P<cut> ?{DASH} ?| )?(?:[1-8](?:[0-9]{{6}}|{hide}{{6}})|{hide}{{7}})"
+        r"(?P<birth>[0-9]{{6}})(?P<cut>{BLANK}?{DASH}{BLANK}?|{BLANK})?(?:[1-8](?:[0-9]{{6}}|{hide}{{6}})|{hide}{{7}})"
     ))
 });
+
+/// 날짜나 IP 뒤에 이어진 날짜. 번호의 숫자로 세지 않음
+static DATE: LazyLock<Regex> = LazyLock::new(|| re(r"(?:19|20)\d\d-\d\d-\d\d"));
 
 pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
     for found in EMAIL.captures_iter(text) {
@@ -75,10 +82,25 @@ pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
     let mut abroad = Vec::new();
     for found in ABROAD.find_iter(text) {
         let start = found.start();
-        let data = at_line_start(text, start) && DATE_OR_IP.is_match(found.as_str());
-        if !data && international(found.as_str()) && !glued_before(text, start) {
+        let data = DATE_OR_IP
+            .find(found.as_str())
+            .filter(|_| at_line_start(text, start));
+        // 날짜나 IP 뒤에 가장 짧은 번호(7자리)만큼의 숫자가 남으면 그 부분을 가림
+        let (from, number) = match data {
+            Some(data) => {
+                let rest = &found.as_str()[data.end()..];
+                let digits = DATE.replace_all(rest, "");
+                let digits = digits.bytes().filter(u8::is_ascii_digit).count();
+                (start + data.end(), digits >= 7)
+            }
+            None => (
+                start,
+                international(found.as_str()) && !glued_before(text, start),
+            ),
+        };
+        if number {
             abroad.push(found.end());
-            spans.push((found.range(), Some("phone")));
+            spans.push((from..found.end(), Some("phone")));
         }
     }
     let mut last = None;
