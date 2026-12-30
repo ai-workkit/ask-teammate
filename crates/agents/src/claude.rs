@@ -227,6 +227,8 @@ struct Reader {
     sources: Vec<Option<String>>,
     row_uuid: Option<String>,
     tree: Tree,
+    /// `events`에 담은 크기의 합
+    held: u64,
     /// 실패한 읽기와 고치기는 `None`으로 지움
     events: Vec<Option<Event>>,
     pending: HashMap<String, Pending>,
@@ -243,6 +245,7 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
         sources: Vec::new(),
         row_uuid: None,
         tree: Tree::default(),
+        held: 0,
         events: Vec::new(),
         pending: HashMap::new(),
         unknown: BTreeMap::new(),
@@ -250,7 +253,11 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
     };
     let cut_tail = each_line(root, path, limits, |line, row| {
         reader.at.line = line;
-        reader.row(&row)
+        reader.row(&row)?;
+        if reader.held > limits.result_bytes {
+            return Err(Error::ResultTooLarge);
+        }
+        Ok(())
     })?;
     // 결과가 없는 읽기와 고치기는 했다고 말하지 않음
     for pending in reader.pending.into_values() {
@@ -290,6 +297,7 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
         unknown: reader.unknown,
         skipped: reader.skipped,
         cut_tail,
+        agent_session: false,
     })
 }
 
@@ -378,10 +386,12 @@ impl Reader {
 
     fn push(&mut self, meta: &Event, what: What) -> usize {
         self.sources.push(self.row_uuid.clone());
-        self.events.push(Some(Event {
+        let event = Event {
             what,
             ..meta.clone()
-        }));
+        };
+        self.held += event.size();
+        self.events.push(Some(event));
         self.events.len() - 1
     }
 

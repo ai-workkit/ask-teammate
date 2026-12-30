@@ -30,6 +30,8 @@ pub struct Record {
     pub skipped: BTreeMap<&'static str, usize>,
     /// 쓰는 중이라 마지막 줄이 잘려 있었음
     pub cut_tail: bool,
+    /// 다른 AI가 시작한 세션. 부르는 쪽이 통째로 건너뛸 수 있음
+    pub agent_session: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,18 +73,42 @@ pub enum Outcome {
     NotRun,
 }
 
-/// 파일 하나를 읽는 상한(시작값)
+impl Event {
+    /// 메모리에 차지하는 크기의 어림
+    pub(crate) fn size(&self) -> u64 {
+        let text = match &self.what {
+            What::Person(s)
+            | What::Suggested(s)
+            | What::Unattributed(s)
+            | What::Ai(s)
+            | What::Summary(s)
+            | What::Read(s)
+            | What::Edit(s) => s.len(),
+            What::Command { command, .. } => command.len(),
+        };
+        let meta = [&self.cwd, &self.branch]
+            .iter()
+            .map(|s| s.as_ref().map_or(0, String::len))
+            .sum::<usize>();
+        (size_of::<Self>() + self.at.len() + meta + text) as u64
+    }
+}
+
+/// 파일 하나를 읽는 상한(시작값). 파일은 줄 단위로 읽고 통째로 올리지 않음
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub line_bytes: u64,
     pub total_bytes: u64,
+    /// 뽑아 메모리에 담는 것의 합
+    pub result_bytes: u64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
             line_bytes: 8 * 1024 * 1024,
-            total_bytes: 256 * 1024 * 1024,
+            total_bytes: 1024 * 1024 * 1024,
+            result_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -97,6 +123,8 @@ pub enum Error {
         line: usize,
     },
     TooLarge,
+    /// 뽑은 것이 상한보다 큼
+    ResultTooLarge,
     /// JSON이 아니거나 너무 깊음
     Broken {
         line: usize,
@@ -120,6 +148,7 @@ impl fmt::Display for Error {
             Self::Io(kind) => write!(f, "기록을 읽지 못함: {kind}"),
             Self::LineTooLong { line } => write!(f, "{line}번째 줄이 상한보다 긺"),
             Self::TooLarge => write!(f, "기록이 상한보다 큼"),
+            Self::ResultTooLarge => write!(f, "기록에서 뽑은 것이 상한보다 큼"),
             Self::Broken { line, column } => {
                 write!(f, "{line}번째 줄 {column}칸에서 JSON을 읽지 못함")
             }

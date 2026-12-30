@@ -643,6 +643,7 @@ fn size_and_depth_are_bounded() {
     let small = |line_bytes, total_bytes| Limits {
         line_bytes,
         total_bytes,
+        ..Limits::default()
     };
     let rows = [says(&"가".repeat(200))];
     assert_eq!(
@@ -680,4 +681,28 @@ fn files_outside_the_record_folder_are_refused() {
 fn a_file_without_a_session_is_an_unknown_shape() {
     let err = read(&[json!({"type": "mode", "sessionId": "s"})]).unwrap_err();
     assert!(matches!(err, Error::Shape { .. }), "{err:?}");
+}
+
+#[test]
+fn what_is_taken_out_is_bounded() {
+    let limits = Limits {
+        result_bytes: 1000,
+        ..Limits::default()
+    };
+    let long = "a".repeat(600);
+    assert!(read_with(&[says(&long)], "", limits).is_ok());
+    let got = read_with(&[says(&long), says(&long)], "", limits);
+    assert_eq!(got.unwrap_err(), Error::ResultTooLarge);
+    // 짧은 일이 많아도 걸림
+    let many: Vec<Value> = (0..50).map(|_| says("x")).collect();
+    assert_eq!(
+        read_with(&many, "", limits).unwrap_err(),
+        Error::ResultTooLarge
+    );
+}
+
+/// 312MB짜리 실제 세션이 있어 올린 값
+#[test]
+fn a_file_of_a_gigabyte_is_allowed() {
+    assert_eq!(Limits::default().total_bytes, 1 << 30);
 }
