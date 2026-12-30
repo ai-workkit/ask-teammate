@@ -10,8 +10,8 @@ static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?P<local>[A-Za-z0-9._%+-]+)(?:@|%40)(?P<domain>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24})")
 });
 
-/// 붙임표와 긴 줄표
-const DASH: &str = "[-‐‑‒–—―－]";
+/// 붙임표, 긴 줄표, 빼기 기호(U+2212)
+const DASH: &str = "[-‐‑‒–—―－\u{2212}]";
 
 /// 모양이 정해진 번호: 휴대전화, 지역 번호, 070·080·050x
 static FIXED: LazyLock<Regex> = LazyLock::new(|| {

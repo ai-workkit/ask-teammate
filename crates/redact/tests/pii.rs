@@ -382,3 +382,38 @@ fn resident_id_labels() {
     let other = format!("ssn={plain}");
     assert_masked(&[(other.clone(), other)]);
 }
+
+/// 문서 도구가 붙임표 자리에 넣는 빼기 기호(U+2212)
+#[test]
+fn minus_sign_splits_numbers() {
+    let (birth, tail) = birth_and_tail();
+    assert_masked(&[
+        (
+            format!("{birth}\u{2212}{tail}"),
+            "[가림:resident-id]".to_owned(),
+        ),
+        (
+            format!("{birth} \u{2212} {tail}"),
+            "[가림:resident-id]".to_owned(),
+        ),
+        (
+            "010\u{2212}2345\u{2212}6789".to_owned(),
+            "[가림:phone]".to_owned(),
+        ),
+        (
+            "+82 10\u{2212}2345\u{2212}6789".to_owned(),
+            "[가림:phone]".to_owned(),
+        ),
+    ]);
+    // 수식의 뺄셈은 남음
+    for text in [
+        "y = 1000 \u{2212} 234 \u{2212} 5678",
+        "f(x) = x^2 \u{2212} 4x \u{2212} 12",
+        "합계 1234567 \u{2212} 234567 = 1000000",
+        "v = 2026 \u{2212} 1990, d = +1 \u{2212} 2",
+        "-3.5 \u{2212} 0.25",
+    ] {
+        let same = text.to_owned();
+        assert_masked(&[(same.clone(), same)]);
+    }
+}
