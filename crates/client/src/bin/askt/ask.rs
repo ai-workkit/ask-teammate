@@ -283,14 +283,10 @@ fn terms_of(question: &str, suggested: &Value) -> Vec<String> {
     out
 }
 
-/// 이름이 이렇게 끝나거나 `_`로 나눈 조각이 이런 환경 변수의 값은 비밀값으로 알고 가림
-const SECRET_NAMES: [&str; 11] = [
-    "TOKEN",
-    "SECRET",
-    "PASSWORD",
-    "PASSWD",
-    "KEY",
+/// 이름의 마지막 `_` 조각이 이것이면 그 환경 변수의 값을 비밀값으로 알고 가림
+const SECRET_ENDS: [&str; 7] = [
     "PASS",
+    "PWD",
     "PW",
     "AUTH",
     "CREDENTIAL",
@@ -298,12 +294,20 @@ const SECRET_NAMES: [&str; 11] = [
     "COOKIE",
 ];
 
+/// 이름의 끝으로 정함. `VAULT_AUTH_METHOD`, `TOKEN_URL`처럼 뒤에 다른 말이 오면 값이 아님
 fn is_secret_name(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    name.split('_').any(|part| SECRET_NAMES.contains(&part))
-        || ["TOKEN", "SECRET", "PASSWORD", "APIKEY"]
-            .iter()
-            .any(|end| name.ends_with(end))
+    // `SECRET_KEY_BASE`, `APP_KEY_BASE64`
+    let name = ["_BASE", "_BASE64"]
+        .iter()
+        .find_map(|end| name.strip_suffix(end))
+        .unwrap_or(&name);
+    ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY"]
+        .iter()
+        .any(|end| name.ends_with(end))
+        || name
+            .rsplit_once('_')
+            .is_some_and(|(_, last)| SECRET_ENDS.contains(&last))
 }
 
 /// 저장소의 글과 질문이 AI와 화면으로 나가기 전에 거치는 가림. 줄 수를 지킴.
@@ -522,6 +526,8 @@ struct Outcome {
     claims: Vec<Judged>,
     dropped: usize,
     found: Vec<Found>,
+    /// 개인 키 머리말이 있어 뺀 파일 수
+    keyed: usize,
     /// 답하지 못한 까닭
     stopped: Option<String>,
 }
@@ -613,6 +619,9 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
             }
         }
     }
+    if outcome.keyed > 0 {
+        let _ = writeln!(out, "\n  개인 키 머리말이 있어 뺀 파일 {}개", outcome.keyed);
+    }
     if outcome.dropped > 0 {
         let _ = writeln!(out, "\n  근거 확인에 걸려 뺀 문장 {}개", outcome.dropped);
     }
@@ -685,6 +694,7 @@ fn think(
         claims: Vec::new(),
         dropped: 0,
         found: Vec::new(),
+        keyed: 0,
         stopped: None,
     };
     // 저장소를 읽는 일도 남은 시간 안에서만 함
@@ -732,7 +742,9 @@ fn think(
             return Ok(outcome);
         }
     };
+    outcome.keyed = snippets.keyed;
     let candidates = snippets
+        .snippets
         .into_iter()
         .map(Found::Code)
         .chain(messages.into_iter().map(Found::Commit));
@@ -856,7 +868,7 @@ fn check(
 
 #[cfg(test)]
 mod tests {
-    use super::spread;
+    use super::{is_secret_name, spread};
     use std::time::{Duration, Instant};
 
     fn later() -> Instant {
@@ -866,6 +878,37 @@ mod tests {
     fn sorted(mut paths: Vec<String>) -> Vec<String> {
         paths.sort();
         paths
+    }
+
+    #[test]
+    fn environment_values_are_known_secrets_by_how_the_name_ends() {
+        for name in [
+            "GH_TOKEN",
+            "PGPASSWORD",
+            "ANTHROPIC_API_KEY",
+            "APIKEY",
+            "DB_PASS",
+            "MYSQL_PWD",
+            "REDIS_AUTH",
+            "AWS_CREDENTIALS",
+            "SESSION_COOKIE",
+            "SECRET_KEY_BASE",
+            "APP_KEY_BASE64",
+        ] {
+            assert!(is_secret_name(name), "{name}");
+        }
+        for name in [
+            "VAULT_AUTH_METHOD",
+            "TOKEN_URL",
+            "PASSWORD_POLICY",
+            "SSH_AUTH_SOCK",
+            "PWD",
+            "OLDPWD",
+            "PATH",
+            "HOME",
+        ] {
+            assert!(!is_secret_name(name), "{name}");
+        }
     }
 
     #[test]

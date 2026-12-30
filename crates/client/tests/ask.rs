@@ -764,6 +764,22 @@ fn lines_of_a_crlf_file_are_shown_without_the_carriage_return() {
 }
 
 #[test]
+fn files_left_out_for_a_private_key_header_are_counted_on_the_screen() {
+    let f = Fixture::new();
+    let header = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+    for name in ["shapes.rs", "fixture.txt"] {
+        f.commit(name, &format!("MAX_RETRY\n// {header}\n"), "추가");
+    }
+    let ai = f.answering(claims(&[RIGHT]));
+    let (_, out, _) = f.run(&ai, &["--fetched", QUESTION]);
+    assert!(out.contains("개인 키 머리말이 있어 뺀 파일 2개"), "{out}");
+    assert!(
+        !out.contains("shapes.rs") && !out.contains("fixture.txt"),
+        "{out}"
+    );
+}
+
+#[test]
 fn a_wrong_command_is_refused_before_any_ai_call() {
     let f = Fixture::new();
     let ai = f.answering(claims(&[RIGHT]));
