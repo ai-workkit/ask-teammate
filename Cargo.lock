@@ -23,6 +23,7 @@ dependencies = [
 name = "askt-client"
 version = "0.0.0"
 dependencies = [
+ "askt-agents",
  "askt-evidence",
  "askt-proto",
  "askt-redact",

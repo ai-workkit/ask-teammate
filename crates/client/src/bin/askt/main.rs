@@ -2,6 +2,7 @@
 
 mod ai;
 mod ask;
+mod records;
 mod verify;
 
 use std::io::Write;

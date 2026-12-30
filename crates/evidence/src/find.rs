@@ -114,7 +114,7 @@ const SECRET_EXTENSIONS: [&str; 20] = [
 pub type Mask<'a> = &'a dyn Fn(&str) -> String;
 
 /// 개인 키가 든 글. PEM과 PGP의 머리말
-fn has_private_key(text: &[u8]) -> bool {
+pub fn has_private_key(text: &[u8]) -> bool {
     [&b"PRIVATE KEY-----"[..], b"PRIVATE KEY BLOCK-----"]
         .iter()
         .any(|header| text.windows(header.len()).any(|w| w == *header))
@@ -514,6 +514,118 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn a_folder_belongs_to_the_repository_by_the_first_git_above_it() {
+        let top = tempfile::tempdir().unwrap();
+        let repo_dir = top.path().join("repo");
+        let tree = top.path().join("tree");
+        let other = repo_dir.join("vendor/other");
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&repo_dir, &["init", "-q"]);
+        git(&repo_dir, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        git(
+            &repo_dir,
+            &["worktree", "add", "-q", tree.to_str().unwrap()],
+        );
+        git(&other, &["init", "-q"]);
+        for opened in [&repo_dir, &tree] {
+            let repo = Repo::open(opened).unwrap();
+            assert!(repo.owns(&repo_dir) && repo.owns(&repo_dir.join("src")) && repo.owns(&tree));
+            assert!(!repo.owns(&other), "안에 든 다른 저장소");
+            assert!(!repo.owns(top.path()) && !repo.owns(&repo_dir.join("gone")));
+            assert!(!repo.owns(std::path::Path::new("src")) || opened == &repo_dir);
+            let dirs = repo.work_dirs();
+            assert_eq!(dirs.len(), 2, "{dirs:?}");
+        }
+    }
+
+    /// 저장소를 가리키기만 하고 저장소가 되돌려 가리키지 않는 폴더는 남임
+    #[test]
+    fn a_folder_that_only_claims_to_belong_is_not_the_repository() {
+        let top = tempfile::tempdir().unwrap();
+        let top = top.path().canonicalize().unwrap();
+        let repo_dir = top.join("repo");
+        let tree = top.join("tree");
+        std::fs::create_dir(&repo_dir).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&repo_dir, &["init", "-q"]);
+        git(&repo_dir, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        git(
+            &repo_dir,
+            &["worktree", "add", "-q", tree.to_str().unwrap()],
+        );
+        let ours = repo_dir.join(".git");
+        let entry = ours.join("worktrees/tree");
+        let forged = |name: &str| {
+            let dir = top.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        };
+        // `.git` 파일이 저장소나 남의 작업 폴더 자리를 가리킴
+        let points_at_us = forged("points-at-us");
+        std::fs::write(
+            points_at_us.join(".git"),
+            format!("gitdir: {}\n", ours.display()),
+        )
+        .unwrap();
+        let points_at_tree = forged("points-at-tree");
+        std::fs::write(
+            points_at_tree.join(".git"),
+            format!("gitdir: {}\n", entry.display()),
+        )
+        .unwrap();
+        // 자기 `.git` 폴더의 `commondir`이 저장소를 가리킴
+        let borrows = forged("borrows");
+        git(&borrows, &["init", "-q"]);
+        std::fs::write(
+            borrows.join(".git/commondir"),
+            format!("{}\n", ours.display()),
+        )
+        .unwrap();
+        // `.git`이 저장소의 것을 가리키는 링크
+        let linked = forged("linked");
+        std::os::unix::fs::symlink(&ours, linked.join(".git")).unwrap();
+
+        let repo = Repo::open(&repo_dir).unwrap();
+        assert!(repo.owns(&tree) && repo.owns(&repo_dir));
+        for dir in [&points_at_us, &points_at_tree, &borrows, &linked] {
+            assert!(!repo.owns(dir), "{dir:?}");
+        }
+        assert_eq!(repo.work_dirs(), [repo_dir.clone(), tree.clone()]);
+        // 꾸민 폴더를 열어도 저장소의 것을 제 것으로 보지 않음
+        for dir in [&points_at_us, &points_at_tree, &borrows, &linked] {
+            let Ok(opened) = Repo::open(dir) else {
+                continue;
+            };
+            assert!(!opened.owns(&repo_dir) && !opened.owns(&tree), "{dir:?}");
+            assert!(!opened.work_dirs().contains(&repo_dir), "{dir:?}");
+        }
+        // 지운 작업 폴더는 저장소의 것인지 알 수 없음
+        std::fs::remove_dir_all(&tree).unwrap();
+        assert!(!repo.owns(&tree));
+        assert_eq!(repo.work_dirs(), [repo_dir]);
     }
 
     /// 비밀 파일로 빠져야 하는 경로

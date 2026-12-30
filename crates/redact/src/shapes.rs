@@ -687,7 +687,9 @@ fn looks_secret(check: Check, value: &str) -> bool {
         // `.`, `_`, `-`는 이름에도 쓰여 기호로 치지 않음
         Check::LiteralMixed => {
             let symbol = |b: u8| b.is_ascii_punctuation() && !b"._-".contains(&b);
-            (digit && alpha) || value.bytes().any(symbol) || value.len() >= 20
+            // 빈칸이 든 것은 화면 문구
+            let word = !value.contains(char::is_whitespace);
+            (digit && alpha) || (word && (value.bytes().any(symbol) || value.len() >= 20))
         }
         Check::Spoken | Check::Talk => alpha && (digit || symbol),
         Check::BasicAuth => !decodes_to_plain_word(value),
@@ -794,6 +796,10 @@ pub(crate) fn find(text: &str) -> Vec<Span> {
     if ESCAPE.is_match(text) {
         let split = ESCAPE.replace_all(text, |found: &Captures<'_>| unescaped(&found[0]));
         scan(&split, &mut spans);
+        // 개인 정보는 나눈 글에서만 찾음. 원래 글에서는 `\n`의 `n`이 주소에 붙음
+        crate::pii::find(&split, &mut spans);
+    } else {
+        crate::pii::find(text, &mut spans);
     }
     spans
 }

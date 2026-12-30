@@ -433,7 +433,7 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
         unknown: BTreeMap::new(),
         skipped: BTreeMap::new(),
     };
-    let cut_tail = each_line(root, path, limits, |line, row| {
+    let cut_tail = each_line(root, path, limits, u64::MAX, |line, row| {
         reader.at.line = line;
         reader.row(&row)?;
         if reader.held + reader.tree.held > limits.result_bytes {
