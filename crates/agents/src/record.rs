@@ -40,7 +40,8 @@ pub struct Record {
 /// 이 파일 앞에 이어지는 이력의 자리
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryBase {
-    pub session_id: String,
+    /// 앞 이력이 담긴 기록 파일의 번호(rollout id). 세션 번호와 다를 수 있음
+    pub rollout_id: String,
     pub end_ordinal_exclusive: Option<u64>,
     pub end_byte_offset: Option<u64>,
 }
@@ -224,7 +225,11 @@ pub(crate) fn may_carry_within(v: &Value, depth: u8) -> bool {
 
 /// 처음 보는 종류를 셈. 이름 가짓수에 상한을 둠
 pub(crate) fn count_unknown(unknown: &mut BTreeMap<String, usize>, at: &str, name: &str) {
-    let mut key = format!("{at}={}", kind_name(name));
+    count_key(unknown, format!("{at}={}", kind_name(name)));
+}
+
+/// 이미 가린 이름으로 셈
+pub(crate) fn count_key(unknown: &mut BTreeMap<String, usize>, mut key: String) {
     if unknown.len() >= 200 && !unknown.contains_key(&key) {
         key = "(그 밖의 종류)".to_owned();
     }
