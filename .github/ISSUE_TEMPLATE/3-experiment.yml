@@ -1,0 +1,21 @@
+name: 실험
+description: 결정 전에 재야 하는 것
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: 확인할 것
+    validations:
+      required: true
+  - type: textarea
+    id: branches
+    attributes:
+      label: 맞을 때와 틀릴 때 할 일
+    validations:
+      required: true
+  - type: textarea
+    id: method
+    attributes:
+      label: 재는 법과 비용 상한
+    validations:
+      required: true
