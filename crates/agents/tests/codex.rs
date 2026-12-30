@@ -679,3 +679,51 @@ fn what_the_ide_put_before_the_request_is_not_the_persons_word() {
         assert_eq!(n, counted.1, "{text}");
     }
 }
+
+#[test]
+fn a_file_a_later_one_continues_from_is_read_only_up_to_that_point() {
+    use askt_agents::HistoryBase;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.jsonl");
+    let numbered = |ordinal: u64, mut row: Value| {
+        row["ordinal"] = json!(ordinal);
+        row
+    };
+    let rows = [
+        numbered(0, meta()),
+        numbered(1, user("남는 말")),
+        numbered(2, user("버린 말")),
+    ];
+    let body: String = rows.iter().map(|r| format!("{r}\n")).collect();
+    fs::write(&path, &body).unwrap();
+    let first_two: usize = rows[..2].iter().map(|r| r.to_string().len() + 1).sum();
+    let said = |ordinal: Option<u64>, byte: Option<u64>| {
+        let base = HistoryBase {
+            rollout_id: "r".into(),
+            end_ordinal_exclusive: ordinal,
+            end_byte_offset: byte,
+        };
+        let record = codex::read_before(dir.path(), &path, Limits::default(), &base).unwrap();
+        record
+            .events
+            .into_iter()
+            .map(|e| e.what)
+            .collect::<Vec<_>>()
+    };
+    let kept = vec![What::Person("남는 말".into())];
+    assert_eq!(said(Some(2), None), kept);
+    assert_eq!(said(None, Some(first_two as u64)), kept);
+    assert_eq!(said(Some(9), Some(first_two as u64)), kept);
+    // 자리를 모르면 아무것도 읽지 않고 알림
+    let unknown = HistoryBase {
+        rollout_id: "r".into(),
+        end_ordinal_exclusive: None,
+        end_byte_offset: None,
+    };
+    assert!(codex::read_before(dir.path(), &path, Limits::default(), &unknown).is_err());
+    let head = codex::head(dir.path(), &path, Limits::default()).unwrap();
+    assert_eq!(
+        (head.session_id.as_str(), head.cwd.as_str()),
+        ("c-1", "/work/repo")
+    );
+}

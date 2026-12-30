@@ -11,7 +11,7 @@ mod related;
 mod verdict;
 
 pub use code::{Anchor, Anchors, CodeCheck, CodeRef, Unverifiable, check_code, check_code_with};
-pub use find::{Lines, Mask, Message, Snippet, is_secret_path};
+pub use find::{Lines, Mask, Message, Snippet, has_private_key, is_secret_path};
 pub use git::{CommitId, Error, Limits, Repo};
 pub use other::{CommitCheck, TestCheck, check_commit, check_test};
 pub use related::{History, Related, Search, names_in, related_to_claim};
