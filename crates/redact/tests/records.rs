@@ -143,6 +143,25 @@ fn takes_time_in_proportion_to_size() {
         "a \\\n",
         "Cookie: a=b ",
         "secretsecretsecret",
+        "mysql ",
+        "docker login ",
+        "redis-cli x ",
+        "digest ",
+        "\"name\":\"",
+        "name: x\n",
+        "login x ",
+        "-u a:",
+        "cookie: a=",
+        "password: ",
+        "비밀번호는 ",
+        "| password ",
+        "bearer ",
+        "a.b.",
+        "secret=a.",
+        "eyJaaaaaaaa.eyJaaaa.",
+        "://a:b,",
+        "github_pat_",
+        "tokens=1 ",
         "A_TOKEN",
         token.as_str(),
     ] {
@@ -155,7 +174,7 @@ fn takes_time_in_proportion_to_size() {
             };
             (0..3).map(|_| once()).min().unwrap_or_default()
         };
-        let (small, large) = (time(20_000), time(160_000));
+        let (small, large) = (time(10_000), time(80_000));
         // 선형이면 8배, 제곱이면 64배
         assert!(
             large < small * 24 + Duration::from_millis(50),

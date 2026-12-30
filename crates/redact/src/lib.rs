@@ -17,7 +17,7 @@ const REDACTED: &str = "***";
 /// 비밀값으로 치는 가장 짧은 길이. 여러 줄 값의 줄도 이보다 짧으면 혼자서는 찾지 않음
 const MIN_BYTES: usize = 8;
 
-/// 아는 비밀값과 모양 규칙으로 글을 가림.
+/// 아는 비밀값과 모양 규칙으로 글을 가림. JSON 문자열은 푼 글에 씀.
 /// 비밀값을 들고 있으므로 `Debug`를 구현하지 않음
 pub struct Redactor {
     /// 값의 변형들. 한 값이 다른 값을 품을 수 있어 긴 것부터 둠
@@ -65,7 +65,8 @@ impl Redactor {
         if !self.shapes {
             return out;
         }
-        let mut spans = shapes::find(&out);
+        // 이미 가린 글을 다시 가려도 표시가 깨지지 않게 맞춤
+        let mut spans = shapes::around_markers(&out, shapes::find(&out));
         // 셸의 줄 잇기(`\` 다음 줄바꿈)로 나뉜 값은 이은 글에서 찾음
         if let Some(joined) = Joined::new(&out) {
             let known = self.forms.iter().flat_map(|form| {
@@ -77,7 +78,7 @@ impl Redactor {
         }
         let out = shapes::replace(&out, spans);
         // 가린 자리 바로 뒤는 새 토큰의 시작일 수 있음(`AKIA…sk-…`). 한 번만 더 찾음
-        let spans = shapes::find(&out);
+        let spans = shapes::around_markers(&out, shapes::find(&out));
         shapes::replace(&out, spans)
     }
 }

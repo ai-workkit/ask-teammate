@@ -1,0 +1,244 @@
+//! 새는 것 0건을 지키는 표와, 남아야 하는 글의 표.
+//! 검사기에 걸리지 않게 값은 `{V}` 같은 자리에 넣어 만듦.
+
+use askt_redact::Redactor;
+
+/// 자리를 지어낸 값으로 채움. 둘째 값은 남으면 안 되는 조각
+fn fill(template: &str) -> (String, Vec<String>) {
+    let mixed = ["Zx9", "qLm2", "Vt7b", "R4kW"].concat();
+    let long = "aB3dE5gH7jK9mN1pQ3sT5vW7xY9z".repeat(3);
+    let letters = "qwertyuiopas".to_owned();
+    let hex = "9f86d081884c7d65".repeat(4);
+    let aws = ["wJalrXUtnFEMI/K7MDENG", "/bPxRfiCYzz8Qv1LmNp"].concat();
+    let slots = [
+        ("{V}", mixed.clone(), mixed[..8].to_owned()),
+        ("{A}", long.clone(), long[4..20].to_owned()),
+        ("{L}", letters.clone(), letters),
+        ("{H}", hex.clone(), hex[..16].to_owned()),
+        (
+            "{W}",
+            aws.clone(),
+            aws[aws.len() - 12..aws.len() - 1].to_owned(),
+        ),
+    ];
+    let mut text = template.replace("{PEM}", &["-----BEGIN ", "PRIVATE KEY-----"].concat());
+    let mut parts = Vec::new();
+    for (slot, value, part) in slots {
+        if text.contains(slot) {
+            text = text.replace(slot, &value);
+            parts.push(part);
+        }
+    }
+    (text, parts)
+}
+
+const LEAKS: &[&str] = &[
+    // 대화와 마크다운
+    "비밀번호: {V}",
+    "비밀번호는 {V} 이야",
+    "password는 {V}야",
+    "비번 = {V}",
+    "토큰: {V}",
+    "id: admin / pw: {V}",
+    "pass: {V}",
+    "\"pass\": \"{V}\"",
+    "password is {V}",
+    "**password**: `{V}`",
+    "`password`: `{V}`",
+    "- API Key: `{V}`",
+    "API key: {V}",
+    "Secret key: {V}",
+    "access token: {V}",
+    "| password | {V} |",
+    "| 비밀번호 | `{V}` |",
+    "AWS Secret Access Key [None]: {W}",
+    // 환경 변수
+    "DB_PASS={V}",
+    "DB_PW={V}",
+    "MYSQL_PWD={V}",
+    "REDIS_AUTH={V}",
+    "ENCRYPTION_KEY={V}",
+    "SIGNING_KEY={V}",
+    "MASTER_KEY={V}",
+    "APP_KEY=base64:{A}=",
+    "DB_PASSWORD=*{V}",
+    "DB_PASSWORD={V}.c",
+    "DB_PASSWORD=\"my secret {V} pass\"",
+    "MY_SERVICE_TOKEN={L}",
+    "SECRET_FOR_DEPLOY={L}",
+    "export DB_PASSWORD=$'{V}'",
+    "export DB_PASSWORD=ab\\&{V}\\!x",
+    "DB_PASSWORD={L}\\ {V}",
+    "aws_secret_access_key = /{W}",
+    "AWS_SECRET_ACCESS_KEY=/{W}",
+    "ENV DB_PASSWORD {V}",
+    "set -x DB_PASSWORD {V}",
+    "$env:GH_TOKEN = \"{V}\"",
+    // 따옴표
+    "connect(host=\"h\", password=\"{V}\")",
+    "const token = '{L}{L}'",
+    "const JWT_SECRET = '{L}'",
+    "clientSecret: \"{L}\"",
+    "clientSecret: '{L}'",
+    "secret_key = \"{L}\"",
+    "\"password\": \"ab\\\"{V}\"",
+    "\"password\": \"ab\\\\{V}\"",
+    "\"secret\": \"a1b2c3d4\\\"{V}\"",
+    "{\\\"password\\\":\\\"{V}\\\"}",
+    "password: \"@{V}\"",
+    // 구분자 뒤
+    "secret=ab12cd34,{V}",
+    "token=a1b2c3d4;{V}",
+    "API_KEY=a1b2&{V}",
+    "password=ab'{V}",
+    "password=ab,{V};x&y",
+    "Authorization: a1b2\\{V}",
+    // curl과 쿠키
+    "curl -u admin:{V} https://x",
+    "curl -uadmin:{V} https://x",
+    "curl -su admin:{V} https://x",
+    "curl --user=admin:{V} https://x",
+    "curl -u {V}: https://x",
+    "\"\\ncurl\\t-u admin:{V}\"",
+    "curl -b 'session={V}' https://x",
+    "curl --cookie \"session={V}\" https://x",
+    "Cookie: JSESSIONID={H}; theme=dark",
+    "Cookie: a=\"x\"; sid={V}",
+    "{\"Cookie\":\"sid={V}\"}",
+    "{\"cookie\": \"a=1; sid={V}\"}",
+    "'Cookie': 'sid={V}'",
+    "document.cookie = \"sid={V}\"",
+    // 설정 JSON과 base64
+    "{\"name\":\"DB_PASSWORD\",\"value\":\"{V}\"}",
+    "{\n \"name\": \"API_KEY\",\n \"value\": \"{V}\"\n}",
+    "    - name: DB_PASSWORD\n      value: {V}",
+    "{\"auths\":{\"ghcr.io\":{\"auth\":\"{V}==\"}}}",
+    "    client-key-data: {A}==",
+    "  tls.key: {A}",
+    // 앞머리가 정해진 키
+    "ghp_{A}",
+    "github_pat_{A}",
+    "sk-ant-api03-{A}",
+    "키는sk-{A}임",
+    "{\"stdout\":\"a\\nsk-{A}\\nb\"}",
+    "GOCSPX-{A}",
+    "ya29.{A}",
+    "SG.{A}.{A}",
+    "pypi-{A}",
+    "dckr_pat_{A}",
+    "dop_v1_{H}",
+    "whsec_{A}",
+    "gsk_{A}",
+    "xai-{A}",
+    "pplx-{A}",
+    "r8_{A}",
+    "ntn_{A}",
+    "lin_api_{A}",
+    "sbp_{H}",
+    "vcp_{A}",
+    "AccountName=x;AccountKey={A}==;EndpointSuffix=core",
+    "https://discord.com/api/webhooks/123456789012345678/{A}",
+    "https://api.telegram.org/bot123456789:{A}/getMe",
+    "123456789:AA{A}",
+    "AGE-SECRET-KEY-1QQPZRY9X8GF2TVDW0S3JN54KHCE6MUA7LQPZRY9X8{V}",
+    "jwt eyJhbGciOiJIUzI1NiJ9.eyJ{A}",
+    "{PEM}\\n{A}",
+    // 머리글과 주소
+    "Authorization: Bearer {V}",
+    "Authorization:[Basic {V}==]",
+    "헤더가 Basic {V}== 였어",
+    "\"\\nBearer {V}\"",
+    "Authorization: Digest username=\"a\", response=\"{H}\"",
+    "https://b.example/k?X-Amz-Signature={H}",
+    "https://x.blob.core.windows.net/c?sv=2024&sig={A}%3D",
+    "https://maps.internal/api?key={V}",
+    "https://{A}@github.com/o/r",
+    "https://{L}{L}@github.com/o/r",
+    "SENTRY_DSN=https://{H}@o1.ingest.sentry.io/2",
+    "postgres://app:{V}@localhost:5432/app",
+    "postgres://a'p:{V}@db/app",
+    "postgres://\"app\":{V}@db/app",
+    "postgres://app:{V}@127.0.0.1:5432/app",
+    "redis://:{V}@0.0.0.0:6379",
+    "mongodb://u:{V}@localhost,db.prod:27017/x",
+    "postgres://app:$x{V}@db/app",
+    "jdbc:oracle:thin:scott/{V}@//h:1521/x",
+    "root:{V}@tcp(127.0.0.1:3306)/app",
+    "machine github.com login me password {V}",
+    // 도구마다의 자리와 코드 안
+    "mysql -uroot -p{V} app",
+    "sshpass -p '{V}' ssh h",
+    "redis-cli -a {V} ping",
+    "docker login -u me -p {V} reg.io",
+    "requirepass {V}",
+    "kubectl create secret generic x --from-literal=key={V}",
+    "CREATE USER a WITH PASSWORD '{V}';",
+    "ALTER USER 'a'@'%' IDENTIFIED BY '{V}';",
+    "os.getenv(\"DB_PASSWORD\", \"{V}\")",
+    "const k = process.env.API_KEY || '{V}'",
+    "password = decrypt.value(\"{V}\")",
+    "password=\"process.env.{V}\"",
+];
+
+#[test]
+fn nothing_leaks() {
+    let r = Redactor::new::<&str>([]);
+    let mut leaked = Vec::new();
+    for template in LEAKS {
+        let (text, parts) = fill(template);
+        assert!(!parts.is_empty(), "{template}: 값 자리가 없음");
+        let masked = r.text(&text);
+        if parts.iter().any(|part| masked.contains(part)) {
+            leaked.push(format!("{template} -> {masked}"));
+        }
+        assert_eq!(r.text(&masked), masked, "{template}: 두 번 가리면 달라짐");
+    }
+    assert!(
+        leaked.is_empty(),
+        "{}개 샘:\n{}",
+        leaked.len(),
+        leaked.join("\n")
+    );
+}
+
+/// 근거로 쓰는 값과 코드
+const KEEP: &[&str] = &[
+    "커밋 a91f03c9d8e7b6a5f4e3d2c1b0a9f8e7d6c5b4a3",
+    "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "550e8400-e29b-41d4-a716-446655440000",
+    "src/auth/password.rs:120: let password = input;",
+    "password.rs:12345678",
+    "test auth::password::tests::rejects_short_password ... ok",
+    "PASS test_password_reset (0.01s)",
+    "--- PASS: TestLogin2 (0.01s)",
+    "fn verify_password(password: &str, hash: &str)",
+    "def login(username: str, password: str) -> Token:",
+    "토큰: 만료됨",
+    // 글자가 없는 값
+    "토큰: 1234567+89",
+    "token: 12345678",
+    "비밀번호: 8자 이상",
+    "CACHE_KEY=user:profile:v2:123456",
+    "MAX_TOKENS = 200000000",
+    "password: Option<String>,",
+    "let password = String::new();",
+    "const password = process.env.DB_PASSWORD;",
+    "password = os.environ[\"DB_PASSWORD\"]",
+    "API_KEY = os.getenv(\"API_KEY\")",
+    "String password = request.getPassword();",
+    "password: z.string().min(8),",
+    "token=${{ secrets.GITHUB_TOKEN }}",
+    "git commit -m \"feat(auth): --token option added\"",
+    "curl -u $USER:$PASS https://x",
+    "postgres://${USER}:${PASS}@host/db",
+    "postgres://<user>:<password>@host",
+    "task sk-loading-indicator-wrapper-element",
+];
+
+#[test]
+fn evidence_stays() {
+    let r = Redactor::new::<&str>([]);
+    for text in KEEP {
+        assert_eq!(r.text(text), *text);
+    }
+}

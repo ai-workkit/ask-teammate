@@ -20,6 +20,8 @@ enum Check {
     NotPath,
     /// 글자와 숫자가 섞였고 경로가 아님. 코드의 타입 이름, 함수 이름을 남기려는 것
     Mixed,
+    /// 글자에 숫자나 기호가 섞였고 경로가 아님. 대화에 적은 값
+    Spoken,
     /// 뒤의 주소가 문서용 예시가 아님
     Url,
 }
@@ -37,11 +39,18 @@ const PREFIX: usize = 12;
 const SP: &str = r"[ \t\x0b\x0c\x1c-\x1f]";
 /// 값의 한 글자. 셸의 `\$` 같은 이스케이프는 값에 넣고 JSON의 `\"`, `\n`에서는 멈춤
 const C: &str = r#"(?:[^\s'"`\\,;&\x1c-\x1f]|\\[^\s'"`nrt\\])"#;
-/// 비밀번호 값의 한 글자. `,;&` 같은 것도 값일 수 있어 빈칸과 따옴표에서만 멈춤
-const P: &str = r#"(?:\\ |[^\s'"`\x1c-\x1f])"#;
+/// 대입한 값의 한 글자. `,;&`도 값일 수 있음. `\"`와 글자 앞의 따옴표는 값에 넣고,
+/// 빈칸, 닫는 따옴표, JSON의 `\n` `\t` `\r`에서 멈춤
+const P: &str = r#"(?:\\ |\\[^nrt\s]|[\x22'][A-Za-z0-9]|[^\s'"`\\\x1c-\x1f])"#;
+/// 대화와 표에 적은 값의 한 글자(따옴표, 백틱, `|`, 한글에서 멈춤)
+const T: &str = r"[\x21\x23-\x26\x28-\x5f\x61-\x7b\x7d\x7e]";
+/// 비밀이 들었다고 보는 이름
+const NAMED: &str = "(?:password|passwd|secret|token|api_?key|(?:access|api|secret|private|encryption|signing|app|master)_?key|_pass|_pw)";
+/// 마크다운의 굵게, 백틱과 따옴표
+const MARK: &str = r"[*_`\x22'\\]*";
 /// 키와 값 사이. JSON 안의 JSON(`\"키\": \"값\"`)도 봄
 fn assign() -> String {
-    format!(r#"(?:\\*["'])?{SP}*(?:=>|:=|[:=]){SP}*(?:\\*["'`])?"#)
+    format!(r#"(?:\\*["'])?{SP}*(?:=>|:=|[:=]){SP}*(?:\$?\\*["'`])?"#)
 }
 
 static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
@@ -53,6 +62,8 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     let assign = assign();
     let secret_names =
         "(?:secret|token|apikey|api[_-]key|access[_-]?key|private[_-]?key|credential|passphrase)";
+    // 대화에서 쓰는 이름. `PASS`는 시험 결과라 소문자 `pass`만
+    let spoken = r"비밀\s?번호|비번|암호|토큰|비밀\s?키|시크릿|(?:api|secret|access)[ _-]?(?:key|token)|secret[ _-]access[ _-]key(?:[ \t]*\[[^\]\r\n]*\])?|password|passwd|\bpw\b|(?-i:\b[Pp]ass\b)";
     vec![
         rule(
             "private-key",
@@ -63,37 +74,87 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         rule("github-token", "github_pat_[A-Za-z0-9_]{22,}".into(), Check::None),
         rule("gitlab-token", "glpat-[A-Za-z0-9_-]{20,}".into(), Check::None),
         rule("api-key", "sk-(?:ant|proj|svcacct)-[A-Za-z0-9_-]{20,}".into(), Check::None),
-        rule("api-key", r"(?:^|[^A-Za-z0-9_-])(?P<v>sk-[A-Za-z0-9_-]{20,})".into(), Check::None),
+        rule("api-key", r"(?:^|[^A-Za-z0-9_-]|\\[nrt])(?P<v>sk-[A-Za-z0-9_-]{20,})".into(), Check::Mixed),
         rule("api-key", r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}".into(), Check::None),
         rule("api-key", "AIza[0-9A-Za-z_-]{35}".into(), Check::None),
         rule("registry-token", r"(?:npm_|hf_)[A-Za-z0-9]{30,}".into(), Check::None),
-        rule("slack-token", "(?:xox[abposr]|xapp)-[A-Za-z0-9-]{10,}".into(), Check::None),
+        rule("slack-token", "(?:xox[abeposr]|xapp)-[A-Za-z0-9-]{10,}".into(), Check::None),
         rule(
             "slack-webhook",
             r"hooks\.slack\.com/services/(?P<v>[A-Za-z0-9_/]{20,})".into(),
             Check::None,
         ),
+        // 앞머리가 공개된 키
+        rule(
+            "api-key",
+            concat!(
+                r"(?:GOCSPX-[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9_-]{20,}",
+                r"|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|(?:gsk_|xai-|pplx-|ntn_|lin_api_)[A-Za-z0-9]{32,}",
+                r"|r8_[A-Za-z0-9]{30,}|vcp_[A-Za-z0-9]{24,}|sbp_[a-f0-9]{32,}|dop_v1_[a-f0-9]{32,}",
+                r"|whsec_[A-Za-z0-9+/=]{24,}|AGE-SECRET-KEY-1[0-9A-Z]{40,})"
+            )
+            .into(),
+            Check::None,
+        ),
+        rule(
+            "registry-token",
+            r"(?:pypi-[A-Za-z0-9_-]{32,}|dckr_pat_[A-Za-z0-9_-]{20,})".into(),
+            Check::None,
+        ),
+        rule(
+            "secret",
+            r"AccountKey=(?P<v>[A-Za-z0-9+/=]{20,})".into(),
+            Check::None,
+        ),
+        rule(
+            "discord-webhook",
+            r"discord(?:app)?\.com/api/webhooks/\d+/(?P<v>[A-Za-z0-9_-]{20,})".into(),
+            Check::None,
+        ),
+        rule(
+            "telegram-token",
+            r"(?:/bot\d{8,10}:(?P<v>[A-Za-z0-9_-]{30,})|\d{8,10}:AA[A-Za-z0-9_-]{30,})".into(),
+            Check::None,
+        ),
         rule("aws-access-key", "(?:AKIA|ASIA)[0-9A-Z]{16}".into(), Check::None),
         rule(
             "jwt",
-            r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}".into(),
+            r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]+)?".into(),
             Check::None,
         ),
         rule(
             "auth-header",
             format!(
-                r"(?i)(?:authorization|x-api-key|x-auth-token|x-goog-api-key|private-token){assign}(?:(?:bearer|basic|token|digest|apikey|bot){SP}+)?(?P<v>{C}{{6,}})"
+                r"(?i)(?:authorization|x-api-key|x-auth-token|x-goog-api-key|private-token){assign}\[?(?:(?:bearer|basic|token|digest|apikey|bot){SP}+)?(?P<v>{C}{{6,}})"
             ),
             Check::Value,
         ),
         rule(
             "auth-header",
-            format!(r"(?i)\bbearer{SP}+(?P<v>[A-Za-z0-9._~+/=-]{{16,}})"),
-            Check::Mixed,
+            format!(r"(?i)(?:\b|\\[nrt])(?:bearer|basic){SP}+(?P<v>[A-Za-z0-9._~+/=-]{{12,}})"),
+            Check::Spoken,
+        ),
+        // 머리글. 따옴표로 묶은 조각(`a="x"`)은 지나가고 짝 없는 따옴표에서 멈춤
+        rule(
+            "cookie",
+            format!(
+                r#"(?i)\b(?:set-)?cookie{SP}*:{SP}*(?P<v>[^\s'"=;,\\]+=(?:"[^"\r\n\\]*"|[^'"\r\n\\])+)"#
+            ),
+            Check::Value,
+        ),
+        // JSON과 코드 안: `"Cookie": "a=b"`
+        rule(
+            "cookie",
+            format!(
+                r#"(?i)cookie\\*["']?{SP}*[:=,]{SP}*\\*["'`](?P<v>[^\s'"`=;,\\]+=[^'"`\r\n\\]+)"#
+            ),
+            Check::Value,
         ),
         rule(
             "cookie",
-            format!(r#"(?i)\b(?:set-)?cookie{SP}*:{SP}*(?P<v>[^\r\n'"\\=]+=[^\r\n'"\\]+)"#),
+            format!(
+                r#"(?:^|\s)(?:-b|--cookie)(?:={SP}*|{SP}*)["']?(?P<v>[^\s'"=;]+=[^\s'";]{{4,}}(?:;{SP}*[^\s'";=]+=[^\s'";]*)*)"#
+            ),
             Check::Value,
         ),
         // 비밀번호는 모양을 따지지 않음
@@ -106,14 +167,22 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         rule(
             "password",
             format!(
-                r#"(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key){SP}*(?:\\*["'])?{SP}*(?:=>|:=|[:=]){SP}*\\*"(?P<v>[^"\\\r\n$<{{][^"\\\r\n]{{7,}})\\*""#
+                r#"(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key)(?:[_-]?key)?{SP}*(?:\\*["'])?{SP}*(?:=>|:=|[:=]){SP}*"(?P<v>(?:\\.|[^"\\\r\n$<{{])(?:\\.|[^"\\\r\n]){{7,}})""#
+            ),
+            Check::NotPath,
+        ),
+        // JSON 안의 JSON
+        rule(
+            "password",
+            format!(
+                r#"(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key)(?:[_-]?key)?{SP}*(?:\\*["'])?{SP}*(?:=>|:=|[:=]){SP}*\\+"(?P<v>[^"\\\r\n$<{{][^"\\\r\n]{{7,}})\\*""#
             ),
             Check::NotPath,
         ),
         rule(
             "password",
             format!(
-                r"(?i)(?:password|passwd|passphrase|secret){SP}*[:=]{SP}*'(?P<v>[^'\\\r\n$<{{][^'\r\n]{{7,}})'"
+                r"(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key)(?:[_-]?key)?{SP}*(?:\\*[\x22'])?{SP}*[:=]{SP}*'(?P<v>(?:\\.|[^'\\\r\n$<{{])(?:\\.|[^'\\\r\n]){{7,}})'"
             ),
             Check::NotPath,
         ),
@@ -127,7 +196,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         ),
         rule(
             "secret",
-            format!(r"(?i){secret_names}(?:[_-]?(?:key|value))?{assign}(?P<v>{C}{{8,}})"),
+            format!(r"(?i){secret_names}(?:[_-]?(?:key|value))?{assign}(?P<v>{P}{{8,}})"),
             Check::Mixed,
         ),
         rule(
@@ -137,14 +206,135 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             ),
             Check::NotPath,
         ),
+        // 뒤에 붙는 이름만. `CACHE_KEY` 같은 것은 남김
+        rule(
+            "secret",
+            format!(
+                r"[A-Z0-9_]*(?:_PASS|_PW|_AUTH|(?:ENCRYPTION|SIGNING|APP|MASTER)_KEY){assign}(?P<v>{P}{{8,}})"
+            ),
+            Check::NotPath,
+        ),
+        // `-u`, `-su`, `-uadmin:…`, `--user=…`
         rule(
             "password",
-            format!(r"(?:^|\s)(?:-u|--user){SP}+[\x22']?[^\s:'\x22]+:(?P<v>{P}{{6,}})"),
+            format!(
+                r#"(?:^|\s|\\[nrt])(?:-[A-Za-z]{{0,4}}u|--user)(?:={SP}*|{SP}*)["']?[^\s:'"=]+:(?P<v>{P}{{6,}})"#
+            ),
+            Check::Value,
+        ),
+        rule(
+            "password",
+            format!(r#"(?:^|\s)(?:-u|--user)(?:={SP}*|{SP}*)["']?(?P<v>[^\s:'"=]{{12,}}):["']?(?:\s|$)"#),
+            Check::Mixed,
+        ),
+        // 대화와 마크다운: `비밀번호는 …`, `**password**: …`
+        rule(
+            "secret",
+            format!(
+                r"(?i)(?:{spoken}){MARK}(?:{SP}*(?:[:=]|：)|(?:는|은|이|가)(?:{SP}*[:=])?{SP}|{SP}+is{SP}){SP}*{MARK}\(?(?P<v>{T}{{6,}})"
+            ),
+            Check::Spoken,
+        ),
+        // 표의 칸
+        rule(
+            "secret",
+            format!(r"(?i)\|{SP}*{MARK}(?:{spoken}){MARK}{SP}*\|{SP}*{MARK}(?P<v>{T}{{6,}})"),
+            Check::Spoken,
+        ),
+        // 한 줄이나 이어진 두 줄의 이름과 값
+        rule(
+            "secret",
+            format!(
+                r#"(?i)\\*"name\\*"\s*:\s*\\*"[\w.-]*{NAMED}[\w.-]*\\*"\s*,\s*\\*"value\\*"\s*:\s*\\*"(?P<v>[^"\r\n\\]{{4,}})"#
+            ),
+            Check::Value,
+        ),
+        rule(
+            "secret",
+            format!(
+                r#"(?i)\bname:{SP}*["']?[\w.-]*{NAMED}[\w.-]*["']?{SP}*\r?\n{SP}*value:{SP}*["']?(?P<v>[^\s'"]{{4,}})"#
+            ),
+            Check::Value,
+        ),
+        rule(
+            "secret",
+            r#"\\*"auth\\*"\s*:\s*\\*"(?P<v>[A-Za-z0-9+/=]{8,})"#.into(),
+            Check::None,
+        ),
+        rule(
+            "private-key",
+            format!(
+                r#"(?:client-key-data|tls\.key)\\*["']?{SP}*:{SP}*\\*["']?(?P<v>[A-Za-z0-9+/=]{{16,}})"#
+            ),
+            Check::None,
+        ),
+        // 코드에 적은 기본값과 인자
+        rule(
+            "secret",
+            format!(
+                r#"(?i)(?:getenv|environ\.get)\(\s*["'][\w.-]*{NAMED}[\w.-]*["']\s*,\s*["'](?P<v>[^"'\r\n]{{4,}})["']"#
+            ),
+            Check::Value,
+        ),
+        rule(
+            "secret",
+            format!(
+                r#"(?i)process\.env\.\w*{NAMED}\w*\s*(?:\|\||\?\?)\s*["'`](?P<v>[^"'`\r\n]{{4,}})["'`]"#
+            ),
+            Check::Value,
+        ),
+        rule(
+            "secret",
+            format!(
+                r#"(?i){NAMED}\w*{SP}*[:=]{SP}*[A-Za-z_][\w.]*\({SP}*["'](?P<v>[^"'\r\n]{{8,}})["']"#
+            ),
+            Check::Mixed,
+        ),
+        // 도구마다 정해진 자리
+        rule(
+            "secret",
+            r"(?i)aws_?secret_?access_?key[\x22']?[ \t]*[:=][ \t]*[\x22']?(?P<v>[A-Za-z0-9/+]{40})".into(),
+            Check::None,
+        ),
+        rule(
+            "secret",
+            r"(?i)[?&](?:key|sig|signature|x-amz-signature|x-goog-signature)=(?P<v>[A-Za-z0-9%+/=_-]{12,})".into(),
+            Check::None,
+        ),
+        rule(
+            "password",
+            concat!(
+                r"(?:\bmysql\w*\b[^\r\n]{0,200}?\s-p|\bsshpass\s+-p\s*|\bredis-cli\b[^\r\n]{0,200}?\s-a\s+",
+                r"|\bdocker\s+login\b[^\r\n]{0,200}?\s(?:-p|--password)(?:=|\s+)|\brequirepass\s+",
+                r"|\blogin\s+\S{1,100}\s+password\s+|--from-literal=[\w.-]{1,100}=)",
+                r"[\x22']?(?P<v>[^\s\x22'-][^\s\x22']{3,})"
+            )
+            .into(),
+            Check::Value,
+        ),
+        rule(
+            "auth-header",
+            r#"(?i)\bdigest\b[^\r\n]{0,300}?response="(?P<v>[^"\r\n\\]{8,})""#.into(),
+            Check::Value,
+        ),
+        rule(
+            "password",
+            r"(?i)(?:\bpassword|\bidentified\s+by)\s+'(?P<v>[^'\r\n]{4,})'".into(),
+            Check::Value,
+        ),
+        rule(
+            "password",
+            r"(?:\bENV|\bset\s+-[A-Za-z]+)[ \t]+[A-Z0-9_]*(?:PASSWORD|SECRET|TOKEN|API_KEY)[A-Z0-9_]*[ \t]+(?P<v>[^\s\x22'=]{6,})".into(),
             Check::Value,
         ),
         rule(
             "url-password",
-            r#"(?i)[a-z][a-z0-9+.-]*://[^\s/:@'"`]*:(?P<v>[^\s/'"`$<{*\[][^\s/'"`]{2,})@"#.into(),
+            r"(?:jdbc:oracle:[a-z]+:\w+/|\b\w+:)(?P<v>[^\s:@/\x22']{4,})@(?://|tcp\()".into(),
+            Check::Value,
+        ),
+        rule(
+            "url-password",
+            r#"(?i)[a-z][a-z0-9+.-]*://[^\s/:@]*:(?P<v>(?:\$[^\s/'"`{]|[^\s/'"`$<{*\[])[^\s/'"`]{2,})@"#.into(),
             Check::Url,
         ),
         // 사용자 자리에 토큰만 적은 주소
@@ -156,12 +346,19 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     ]
 });
 
-/// 자격 증명 뒤에 와도 넘기는 문서용 예시 도메인과 로컬 주소
+/// 자격 증명 뒤에 와도 넘기는 문서용 예시 도메인. 로컬 주소는 터널로 운영 값이 적힐 수 있어 가림
 static EXAMPLE_HOST: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)^(?:example\.(?:com|net|org)|(?:[a-z0-9-]+\.)+example)(?:[^a-z0-9.-]|$)")
+});
+
+/// 따옴표 없이 적은 오른쪽이 코드면 값이 아님
+static CODE: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?i)^(?:example\.(?:com|net|org)|(?:[a-z0-9-]+\.)+example|localhost|127\.0\.0\.1)(?:[^a-z0-9.-]|$)",
+        r"^(?:process\.env\.|os\.environ|os\.getenv\(|[A-Za-z_]\w*(?:\.\w+)*\.\w+[(\[]|(?:[A-Za-z_]\w*::)+\w+\(|(?:Option|Vec|Result|Box|Arc)<)",
     )
 });
+
+static COUNTED: LazyLock<Regex> = LazyLock::new(|| re("(?i)tokens|expir"));
 
 static FILE_PATH: LazyLock<Regex> = LazyLock::new(|| {
     re(
@@ -185,7 +382,20 @@ fn accepts(check: Check, value: &str, after: &str) -> bool {
                 && value.bytes().any(|b| b.is_ascii_digit())
                 && value.bytes().any(|b| b.is_ascii_alphabetic())
         }
-        Check::Url => !EXAMPLE_HOST.is_match(after),
+        Check::Spoken => {
+            !placeholder
+                && !FILE_PATH.is_match(value)
+                && value.bytes().any(|b| b.is_ascii_alphabetic())
+                && value
+                    .bytes()
+                    .any(|b| b.is_ascii_digit() || b"!@#$%^&*+=?~".contains(&b))
+        }
+        // 호스트가 여럿이면 모두 예시일 때만 넘김
+        Check::Url => {
+            let hosts = after.split(['/', '?', '#', ' ', '\t', '\r', '\n', '"', '\'', '`']);
+            let hosts = hosts.into_iter().next().unwrap_or_default();
+            !hosts.split(',').all(|host| EXAMPLE_HOST.is_match(host))
+        }
     }
 }
 
@@ -199,7 +409,13 @@ pub(crate) fn find(text: &str) -> Vec<Span> {
         while let Some(found) = rule.pattern.captures_at(text, from) {
             let Some(all) = found.get(0) else { break };
             let value = found.name("v").unwrap_or(all);
-            if accepts(rule.check, value.as_str(), &text[all.end()..]) {
+            let quoted = text[..value.start()].ends_with(['"', '\'', '`']);
+            let code = !quoted && CODE.is_match(head(&text[value.start()..]));
+            // `MAX_TOKENS=200000000` 같은 수는 비밀이 아님
+            let number = rule.kind == "secret"
+                && value.as_str().bytes().all(|b| b.is_ascii_digit())
+                && COUNTED.is_match(&text[all.start()..value.start()]);
+            if !code && !number && accepts(rule.check, value.as_str(), &text[all.end()..]) {
                 spans.push((value.range(), Some(rule.kind)));
             }
             // 붙어 있는 다음 토큰의 앞머리를 이번 값이 삼켰을 수 있어 조금 앞에서 다시 찾음
@@ -213,6 +429,42 @@ pub(crate) fn find(text: &str) -> Vec<Span> {
         }
     }
     spans
+}
+
+static MARKER: LazyLock<Regex> = LazyLock::new(|| re(r"\*\*\*|\[가림:[a-z-]+\]"));
+
+/// 다시 찾은 구간이 이미 가린 자리를 반만 자르지 않게 맞춤. 가린 자리 안의 것은 버림
+pub(crate) fn around_markers(text: &str, spans: Vec<Span>) -> Vec<Span> {
+    let markers: Vec<Range<usize>> = MARKER.find_iter(text).map(|m| m.range()).collect();
+    let touching = |at: usize| {
+        let i = markers.partition_point(|m| m.end <= at);
+        markers.get(i).filter(|m| m.start <= at)
+    };
+    spans
+        .into_iter()
+        .filter_map(|(mut range, kind)| {
+            let first = touching(range.start);
+            if first.is_some_and(|m| range.end <= m.end) {
+                return None;
+            }
+            if let Some(m) = first {
+                range.start = m.start;
+            }
+            if let Some(m) = touching(range.end - 1) {
+                range.end = m.end;
+            }
+            Some((range, kind))
+        })
+        .collect()
+}
+
+/// 코드인지 보는 데 쓰는 앞부분. 끝까지 보면 값마다 남은 글을 다시 훑게 됨
+fn head(text: &str) -> &str {
+    let mut end = text.len().min(128);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// 겹치는 구간은 합치고 앞선 것의 종류를 남김

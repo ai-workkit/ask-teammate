@@ -121,13 +121,23 @@ fn leaves_documentation_and_placeholders() {
         "password=short",
         "password:\nnext-line-word",
         "postgres://u:abcdefgh1@example.com/db",
-        "postgres://u:abcdefgh1@localhost:5432/db",
         "https://github.com/ai-workkit/software-factory/issues/74",
         "risk-assessment-of-the-whole-pipeline",
         "-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----",
         "줄 끝\r\n빈 줄\n\n",
     ] {
         assert_eq!(r.text(s), s);
+    }
+}
+
+/// 원 시험은 로컬 주소의 비밀번호를 남겼음. 여기서는 글이 다른 사람에게 나가고, 터널로 연
+/// 운영 비밀번호가 `localhost`에 적힐 수 있어 가림
+#[test]
+fn local_addresses_are_not_an_exception() {
+    let r = no_values();
+    for host in ["localhost:5432", "127.0.0.1", "example.com,db.internal"] {
+        let got = r.text(&format!("postgres://u:abcdefgh1@{host}/db"));
+        assert_eq!(got, format!("postgres://u:[가림:url-password]@{host}/db"));
     }
 }
 
