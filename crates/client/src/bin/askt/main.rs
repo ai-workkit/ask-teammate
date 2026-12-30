@@ -1,5 +1,7 @@
 //! `askt` 명령. 하위 명령마다 파일 하나
 
+mod ai;
+mod ask;
 mod verify;
 
 use std::io::Write;
@@ -8,11 +10,13 @@ use std::process::ExitCode;
 const USAGE: &str = "사용법: askt <명령>
 
   verify   근거 목록이 지금 코드에서도 맞는지 판정함. `askt verify --help`
+  ask      질문에 이 저장소의 근거로 답함. `askt ask --help`
 ";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.first().and_then(|a| a.to_str()) {
+        Some("ask") => ask::run(&args[1..]),
         Some("verify") => verify::run(&args[1..]),
         Some("-h" | "--help") => say(USAGE),
         Some("-V" | "--version") => say(concat!("askt ", env!("CARGO_PKG_VERSION"), "\n")),
