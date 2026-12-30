@@ -229,6 +229,18 @@ impl Session<'_> {
         self.repo.limits
     }
 
+    pub(crate) fn git_dir(&self) -> &Path {
+        &self.repo.git_dir
+    }
+
+    /// 전에 읽어 둔 git 출력을 쓸 때도 읽은 것으로 셈
+    pub(crate) fn charge(&self, bytes: u64) -> Result<(), Error> {
+        self.check_time()?;
+        let left = self.left.get().checked_sub(bytes);
+        self.left.set(left.ok_or(Error::OutputTooLarge)?);
+        Ok(())
+    }
+
     /// 마감이 지났으면 실패. 프로세스 안의 긴 비교에서도 부름
     pub(crate) fn check_time(&self) -> Result<(), Error> {
         if Instant::now() < self.deadline {

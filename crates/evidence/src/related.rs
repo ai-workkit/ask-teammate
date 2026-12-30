@@ -6,7 +6,8 @@
 
 use crate::git::{CommitId, Error, Repo, Session};
 use crate::{CodeCheck, CodeRef};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 
 /// 이름을 뽑는 글(문장, 근거 줄) 하나의 크기와 이름 수의 상한(시작값)
 const MAX_TEXT: usize = 32 * 1024;
@@ -216,14 +217,26 @@ fn mentioned_foreign<'a>(
     Ok(())
 }
 
-/// 한 문장의 근거들에 대한 반대 증거. `claim`은 답의 문장
-pub fn related_to_claim(
-    repo: &Repo,
-    target: &CommitId,
-    claim: &str,
-    evidence: &[(&CodeRef, &CodeCheck)],
-) -> Result<Search, Error> {
-    let repo = &repo.session();
+/// 찾을 이름과 경로
+#[derive(Default)]
+struct Wanted {
+    names: HashSet<String>,
+    paths: BTreeSet<String>,
+}
+
+impl Wanted {
+    fn covers(&self, other: &Wanted) -> bool {
+        other.names.is_subset(&self.names) && other.paths.is_subset(&self.paths)
+    }
+
+    fn add(&mut self, other: &Wanted) {
+        self.names.extend(other.names.iter().cloned());
+        self.paths.extend(other.paths.iter().cloned());
+    }
+}
+
+/// 한 문장에서 찾을 것. 이름을 다 담지 못했으면 거짓도 돌려줌
+fn wanted(claim: &str, evidence: &[(&CodeRef, &CodeCheck)]) -> (Wanted, bool) {
     let mut complete = true;
     let mut names = BTreeSet::new();
     let mut paths = BTreeSet::new();
@@ -249,56 +262,191 @@ pub fn related_to_claim(
     if nameless || names.len() > MAX_NAMES || names.iter().any(|n| n.len() >= MAX_TOKEN) {
         complete = false;
     }
-    let names: HashSet<&str> = names.iter().take(MAX_NAMES).map(String::as_str).collect();
+    let names = names.into_iter().take(MAX_NAMES).collect();
+    (Wanted { names, paths }, complete)
+}
 
-    let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut order = Vec::new();
-    let mut scanned = HashSet::new();
-    for (r, _) in evidence {
-        let since = match repo.resolve_commit(&r.commit) {
-            Ok(Some(since)) => since,
-            Ok(None) | Err(Error::Timeout | Error::OutputTooLarge) => {
+/// 커밋 하나에서 걸린 것
+#[derive(Default)]
+struct Hit {
+    /// 설명과 바뀐 줄의 이름
+    names: BTreeSet<String>,
+    /// 건드린 경로와 그 끝부분. 이름이나 근거 경로와 같음
+    paths: BTreeSet<String>,
+    /// 바뀐 서브모듈. 이름과 관계없이 관련 변경
+    submodules: BTreeSet<String>,
+}
+
+/// 범위 하나를 끝까지 읽어 찾은 것
+struct Scan {
+    /// 이것들로 찾았음
+    wanted: Wanted,
+    /// git에서 읽은 출력 둘의 크기
+    bytes: [u64; 2],
+    /// 로그에 나온 차례. 병합 커밋은 부모 수만큼 나올 수 있음
+    order: Vec<String>,
+    hits: HashMap<String, Hit>,
+    /// 건너뛴 경로가 없음
+    all: bool,
+}
+
+impl Scan {
+    /// `wanted`에 걸리는 커밋. `wanted`는 이 탐색이 찾은 것의 일부여야 함
+    fn pick(&self, wanted: &Wanted) -> Hits {
+        let mut seen = HashSet::new();
+        self.order
+            .iter()
+            .filter(|commit| seen.insert(commit.as_str()))
+            .filter_map(|commit| {
+                let hit = self.hits.get(commit)?;
+                let names = hit.names.iter().filter(|n| wanted.names.contains(*n));
+                let paths = hit
+                    .paths
+                    .iter()
+                    .filter(|p| wanted.names.contains(*p) || wanted.paths.contains(*p));
+                let matched: BTreeSet<String> =
+                    names.chain(paths).chain(&hit.submodules).cloned().collect();
+                (!matched.is_empty()).then(|| (commit.clone(), matched))
+            })
+            .collect()
+    }
+}
+
+/// 판정 한 번에서 여러 문장이 함께 읽는 이력. 같은 커밋의 근거는 범위를 한 번만 읽고 훑음.
+///
+/// 끝까지 읽은 것만 보관함. 읽은 바이트는 보관한 것을 쓰는 문장에도 똑같이 셈
+pub struct History {
+    target: CommitId,
+    /// 미리 알려 준 문장들의 이름과 경로
+    expected: Wanted,
+    /// git dir과 근거 커밋마다
+    kept: HashMap<(PathBuf, String), Scan>,
+    /// 보관한 것이 나온 git 출력의 합. 읽는 바이트의 상한까지만 보관함
+    held: u64,
+    /// git에서 범위를 읽은 횟수
+    #[cfg(test)]
+    reads: usize,
+}
+
+impl History {
+    pub fn new(target: CommitId) -> Self {
+        Self {
+            target,
+            expected: Wanted::default(),
+            kept: HashMap::new(),
+            held: 0,
+            #[cfg(test)]
+            reads: 0,
+        }
+    }
+
+    /// 뒤에 물을 문장과 근거를 미리 알려 줌. 알리지 않아도 결과는 같고 다시 읽을 뿐임
+    pub fn expect(&mut self, claim: &str, evidence: &[(&CodeRef, &CodeCheck)]) {
+        self.expected.add(&wanted(claim, evidence).0);
+    }
+
+    /// 한 문장의 근거들에 대한 반대 증거. `claim`은 답의 문장
+    pub fn related_to_claim(
+        &mut self,
+        repo: &Repo,
+        claim: &str,
+        evidence: &[(&CodeRef, &CodeCheck)],
+    ) -> Result<Search, Error> {
+        let repo = &repo.session();
+        let (wanted, mut complete) = wanted(claim, evidence);
+
+        let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut order = Vec::new();
+        let mut scanned = HashSet::new();
+        for (r, _) in evidence {
+            let since = match repo.resolve_commit(&r.commit) {
+                Ok(Some(since)) => since,
+                Ok(None) | Err(Error::Timeout | Error::OutputTooLarge) => {
+                    complete = false;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            // 조상이 아니면 그 뒤의 커밋이라는 말이 성립하지 않음
+            if !matches!(repo.is_ancestor(&since, &self.target), Ok(true)) {
                 complete = false;
+            }
+            if !scanned.insert(since.as_str().to_owned()) {
                 continue;
             }
-            Err(e) => return Err(e),
-        };
-        // 조상이 아니면 그 뒤의 커밋이라는 말이 성립하지 않음
-        if !matches!(repo.is_ancestor(&since, target), Ok(true)) {
+            match self.hits(repo, &since, &wanted) {
+                Ok((hits, all)) => {
+                    complete &= all;
+                    for (commit, matched) in hits {
+                        if !found.contains_key(&commit) {
+                            order.push(commit.clone());
+                        }
+                        found.entry(commit).or_default().extend(matched);
+                    }
+                }
+                // 다 읽지 못함. 「확인됨」을 주지 않게 표시만 남김
+                Err(Error::OutputTooLarge | Error::Timeout | Error::Git(_)) => complete = false,
+                Err(e) => return Err(e),
+            }
+        }
+        // 잘린 이력에서는 빠진 커밋이 있을 수 있음
+        if !matches!(repo.is_shallow(), Ok(false)) {
             complete = false;
         }
-        if !scanned.insert(since.as_str().to_owned()) {
-            continue;
-        }
-        match scan(repo, &since, target, &names, &paths) {
-            Ok((hits, all)) => {
-                complete &= all;
-                for (commit, matched) in hits {
-                    if !found.contains_key(&commit) {
-                        order.push(commit.clone());
-                    }
-                    found.entry(commit).or_default().extend(matched);
-                }
+        Ok(Search {
+            related: order
+                .into_iter()
+                .map(|commit| Related {
+                    matched: found[&commit].iter().cloned().collect(),
+                    commit,
+                })
+                .collect(),
+            complete,
+        })
+    }
+
+    /// `since` 뒤에서 `wanted`에 걸리는 커밋과, 건너뛴 것이 없는지
+    fn hits(
+        &mut self,
+        repo: &Session,
+        since: &CommitId,
+        wanted: &Wanted,
+    ) -> Result<(Hits, bool), Error> {
+        let key = (repo.git_dir().to_owned(), since.as_str().to_owned());
+        if let Some(scan) = self.kept.get(&key).filter(|s| s.wanted.covers(wanted)) {
+            // 다시 읽었을 때와 같이 셈. 마감이 지났거나 남은 바이트가 모자라면 실패
+            for bytes in scan.bytes {
+                repo.charge(bytes)?;
             }
-            // 다 읽지 못함. 「확인됨」을 주지 않게 표시만 남김
-            Err(Error::OutputTooLarge | Error::Timeout | Error::Git(_)) => complete = false,
-            Err(e) => return Err(e),
+            return Ok((scan.pick(wanted), scan.all));
         }
+
+        let mut all = Wanted::default();
+        all.add(&self.expected);
+        all.add(wanted);
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
+        let scan = scan(repo, since, &self.target, all)?;
+        let out = (scan.pick(wanted), scan.all);
+        let size: u64 = scan.bytes.iter().sum();
+        if self.held + size <= repo.limits().total_bytes {
+            self.held += size;
+            self.kept.insert(key, scan);
+        }
+        Ok(out)
     }
-    // 잘린 이력에서는 빠진 커밋이 있을 수 있음
-    if !matches!(repo.is_shallow(), Ok(false)) {
-        complete = false;
-    }
-    Ok(Search {
-        related: order
-            .into_iter()
-            .map(|commit| Related {
-                matched: found[&commit].iter().cloned().collect(),
-                commit,
-            })
-            .collect(),
-        complete,
-    })
+}
+
+/// 한 문장의 근거들에 대한 반대 증거. `claim`은 답의 문장
+pub fn related_to_claim(
+    repo: &Repo,
+    target: &CommitId,
+    claim: &str,
+    evidence: &[(&CodeRef, &CodeCheck)],
+) -> Result<Search, Error> {
+    History::new(target.clone()).related_to_claim(repo, claim, evidence)
 }
 
 type Hits = Vec<(String, BTreeSet<String>)>;
@@ -307,9 +455,8 @@ fn scan(
     repo: &Session,
     since: &CommitId,
     target: &CommitId,
-    names: &HashSet<&str>,
-    paths: &BTreeSet<String>,
-) -> Result<(Hits, bool), Error> {
+    wanted: Wanted,
+) -> Result<Scan, Error> {
     let range = format!("{}..{}", since.as_str(), target.as_str());
     // 병합 커밋은 부모마다 견줌. 한쪽을 그대로 고른 병합도 드러남
     let log = |extra: &[&str]| {
@@ -330,7 +477,8 @@ fn scan(
         args.extend_from_slice(&["--end-of-options", &range]);
         repo.run(&args)
     };
-    let mut hits: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let names: HashSet<&str> = wanted.names.iter().map(String::as_str).collect();
+    let mut hits: HashMap<String, Hit> = HashMap::new();
     let mut order = Vec::new();
 
     let mut meter = Meter { repo, bytes: 0 };
@@ -338,6 +486,7 @@ fn scan(
 
     // 커밋 설명과 건드린 경로. `--raw`는 서브모듈을 모드로 알려 줌
     let out = log(&["-z", "--format=%x01%H%x00%B", "--raw"])?;
+    let mut bytes = [out.len() as u64, 0];
     let mut tokens = out.split(|b| *b == 0).map(String::from_utf8_lossy);
     let mut commit = String::new();
     while let Some(token) = tokens.next() {
@@ -346,8 +495,8 @@ fn scan(
             commit = hash.to_owned();
             order.push(commit.clone());
             let message = tokens.next().unwrap_or_default();
-            mentioned(&message, names, &mut meter, |n| {
-                hits.entry(commit.clone()).or_default().insert(n.to_owned());
+            mentioned(&message, &names, &mut meter, |n| {
+                keep(&mut hits, &commit, n, |h| &mut h.names);
             })?;
         } else if !token.is_empty() {
             let Some(path) = tokens.next() else { break };
@@ -357,9 +506,7 @@ fn scan(
                 .take(2)
                 .any(|mode| mode.trim_start_matches(':') == "160000")
             {
-                hits.entry(commit.clone())
-                    .or_default()
-                    .insert(path.clone().into_owned());
+                keep(&mut hits, &commit, &path, |h| &mut h.submodules);
             }
             meter.add(path.len())?;
             if path.len() > MAX_TOKEN || path.matches('/').count() >= MAX_DEPTH {
@@ -371,10 +518,8 @@ fn scan(
                 std::iter::once(&*path).chain(path.match_indices('/').map(|(i, _)| &path[i + 1..]));
             for tail in tails {
                 meter.add(tail.len())?;
-                if names.contains(tail) || paths.contains(tail) {
-                    hits.entry(commit.clone())
-                        .or_default()
-                        .insert(tail.to_owned());
+                if names.contains(tail) || wanted.paths.contains(tail) {
+                    keep(&mut hits, &commit, tail, |h| &mut h.paths);
                 }
             }
         }
@@ -382,6 +527,7 @@ fn scan(
 
     // 바뀐 줄. `--text`로 저장소 속성이 차이를 숨기지 못하게 함
     let out = log(&["-p", "--text", "-U0", "--format=%x01%H"])?;
+    bytes[1] = out.len() as u64;
     let mut commit = String::new();
     for line in out.split(|b| *b == b'\n') {
         meter.add(line.len())?;
@@ -389,26 +535,205 @@ fn scan(
             commit = String::from_utf8_lossy(hash).into_owned();
         } else if matches!(line.first(), Some(b'+' | b'-' | b' ')) {
             let line = String::from_utf8_lossy(line);
-            let mut hit = |n: &str| {
-                hits.entry(commit.clone()).or_default().insert(n.to_owned());
-            };
-            mentioned(&line, names, &mut meter, &mut hit)?;
-            mentioned_foreign(&line, names, &mut meter, &mut hit)?;
+            let mut hit = |n: &str| keep(&mut hits, &commit, n, |h| &mut h.names);
+            mentioned(&line, &names, &mut meter, &mut hit)?;
+            mentioned_foreign(&line, &names, &mut meter, &mut hit)?;
         }
     }
 
-    let hits = order
-        .into_iter()
-        .filter_map(|c| hits.remove(&c).map(|m| (c, m)))
-        .collect();
-    Ok((hits, all))
+    drop(names);
+    Ok(Scan {
+        wanted,
+        bytes,
+        order,
+        hits,
+        all,
+    })
+}
+
+/// 걸린 것을 한 번만 담음. 문장이 많으면 같은 것이 거듭 걸려 새로 만들지 않고 먼저 찾아봄
+fn keep(
+    hits: &mut HashMap<String, Hit>,
+    commit: &str,
+    found: &str,
+    of: fn(&mut Hit) -> &mut BTreeSet<String>,
+) {
+    if !hits.contains_key(commit) {
+        hits.insert(commit.to_owned(), Hit::default());
+    }
+    if let Some(hit) = hits.get_mut(commit) {
+        let set = of(hit);
+        if !set.contains(found) {
+            set.insert(found.to_owned());
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::git::Limits;
+    use std::path::Path;
     use std::time::Duration;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim_end().to_owned()
+    }
+
+    /// 근거 커밋 하나 뒤에 서로 다른 이름과 파일을 건드린 커밋들
+    struct Shared {
+        dir: tempfile::TempDir,
+        claims: Vec<(&'static str, CodeRef, CodeCheck)>,
+        target: CommitId,
+    }
+
+    impl Shared {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            let write = |name: &str, content: &str| std::fs::write(d.join(name), content).unwrap();
+            let commit = |message: &str| {
+                git(d, &["add", "-A"]);
+                git(d, &["commit", "-q", "-m", message]);
+                git(d, &["rev-parse", "HEAD"])
+            };
+            git(d, &["init", "-q", "-b", "main"]);
+            write("a.ts", "const ALPHA = 1;\n");
+            write("b.ts", "const BRAVO = 2;\n");
+            write("c.ts", "const CHARLIE = 3;\n");
+            let first = commit("처음");
+            write("use.ts", "run(ALPHA);\n");
+            commit("ALPHA를 씀");
+            write("b.ts", "const BRAVO = 2;\nconst other = 0;\n");
+            commit("b를 고침");
+            write("use.ts", "run(ALPHA, CHARLIE, 값);\n");
+            commit("BRAVO 이야기만 있는 설명");
+            let head = git(d, &["rev-parse", "HEAD"]);
+
+            let repo = Repo::open(d).unwrap();
+            let target = repo.resolve_commit(&head).unwrap().unwrap();
+            let claims = [("첫째", "a.ts"), ("둘째", "b.ts"), ("셋째 값", "c.ts")]
+                .into_iter()
+                .map(|(text, path)| {
+                    let r = CodeRef {
+                        commit: first.clone(),
+                        path: path.into(),
+                        lines: [1, 1],
+                        text: None,
+                    };
+                    let check = crate::check_code(&repo, &target, &r).unwrap();
+                    (text, r, check)
+                })
+                .collect();
+            Self {
+                dir,
+                claims,
+                target,
+            }
+        }
+
+        fn repo(&self, limits: Limits) -> Repo {
+            Repo::open(self.dir.path()).unwrap().with_limits(limits)
+        }
+
+        fn ask(&self, history: &mut History, i: usize, limits: Limits) -> Search {
+            let (text, r, check) = &self.claims[i];
+            history
+                .related_to_claim(&self.repo(limits), text, &[(r, check)])
+                .unwrap()
+        }
+
+        fn alone(&self, i: usize) -> Search {
+            let (text, r, check) = &self.claims[i];
+            let repo = self.repo(Limits::default());
+            related_to_claim(&repo, &self.target, text, &[(r, check)]).unwrap()
+        }
+
+        fn expected(&self) -> History {
+            let mut history = History::new(self.target.clone());
+            for (text, r, check) in &self.claims {
+                history.expect(text, &[(r, check)]);
+            }
+            history
+        }
+    }
+
+    #[test]
+    fn claims_on_the_same_commit_read_its_history_once() {
+        let s = Shared::new();
+        let mut history = s.expected();
+        for i in 0..3 {
+            let got = s.ask(&mut history, i, Limits::default());
+            assert_eq!(got, s.alone(i), "{i}");
+            assert!(got.complete && !got.related.is_empty(), "{i} {got:?}");
+        }
+        assert_eq!(history.reads, 1);
+    }
+
+    /// 미리 알리지 않은 이름은 보관한 것에서 찾았다고 하지 않고 다시 읽음
+    #[test]
+    fn a_claim_that_was_not_announced_is_still_searched_in_full() {
+        let s = Shared::new();
+        let mut history = History::new(s.target.clone());
+        for i in [0, 1, 2, 0, 1, 2] {
+            assert_eq!(s.ask(&mut history, i, Limits::default()), s.alone(i), "{i}");
+        }
+    }
+
+    /// 보관한 이력을 써도 그 문장이 읽은 것으로 셈
+    #[test]
+    fn a_kept_history_still_counts_against_each_claims_bytes() {
+        let s = Shared::new();
+        let mut history = s.expected();
+        assert!(s.ask(&mut history, 0, Limits::default()).complete);
+        let small = Limits {
+            total_bytes: 200,
+            ..Limits::default()
+        };
+        let got = s.ask(&mut history, 1, small);
+        assert!(!got.complete && got.related.is_empty(), "{got:?}");
+        assert!(s.ask(&mut history, 2, Limits::default()).complete);
+    }
+
+    #[test]
+    fn a_passed_deadline_is_not_answered_from_the_kept_history() {
+        let s = Shared::new();
+        let mut history = s.expected();
+        assert!(s.ask(&mut history, 0, Limits::default()).complete);
+        let none = Limits {
+            time: Duration::ZERO,
+            ..Limits::default()
+        };
+        let got = s.ask(&mut history, 1, none);
+        assert!(!got.complete && got.related.is_empty(), "{got:?}");
+    }
+
+    /// 상한에 닿은 탐색은 보관하지 않음
+    #[test]
+    fn a_search_that_hit_a_limit_is_not_kept_for_the_next_claim() {
+        let s = Shared::new();
+        let mut history = s.expected();
+        let small = Limits {
+            total_bytes: 200,
+            ..Limits::default()
+        };
+        assert!(!s.ask(&mut history, 0, small).complete);
+        for i in [1, 0] {
+            assert_eq!(s.ask(&mut history, i, Limits::default()), s.alone(i), "{i}");
+        }
+    }
 
     /// 마감이 지난 뒤에는 긴 줄을 끝까지 읽지 않음
     #[test]

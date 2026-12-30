@@ -4,8 +4,8 @@
 //! 입력과 저장소의 글은 모두 믿지 못할 것으로 보고, 터미널에 낼 때 제어 문자를 바꿈
 
 use askt_evidence::{
-    Caveat, CodeCheck, CodeRef, CommitCheck, Error, Limits, Repo, Search, Support, TestCheck,
-    Unverifiable, check_code, check_commit, check_test, claim_status, related_to_claim,
+    Caveat, CodeCheck, CodeRef, CommitCheck, Error, History, Limits, Repo, Search, Support,
+    TestCheck, Unverifiable, check_code, check_commit, check_test, claim_status,
 };
 use askt_proto::{CheckedAt, Claim, Evidence, EvidenceKind, EvidenceState, Extra, Status};
 use serde::Deserialize;
@@ -417,14 +417,14 @@ fn caveat_name(c: &Caveat) -> &'static str {
 fn verify(o: &Options) -> Result<(u8, String), Failure> {
     let mut input = read_input(o.file.as_deref())?;
     let claims = claims_of(&mut input)?;
-    let judge = Judge {
-        dir: o.repo.clone(),
-        deadline: Instant::now() + o.time_limit,
-    };
     // 견줄 대상을 정하는 일은 전체 시간에 묶지 않음. 호출 하나의 상한만 둠
     let (reference, target) = Repo::open(&o.repo)
         .and_then(|r| r.default_branch())
         .map_err(git_failure)?;
+    let judge = Judge {
+        dir: o.repo.clone(),
+        deadline: Instant::now() + o.time_limit,
+    };
 
     let mut checked = HashMap::new();
     let mut evidence = Vec::new();
@@ -438,6 +438,22 @@ fn verify(o: &Options) -> Result<(u8, String), Failure> {
     }
 
     let read: HashSet<String> = input.read.iter().cloned().collect();
+    // 문장의 근거 가운데 코드 근거. 탐색은 코드 근거에만 필요함
+    let code_of = |claim: &InClaim| -> Vec<(&CodeRef, &CodeCheck)> {
+        claim
+            .evidence
+            .iter()
+            .filter_map(|id| match checked.get(id.as_str()) {
+                Some(Checked::Code(r, check)) => Some((r, check)),
+                _ => None,
+            })
+            .collect()
+    };
+    // 같은 커밋의 이력을 문장마다 다시 읽지 않게, 찾을 것을 먼저 모두 알려 줌
+    let mut history = History::new(target.clone());
+    for claim in &claims {
+        history.expect(&claim.text, &code_of(claim));
+    }
     let mut judged = Vec::new();
     for claim in claims {
         let mine: Vec<&Checked> = claim
@@ -445,20 +461,14 @@ fn verify(o: &Options) -> Result<(u8, String), Failure> {
             .iter()
             .filter_map(|id| checked.get(id.as_str()))
             .collect();
-        let code: Vec<(&CodeRef, &CodeCheck)> = mine
-            .iter()
-            .filter_map(|c| match c {
-                Checked::Code(r, check) => Some((r, check)),
-                _ => None,
-            })
-            .collect();
-        // 탐색은 코드 근거에만 필요함. 실패하면 다 살피지 못한 것
+        let code = code_of(&claim);
+        // 실패하면 다 살피지 못한 것
         let search = if code.is_empty() {
             Search::default()
         } else {
             judge
                 .repo()
-                .and_then(|r| related_to_claim(&r, &target, &claim.text, &code))
+                .and_then(|r| history.related_to_claim(&r, &claim.text, &code))
                 .unwrap_or_default()
         };
         let supports: Vec<Support> = mine.iter().map(|c| c.support()).collect();
