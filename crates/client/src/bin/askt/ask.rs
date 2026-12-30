@@ -418,6 +418,7 @@ impl Found {
             _state: None,
             _moved_to: None,
             _changed_by: None,
+            _merged_at: None,
         };
         match self {
             Self::Code(s) => {

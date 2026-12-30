@@ -4,8 +4,8 @@
 //! 입력과 저장소의 글은 모두 믿지 못할 것으로 보고, 터미널에 낼 때 제어 문자를 바꿈
 
 use askt_evidence::{
-    Caveat, CodeCheck, CodeRef, CommitCheck, Error, History, Limits, Repo, Search, Support,
-    TestCheck, Unverifiable, check_code, check_commit, check_test, claim_status,
+    Anchors, Caveat, CodeCheck, CodeRef, CommitCheck, Error, History, Limits, Repo, Search,
+    Support, TestCheck, Unverifiable, check_code_with, check_commit, check_test, claim_status,
 };
 use askt_proto::{CheckedAt, Claim, Evidence, EvidenceKind, EvidenceState, Extra, Status};
 use serde::Deserialize;
@@ -63,7 +63,7 @@ struct Input {
     v: Option<u32>,
     claims: Option<Vec<InClaim>>,
     evidence: Vec<InEvidence>,
-    /// 이미 읽은 관련 커밋의 전체 해시
+    /// 이미 읽은 관련 변경. 커밋의 전체 해시이거나, 두 커밋의 차이면 `해시..해시`
     #[serde(default)]
     read: Vec<String>,
 }
@@ -97,6 +97,8 @@ pub(super) struct InEvidence {
     pub(super) _moved_to: Option<IgnoredAny>,
     #[serde(default, rename = "changed_by")]
     pub(super) _changed_by: Option<IgnoredAny>,
+    #[serde(default, rename = "merged_at")]
+    pub(super) _merged_at: Option<IgnoredAny>,
 }
 
 struct Options {
@@ -248,15 +250,24 @@ fn claims_of(input: &mut Input) -> Result<Vec<InClaim>, Failure> {
     if used.len() != ids.len() {
         return Err(invalid("어느 문장도 가리키지 않는 근거가 있음"));
     }
-    let full = |h: &String| {
+    let full = |h: &str| {
         matches!(h.len(), 40 | 64) && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     };
-    if !input.read.iter().all(full) {
-        return Err(invalid("read에는 커밋의 전체 해시(소문자)를 적음"));
+    // `해시..해시`는 두 커밋의 차이를 읽었다는 뜻
+    let named = |r: &String| match r.split_once("..") {
+        Some((a, b)) => full(a) && full(b),
+        None => full(r),
+    };
+    if !input.read.iter().all(named) {
+        return Err(invalid(
+            "read에는 커밋의 전체 해시(소문자)나 `해시..해시`를 적음",
+        ));
     }
     Ok(claims)
 }
 
+// 근거는 100개까지라 가장 큰 갈래의 크기는 문제가 되지 않음
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Checked {
     Code(CodeRef, CodeCheck),
     Commit(CommitCheck),
@@ -296,6 +307,16 @@ impl Judge {
         target: &askt_evidence::CommitId,
         e: &InEvidence,
     ) -> Result<Checked, Failure> {
+        self.check_with(target, e, &mut Anchors::default())
+    }
+
+    /// 여러 근거를 잇달아 판정할 때. `anchors`를 함께 씀
+    fn check_with(
+        &self,
+        target: &askt_evidence::CommitId,
+        e: &InEvidence,
+        anchors: &mut Anchors,
+    ) -> Result<Checked, Failure> {
         let need = |what: &str| invalid(format!("근거 {}에 {what} 항목이 필요함", e.id));
         let commit = || e.commit.clone().ok_or_else(|| need("commit"));
         let repo = self.repo().map_err(git_failure)?;
@@ -307,7 +328,7 @@ impl Judge {
                     lines: e.lines.ok_or_else(|| need("lines"))?,
                     text: e.text.clone(),
                 };
-                check_code(&repo, target, &r).map(|c| Checked::Code(r, c))
+                check_code_with(&repo, target, &r, anchors).map(|c| Checked::Code(r, c))
             }
             EvidenceKind::Commit => check_commit(&repo, target, &commit()?).map(Checked::Commit),
             EvidenceKind::Test => {
@@ -360,6 +381,9 @@ pub(super) fn report(e: &InEvidence, checked: &Checked) -> (Evidence, bool) {
     let mut reason = None;
     let (state, wrong) = match checked {
         Checked::Code(_, c) => {
+            if let Some(a) = &c.anchor {
+                extra.insert("merged_at".into(), a.merged.clone().into());
+            }
             moved_to = c.moved_to.clone();
             changed_by = c.changed_by.clone();
             reason = c.reason;
@@ -434,8 +458,10 @@ fn verify(o: &Options) -> Result<(u8, String), Failure> {
     let mut checked = HashMap::new();
     let mut evidence = Vec::new();
     let mut wrong = false;
+    // squash한 근거의 자리를 찾는 일이 다른 근거를 판정할 시간을 다 쓰지 않게 따로 묶음
+    let mut anchors = Anchors::new(o.time_limit / 4);
     for e in &input.evidence {
-        let c = judge.check(&target, e)?;
+        let c = judge.check_with(&target, e, &mut anchors)?;
         let (out, is_wrong) = report(e, &c);
         wrong |= is_wrong;
         evidence.push(out);
@@ -585,6 +611,14 @@ pub(super) fn short(hash: &str) -> String {
     clean(hash.get(..12).unwrap_or(hash))
 }
 
+/// 관련 변경의 이름. 두 커밋의 차이는 그대로 `git diff`에 줄 수 있는 모양
+fn change_name(name: &str) -> String {
+    match name.split_once("..") {
+        Some((a, b)) => format!("git diff {}..{}", short(a), short(b)),
+        None => short(name),
+    }
+}
+
 fn reason_text(reason: &str) -> &str {
     match reason {
         "bad_path" => "저장소 안의 경로가 아님",
@@ -635,6 +669,9 @@ fn evidence_line(e: &Evidence) -> String {
         (_, why) => format!("판정 못 함: {}", reason_text(why.unwrap_or("까닭 없음"))),
     };
     let _ = write!(out, "  {state}");
+    if let Some(merged) = e.extra.get("merged_at").and_then(Value::as_str) {
+        let _ = write!(out, " (근거 커밋 대신 {} 기준)", short(merged));
+    }
     if !e.changed_by.is_empty() {
         let by: Vec<String> = e
             .changed_by
@@ -689,7 +726,7 @@ fn text(at: &CheckedAt, fetched: bool, claims: &[Claim], evidence: &[Evidence]) 
                 let _ = writeln!(
                     out,
                     "    {}  {}",
-                    short(r["commit"].as_str().unwrap_or("")),
+                    change_name(r["commit"].as_str().unwrap_or("")),
                     clean(&matched.join(", "))
                 );
             }

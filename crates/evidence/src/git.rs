@@ -388,6 +388,15 @@ impl Session<'_> {
         &self.repo.git_dir
     }
 
+    /// 마감을 `time` 안으로 좁힌 묶음. 읽을 수 있는 바이트는 지금 남은 만큼
+    pub(crate) fn within(&self, time: Duration) -> Session<'_> {
+        Session {
+            repo: self.repo,
+            deadline: self.deadline.min(Instant::now() + time),
+            left: Cell::new(self.left.get()),
+        }
+    }
+
     /// 전에 읽어 둔 git 출력을 쓸 때도 읽은 것으로 셈
     pub(crate) fn charge(&self, bytes: u64) -> Result<(), Error> {
         self.check_time()?;
@@ -537,6 +546,26 @@ impl Session<'_> {
         match out.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
+            _ => Err(Error::Git(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            )),
+        }
+    }
+
+    /// 두 커밋이 갈라진 자리가 하나뿐이면 그 커밋
+    pub(crate) fn merge_base(&self, a: &CommitId, b: &CommitId) -> Result<Option<CommitId>, Error> {
+        let out = self.output(&["merge-base", "--all", a.as_str(), b.as_str()])?;
+        match out.status.code() {
+            // 이어진 이력이 없음
+            Some(1) => Ok(None),
+            Some(0) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut bases = text.split_whitespace();
+                Ok(match (bases.next(), bases.next()) {
+                    (Some(base), None) => Some(CommitId(base.to_owned())),
+                    _ => None,
+                })
+            }
             _ => Err(Error::Git(
                 String::from_utf8_lossy(&out.stderr).trim().to_owned(),
             )),
