@@ -34,7 +34,9 @@ enum Check {
     Url,
     /// 설정 파일과 호출에 적은 값. 빈칸과 나중에 채우는 자리가 아니면 글자만이어도 가림
     Literal,
-    /// `Literal`이면서 글자와 숫자가 섞임
+    /// `define`, `env` 기본값, `set…`에 넣은 값. `Literal`이면서 한글 문구도 가림
+    Given,
+    /// 그 밖의 호출에 넣은 값. 글자와 숫자나 기호가 섞였거나 길 때만
     LiteralMixed,
 }
 
@@ -118,7 +120,10 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     ];
     let mut mixed = vec![format!(r"(?i)<string\s[^<>]*?{named}[^<>]*>{body}")];
     // 기본값이나 값을 넣는 호출
-    let takes = r"(?:define|env(?:\.str)?|getenv\w*|envor|getproperty|getordefault|environ\.get|config|fetch|put|header|set(?:property|env|default|environmentvariable|header)?)";
+    let takes = r"(?:define|env(?:\.str)?|getenv\w*|envor|getproperty|getordefault|environ\.get|config|fetch|set(?:property|env|default|environmentvariable|header)?)";
+    // 값을 넣는 것이 분명한 이름
+    let adds = r"(?:put|append|add|addheader|setrequestheader|header|queryparam|param|field)";
+    let mut given = Vec::new();
     for q in ['"', '\''] {
         let value = format!(r"\\*{q}(?P<v>[^{q}\r\n]*?[^{q}\\\r\n])\\*{q}");
         let key = format!(r#"\\*["'][\w.-]*?{HOLDS}\\*["']"#);
@@ -131,14 +136,15 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             r"(?i)(?-u:\b)value\s*=\s*{value}\s+{others}{named}"
         ));
         // `define('DB_PASSWORD', '…')`, `config('SECRET_KEY', default='…')`
-        literal.push(format!(
+        given.push(format!(
             r"(?i)(?-u:\b){takes}\(\s*{key}\s*,\s*(?:default\s*=\s*)?{value}"
         ));
+        literal.push(format!(r"(?i)(?-u:\b){adds}\(\s*{key}\s*,\s*{value}"));
         // `env('X') ?: '…'`, `$_ENV['X'] ?? '…'`, `os.environ['X'] = '…'`, `ENV.fetch("X") {{ "…" }}`
-        literal.push(format!(
+        given.push(format!(
             r"(?i)(?:(?:env|getenv|environ\.get|config|fetch)\(\s*{key}\s*\)|(?:env|environ)\[\s*{key}\s*\])\s*(?:\?:|\?\?|\|\||or(?-u:\b)|=|\{{)\s*{value}"
         ));
-        literal.push(format!(r"(?i)(?-u:\b)set\w*?{HOLDS}\(\s*{value}"));
+        given.push(format!(r"(?i)(?-u:\b)set\w*?{HOLDS}\(\s*{value}"));
         // 그 밖의 두 인자 호출
         mixed.push(format!(r"(?i)\w\(\s*{key}\s*,\s*{value}"));
     }
@@ -494,9 +500,11 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         ),
     ];
     let literal = literal.into_iter().map(|p| (p, Check::Literal));
+    let given = given.into_iter().map(|p| (p, Check::Given));
     let mixed = mixed.into_iter().map(|p| (p, Check::LiteralMixed));
     rules.extend(
         literal
+            .chain(given)
             .chain(mixed)
             .map(|(pattern, check)| rule("secret", pattern, check)),
     );
@@ -529,14 +537,25 @@ static URL_PLACEHOLDER: LazyLock<Regex> =
 
 /// 설정 파일과 호출의 값 자리에서 값이 아닌 것
 static FILLED_LATER: LazyLock<Regex> = LazyLock::new(|| {
-    re(concat!(
-        r"^(?i:true|false|null|none|\*+",
-        // `${X}`, `${env:X}`, `${X:-}`, `$X`, `%X%`, `%env(X)%`
-        r"|\$\{(?:env:)?[A-Za-z_][\w.]*(?::-)?\}|\$[A-Z_][A-Z0-9_]*|%(?:env\([\w.:]+\)|[A-Za-z_][\w.]*)%",
-        // `@x@`, `#{…}`, `{{ … }}`, `__X__`
-        r"|@[A-Za-z_][\w.-]*@|#\{.*\}#?|\{\{[^{}]*\}\}|\{[A-Za-z_.]+\}|__\w+__)?$",
-    ))
+    // 변수 이름 꼴: 대문자 상수이거나 글자로만 된 낱말
+    let name = r"(?:[A-Z_][A-Z0-9_]*|[A-Za-z]+(?:[._-][A-Za-z]+)*)";
+    // 안에 값을 적지 않은 식: 이름, 점, 이름을 넣은 대괄호, 빈 괄호 호출
+    let path = r#"\s*\.?[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[\s*\\*["']?[A-Za-z_][\w.]*\\*["']?\s*\]|\(\))*\s*"#;
+    re(&[
+        r"^(?:(?i:true|false|null|none)|\*+".to_owned(),
+        // `${X}`, `${env:X}`, `${X:-}`, `$NAME`(대문자만)
+        r"\$\{(?:env:)?[A-Za-z_][\w.]*(?::-)?\}|\$[A-Z_][A-Z0-9_]*".to_owned(),
+        // `%X%`, `%env(X)%`, `@x@`, `__X__`
+        format!(r"%(?:env\([\w.:]+\)|{name})%|@{name}@|__{name}__"),
+        // `#{…}`, `{{ … }}`, `{x}`
+        format!(r"#\{{{path}\}}#?|\{{\{{{path}\}}\}}|\{{[A-Za-z_.]+\}})?$"),
+    ]
+    .join("|"))
 });
+
+/// 화면 문구: 한글, 빈칸, 기본 문장부호로만 된 값
+static PROSE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^[\s.,?!…·()\[\]]*[가-힣][가-힣\s.,?!…·()\[\]]*$"));
 
 /// 따옴표 없이 적은 오른쪽의 코드. 닫힌 것만 넘기고, 호출의 인자는 비었거나 숫자 없는 짧은 이름과
 /// 세 자리까지의 수만
@@ -664,7 +683,12 @@ fn looks_secret(check: Check, value: &str) -> bool {
     let alpha = value.bytes().any(|b| b.is_ascii_alphabetic());
     let symbol = value.bytes().any(|b| b"!@#$%^&*+=?~".contains(&b));
     match check {
-        Check::Mixed | Check::Bare | Check::LiteralMixed => digit && alpha,
+        Check::Mixed | Check::Bare => digit && alpha,
+        // `.`, `_`, `-`는 이름에도 쓰여 기호로 치지 않음
+        Check::LiteralMixed => {
+            let symbol = |b: u8| b.is_ascii_punctuation() && !b"._-".contains(&b);
+            (digit && alpha) || value.bytes().any(symbol) || value.len() >= 20
+        }
         Check::Spoken | Check::Talk => alpha && (digit || symbol),
         Check::BasicAuth => !decodes_to_plain_word(value),
         Check::None
@@ -672,18 +696,18 @@ fn looks_secret(check: Check, value: &str) -> bool {
         | Check::NotPath
         | Check::NotLocal
         | Check::Url
-        | Check::Literal => true,
+        | Check::Literal
+        | Check::Given => true,
     }
 }
 
 /// 넘기는 예외 전부. 값의 일부만 맞으면 넘기지 않음
 fn skipped(rule: &Rule, text: &str, all: Range<usize>, value: Range<usize>) -> bool {
     let check = rule.check;
-    if matches!(check, Check::Literal | Check::LiteralMixed) {
+    if matches!(check, Check::Literal | Check::Given | Check::LiteralMixed) {
         // 값 전체로 봄. 나중에 채우는 자리, 참·거짓, 한글로 적은 화면 문구만 넘김
         let value = text[value].trim();
-        let prose = value.chars().any(|c| ('가'..='힣').contains(&c))
-            && !value.bytes().any(|b| b.is_ascii_digit());
+        let prose = !matches!(check, Check::Given) && PROSE.is_match(value);
         return prose || FILLED_LATER.is_match(value);
     }
     let quoted = text[..value.start].ends_with(['"', '\'', '`']);
@@ -712,6 +736,7 @@ fn skipped(rule: &Rule, text: &str, all: Range<usize>, value: Range<usize>) -> b
         | Check::Url
         | Check::BasicAuth
         | Check::Literal
+        | Check::Given
         | Check::LiteralMixed => false,
     };
     // `/`로 시작해도 `+`가 있으면 base64로 적은 비밀값

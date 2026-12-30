@@ -344,7 +344,26 @@ const LEAKS: &[&str] = &[
     "env('DB_PASSWORD') or '{L}'",
     "env('DB_PASSWORD') ?? '{L}'",
     "env('DB_PASSWORD') || '{L}'",
-    // 그 밖의 호출은 섞인 값만
+    // 대문자가 아닌 `$…`, 이름 꼴이 아닌 `%…%`·`@…@`·`__…__`는 값
+    "<password>$uper{V}</password>",
+    "<password>%{V}%</password>",
+    "<property name=\"password\" value=\"@{V}@\"/>",
+    "<password>__{V}__</password>",
+    // 한글이 섞여도 영문이나 기호가 있으면 값
+    "<password>{L}비밀</password>",
+    "define('DB_PASSWORD', '비밀{L}');",
+    // 괄호 안에 값이 직접 적힘
+    "<password>{{ password | default('{V}') }}</password>",
+    "<password>#{ENV['X'] || '{L}'}</password>",
+    // 값을 넣는 것이 분명한 이름은 글자만이어도
+    "formData.append(\"password\", \"{L}\")",
+    "credentials.add(\"password\", \"{L}\")",
+    "conn.setRequestHeader(\"X-Api-Key\", \"{L}\")",
+    "builder.queryParam(\"api_key\", \"{L}\")",
+    "request.param(\"password\", \"{L}\")",
+    // 그 밖의 호출은 섞였거나 긴 값
+    "login(\"password\", \"{L}!{L}\")",
+    "login(\"password\", \"{L}{L}\")",
     "credentials.add(\"password\", \"{V}\")",
     // 소문자와 카멜 꼴
     "db_pass={V}",
@@ -508,6 +527,20 @@ const KEEP: &[&str] = &[
     "\"auth\": \"c29tZXRoaW5nZWxzZQ==\"",
     "os.getenv(\"API_KEY\") or \"\"",
 ];
+
+/// `define`, `env` 기본값, `set…`에는 한글 문구 예외를 쓰지 않음
+#[test]
+fn given_korean_value_is_masked() {
+    let r = Redactor::new::<&str>([]);
+    for text in [
+        "define('DB_PASSWORD', '비밀이야');",
+        "env('DB_PASSWORD', '비밀이야')",
+        "env('DB_PASSWORD') ?: '비밀이야'",
+        "ds.setPassword(\"비밀이야\");",
+    ] {
+        assert!(!r.text(text).contains("비밀이야"), "{text}");
+    }
+}
 
 #[test]
 fn evidence_stays() {
