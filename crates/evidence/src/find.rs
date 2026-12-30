@@ -46,10 +46,16 @@ const SECRET_WORDS: [&str; 6] = [
 
 /// 위 낱말이 든 이름이라도 남기는 소스와 문서의 확장자. 내용은 가림을 거침.
 /// 셸 스크립트와 자료 파일은 값을 적어 두기 쉬워 넣지 않음
-const SOURCE: [&str; 25] = [
+const SOURCE: [&str; 24] = [
     "c", "cc", "cjs", "cpp", "cs", "go", "h", "java", "js", "jsx", "kt", "md", "mjs", "php", "py",
-    "rb", "rs", "swift", "ts", "tsx", "vue", "scala", "dart", "html", "sql",
+    "rb", "rs", "swift", "ts", "tsx", "vue", "scala", "dart", "html",
 ];
+
+/// `SOURCE` 가운데 코드가 아닌 문서. `env` 폴더에서는 남기지 않음
+const DOCUMENTS: [&str; 2] = ["md", "html"];
+
+/// 백업이나 편집 중 파일에 붙는 끝말. 원래 이름으로 견줌
+const BACKUPS: [&str; 7] = ["~", ".bak", ".orig", ".old", ".save", ".swp", ".swo"];
 
 /// 비밀값이 든 파일의 정해진 이름
 const SECRET_FILES: [&str; 14] = [
@@ -121,22 +127,43 @@ fn has_secret_word(name: &str) -> bool {
         || pair("private", "key")
 }
 
+/// 백업 끝말을 뗀 이름. `.wp-config.php.swp`는 `wp-config.php`로도 볼 수 있게 앞의 점도 뗌
+fn original_name(part: &str) -> &str {
+    let mut name = part;
+    while let Some(rest) = BACKUPS
+        .iter()
+        .find_map(|end| name.strip_suffix(end))
+        .filter(|rest| !rest.is_empty())
+    {
+        name = rest;
+    }
+    match part.ends_with(".swp") || part.ends_with(".swo") {
+        true => name.strip_prefix('.').unwrap_or(name),
+        false => name,
+    }
+}
+
 /// 비밀값을 두는 파일이나 폴더. 대소문자를 가리지 않음
 pub fn is_secret_path(path: &str) -> bool {
-    let path = path.to_ascii_lowercase();
-    let file = path.rsplit('/').next().unwrap_or_default();
-    let source = file
-        .rsplit_once('.')
-        .is_some_and(|(_, extension)| SOURCE.contains(&extension));
-    let whole = format!("/{path}");
+    let lower = path.to_ascii_lowercase();
+    // 소스인지는 적힌 이름으로 봄. 백업은 소스로 치지 않음
+    let extension = lower
+        .rsplit('/')
+        .next()
+        .and_then(|file| file.rsplit_once('.'))
+        .map_or("", |(_, extension)| extension);
+    let source = SOURCE.contains(&extension);
+    let code = source && !DOCUMENTS.contains(&extension);
+    let parts: Vec<&str> = lower.split('/').map(original_name).collect();
+    let file = parts.last().copied().unwrap_or_default();
+    let whole = format!("/{}", parts.join("/"));
     ["/.config/gh/hosts.yml", "/.m2/settings.xml"]
         .iter()
         .any(|end| whole.ends_with(end))
-        // `env`라는 폴더에는 소스가 흔해 파일 이름일 때만 뺌
         || file == "env"
-        || file.starts_with("env.") && !source
-        || path.split('/').any(|part| {
-            let part = part.trim_end_matches('~');
+        // `env` 폴더에는 소스가 흔해 코드만 남김
+        || !code && parts.iter().any(|p| *p == "env" || p.starts_with("env."))
+        || parts.iter().any(|&part| {
             let mut pieces = part.split('.');
             let stem = pieces.next().unwrap_or_default();
             let starts = [
@@ -489,6 +516,36 @@ mod tests {
             "service-account.json",
             "gcp/service-account-prod.yaml",
             "wp-config.php",
+            ".env.swp",
+            "app/.env.local.swp",
+            "env~",
+            "config/env~",
+            ".m2/settings.xml~",
+            "home/.m2/settings.xml.bak",
+            "wp-config.php~",
+            "wp-config.php.bak",
+            "wp-config.php.orig",
+            "wp-config.php.old",
+            "wp-config.php.save",
+            ".wp-config.php.swp",
+            "wp-config.php.bak~",
+            "WP-CONFIG.PHP.BAK",
+            ".ENV",
+            ".ENV.BAK",
+            ".config/gh/hosts.yml.old",
+            "auth.json.save",
+            "secrets.rs.bak",
+            "env/prod.yaml",
+            "env.d/db.conf",
+            "env/production",
+            "env.d/base.yml",
+            "env/README.txt",
+            "env/notes.md",
+            "env/page.html",
+            "src/env",
+            "db/reset_password.sql",
+            "db/reset_password.SQL",
+            "secrets/dump.sql",
             "site/WP-Config.php",
             ".m2/settings.xml",
             "home/.m2/settings.xml",
@@ -526,13 +583,13 @@ mod tests {
             "tokenizer.json",
             "src/keyboard.ts",
             "src/env/server.ts",
-            "env/README.txt",
-            "env.d/base.yml",
+            "src/env.ts",
+            "db/schema.sql",
+            "app/Main.kt.bak",
             "maven/settings.xml",
             "app/Secrets.scala",
             "lib/credentials.dart",
             "web/password.html",
-            "db/password_reset.sql",
             "src/key.rs",
             "environment.md",
             "src/monkey.rs",
