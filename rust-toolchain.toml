@@ -1,0 +1,5 @@
+# 로컬과 CI가 같은 컴파일러와 clippy 규칙을 쓰게 고정함. 올릴 때는 PR로 올림
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

@@ -1,0 +1,23 @@
+name: 버그
+description: 설명과 다르게 동작함
+labels: [bug]
+body:
+  - type: textarea
+    id: repro
+    attributes:
+      label: 다시 내는 법
+      description: 비밀값, 고객 정보, 대화 원문은 넣지 않음
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 기대한 것과 실제
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 커밋과 OS
+    validations:
+      required: true

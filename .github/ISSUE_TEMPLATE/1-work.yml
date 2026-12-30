@@ -1,0 +1,20 @@
+name: 작업
+description: 새 기능이나 개선
+body:
+  - type: textarea
+    id: why
+    attributes:
+      label: 왜
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: 끝났다는 기준
+      description: 확인할 수 있는 조건으로 적음
+    validations:
+      required: true
+  - type: textarea
+    id: wait
+    attributes:
+      label: 먼저 병합돼야 하는 것
