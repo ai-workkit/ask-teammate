@@ -740,30 +740,55 @@ fn one_unsearchable_enclosing_function_is_enough_to_stay_unfinished() {
     }
 }
 
-/// 감싼 줄을 살피는 일이 입력 크기의 제곱이 되지 않고, 너무 깊으면 다 못 한 것으로 봄
+/// 8배 큰 입력이 작은 입력의 16배 안에 끝나는지 봄. 비례하면 8배, 제곱이면 64배.
+/// 바쁜 컴퓨터에서 흔들리지 않게 번갈아 재 가장 짧은 값으로 판단함
+fn stays_in_proportion(
+    what: &str,
+    mut small: impl FnMut() -> std::time::Duration,
+    mut large: impl FnMut() -> std::time::Duration,
+) {
+    let (mut fast, mut slow) = (std::time::Duration::MAX, std::time::Duration::MAX);
+    let started = std::time::Instant::now();
+    for round in 1..=10 {
+        fast = fast.min(small());
+        slow = slow.min(large());
+        if round >= 3 && slow < fast * 16 {
+            println!("{what}: {fast:?}에서 {slow:?}");
+            return;
+        }
+        if round >= 3 && started.elapsed() > std::time::Duration::from_secs(30) {
+            break;
+        }
+    }
+    panic!("{what}: 크기를 8배로 했을 때 {fast:?}에서 {slow:?}로 늘어남");
+}
+
+/// 감싼 줄을 살피는 일이 감싼 줄의 길이의 제곱이 되지 않고, 너무 깊으면 다 못 한 것으로 봄.
+/// 살피는 겹 수는 상한이 있어 줄의 길이를 8배로 늘림
 #[test]
 fn the_worst_shape_around_a_cited_line_ends_soon() {
-    let head = format!("impl<{}", "a,".repeat(2000));
-    let mut source = String::new();
-    for depth in 0..900 {
-        source.push_str(&format!("{}{head}\n", " ".repeat(depth)));
-    }
-    source.push_str(&format!("{}retry(LIMIT);\n", " ".repeat(900)));
-    let f = Fixture::new();
-    f.write("a.rs", &source);
-    let r = CodeRef {
-        commit: f.commit("처음"),
-        path: "a.rs".into(),
-        lines: [901, 901],
-        text: None,
+    let sized = |names: usize| {
+        let head = format!("impl<{}", "a,".repeat(names));
+        let mut source = String::new();
+        for depth in 0..900 {
+            source.push_str(&format!("{}{head}\n", " ".repeat(depth)));
+        }
+        source.push_str(&format!("{}retry(LIMIT);\n", " ".repeat(900)));
+        let f = Fixture::new();
+        f.write("a.rs", &source);
+        let r = cite(&f.commit("처음"), "a.rs", 901);
+        (f, r)
     };
-    let started = std::time::Instant::now();
-    let (check, search) = judge(&f.path(), &r, CLAIM);
-    let took = started.elapsed();
-    println!("감싼 900겹: {took:?}");
-    assert_eq!(check.state, EvidenceState::Same);
-    assert!(!search.complete);
-    assert!(took.as_secs() < 5, "{took:?}");
+    let time = |(f, r): &(Fixture, CodeRef)| {
+        let started = std::time::Instant::now();
+        let (check, search) = judge(&f.path(), r, CLAIM);
+        let took = started.elapsed();
+        assert_eq!(check.state, EvidenceState::Same);
+        assert!(!search.complete);
+        took
+    };
+    let (small, large) = (sized(250), sized(2000));
+    stays_in_proportion("감싼 900겹", || time(&small), || time(&large));
 }
 
 /// 코드에서는 조사나 다른 낱말이 붙은 꼴도 관련 변경
@@ -836,39 +861,32 @@ fn a_very_long_korean_word_and_many_names_end_soon() {
         took
     };
     let (small, large) = (sized(1), sized(8));
-    let (mut fast, mut slow) = (std::time::Duration::MAX, std::time::Duration::MAX);
-    let started = std::time::Instant::now();
-    for round in 1..=10 {
-        fast = fast.min(time(&small));
-        slow = slow.min(time(&large));
-        if round >= 3 && slow < fast * 16 {
-            println!("긴 낱말과 이름: {fast:?}에서 {slow:?}");
-            return;
-        }
-        if round >= 3 && started.elapsed() > std::time::Duration::from_secs(30) {
-            break;
-        }
-    }
-    panic!("크기를 8배로 했을 때 {fast:?}에서 {slow:?}로 늘어남");
+    stays_in_proportion("긴 낱말과 이름", || time(&small), || time(&large));
 }
 
 /// 같은 이름이 아주 많은 긴 줄도 줄 길이에 비례해 끝남
 #[test]
 fn a_very_long_line_of_one_name_repeated_ends_soon() {
     for unit in ["name,", "x name; "] {
-        let line = unit.repeat(20_000);
-        let started = std::time::Instant::now();
-        let (got, search) = changed_elsewhere(
-            &[("a.py", "send_payload(name)\n"), ("b.py", "\n")],
-            ("a.py", 1),
-            "b.py",
-            &format!("{line}\n"),
+        let time = |repeats: usize| {
+            let line = unit.repeat(repeats);
+            let started = std::time::Instant::now();
+            let (got, search) = changed_elsewhere(
+                &[("a.py", "send_payload(name)\n"), ("b.py", "\n")],
+                ("a.py", 1),
+                "b.py",
+                &format!("{line}\n"),
+            );
+            let took = started.elapsed();
+            assert_eq!(search.related.len(), 1, "{unit}");
+            assert_eq!(got, Status::RecordOnly, "{unit}");
+            took
+        };
+        stays_in_proportion(
+            &format!("같은 이름이 많은 긴 줄 {unit:?}"),
+            || time(2_500),
+            || time(20_000),
         );
-        let took = started.elapsed();
-        println!("같은 이름이 많은 긴 줄 {unit:?}: {took:?}");
-        assert_eq!(search.related.len(), 1, "{unit}");
-        assert_eq!(got, Status::RecordOnly, "{unit}");
-        assert!(took.as_secs() < 4, "{unit} {took:?}");
     }
 }
 

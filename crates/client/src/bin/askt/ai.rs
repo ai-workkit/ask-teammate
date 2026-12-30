@@ -218,11 +218,16 @@ impl Claude {
         });
 
         let reply = read_stream(&rx, deadline);
+        // 거두는 것부터 폴더를 지우는 것까지 쥐어 그 사이에 온 신호가 거둔 번호를 다시 죽이거나
+        // 폴더를 남긴 채 끝내지 않게 함
+        let mut current = running();
         // 거두기 전에 끝내야 묶음의 번호가 다른 것에 쓰이지 않음
         kill_group(child.id());
         let _ = child.kill();
         let _ = child.wait();
-        *running() = None;
+        drop(dir);
+        *current = None;
+        drop(current);
         reply.map_err(|mut failure| {
             let error = error_rx
                 .recv_timeout(Duration::from_millis(500))

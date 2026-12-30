@@ -686,7 +686,13 @@ fn a_signal_ends_the_ai_and_removes_its_folder() {
     for (name, number) in [("TERM", 15), ("INT", 2), ("HUP", 1)] {
         let f = Fixture::new();
         let ai = f.ai_script(HANGS);
-        let mut askt = Command::new(env!("CARGO_BIN_EXE_askt"))
+        // 시험을 뒤에서 돌리면(`&`) INT를 무시한 채 시작하고 askt는 그것을 지키므로 되돌리고 띄움
+        let mut askt = Command::new("perl")
+            .args([
+                "-e",
+                "$SIG{$_} = 'DEFAULT' for qw(INT TERM HUP QUIT); exec @ARGV or die",
+            ])
+            .arg(env!("CARGO_BIN_EXE_askt"))
             .current_dir(f.dir.path())
             .args(["ask", "--local", "--repo", "repo", "--claude"])
             .arg(&ai)
@@ -704,6 +710,43 @@ fn a_signal_ends_the_ai_and_removes_its_folder() {
         assert_eq!(status.signal(), Some(number), "{name} {status:?}");
         assert_nothing_left(&f);
     }
+}
+
+/// AI를 거둔 뒤에 온 신호도 빈 폴더를 남기지 않음. 묶음을 벗어난 자손이 오류 출력을 쥐고
+/// 있으면 AI가 끝난 뒤에도 잠깐 기다리는데, 그때 신호를 보냄
+#[test]
+fn a_signal_after_the_ai_ended_leaves_no_folder() {
+    use std::os::unix::process::ExitStatusExt;
+    let f = Fixture::new();
+    let ai = f.ai_script(
+        "perl -MPOSIX -e 'setsid(); open F, \">\", $ARGV[0]; close F; sleep 2' \"$log/away\" >/dev/null &\n\
+         while [ ! -e \"$log/away\" ]; do sleep 0.02; done\n\
+         echo $$ > \"$log/ai.tmp\"; mv \"$log/ai.tmp\" \"$log/ai\"",
+    );
+    let mut askt = Command::new(env!("CARGO_BIN_EXE_askt"))
+        .current_dir(f.dir.path())
+        .args(["ask", "--local", "--repo", "repo", "--claude"])
+        .arg(&ai)
+        .arg(QUESTION)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(eventually(|| !f.read("ai").is_empty()));
+    let ended = f.read("ai");
+    assert!(eventually(|| !alive(ended.trim())), "AI가 안 끝남");
+    let sent = Command::new("kill")
+        .args(["-s", "TERM", &askt.id().to_string()])
+        .stderr(Stdio::null())
+        .status();
+    let status = askt.wait().unwrap();
+    // 컴퓨터가 몹시 느리면 신호보다 askt가 먼저 끝날 수 있음
+    assert!(
+        status.signal() == Some(15) && sent.unwrap().success() || status.code().is_some(),
+        "{status:?}"
+    );
+    let cwd = PathBuf::from(f.read("cwd-1").trim_end());
+    assert!(cwd.is_absolute() && !cwd.exists(), "{status:?} {cwd:?}");
 }
 
 /// `nohup`처럼 무시하도록 된 채 시작한 신호는 그대로 무시함
@@ -1629,6 +1672,82 @@ fn blanks_in_a_sentence_cannot_push_a_look_alike_onto_its_own_line() {
         out.contains("\n  MAX_RETRY 값은 3이에요. * 근거 그대로\n    ◆ [1]\n"),
         "{out:?}{err}"
     );
+}
+
+/// 이름과 수가 서로 다른 줄에 있으면 두 줄을 모두 보임
+#[test]
+fn a_name_and_a_number_on_different_lines_are_both_shown() {
+    let body = "server:\n  MAX_WAIT: below\n  a: x\n  host: x\n  c: x\n  port: x\n  e: x\n  value: 45\n  mode: x\n  g: x\n";
+    let (lines, out) = shown_lines(
+        "conf.yml",
+        body,
+        &["MAX_WAIT", "host", "port", "mode"],
+        &["MAX_WAIT 값은 45예요."],
+    );
+    assert!(lines.iter().any(|l| l.contains("MAX_WAIT")), "{out}");
+    assert!(lines.iter().any(|l| l.contains("value: 45")), "{out}");
+    assert!(lines.len() < 10, "{out}");
+}
+
+/// 모양이 틀린 문장은 상한과 따로 세고, `2FA`는 수가 아니라 이름
+#[test]
+fn a_malformed_sentence_and_a_name_that_starts_with_a_digit_are_counted_apart() {
+    let f = Fixture::new();
+    let long = "값 ".repeat(300);
+    let ai = f.answering(result(json!({"claims": [
+        {"text": RIGHT.0, "evidence": [1]},
+        {"text": "", "evidence": [1]},
+        {"text": "\u{2800}\u{3000}", "evidence": [1]},
+        {"text": 5, "evidence": [1]},
+        "글",
+        {"text": "MAX_RETRY", "evidence": "1"},
+        {"text": long, "evidence": [1]},
+        {"text": "2FA 방식이에요.", "evidence": [1]},
+        {"text": "MAX_RETRY 값은 30s예요.", "evidence": [1]},
+    ]})));
+    let (_, out, err) = f.run(&ai, &["--fetched", QUESTION]);
+    assert!(
+        out.contains("뺀 문장 8개(근거에 없는 숫자 1, 근거에 없는 이름 1, 빈 문장이나 모양이 틀림 5, 길이나 문장 수의 상한 1)"),
+        "{out}{err}"
+    );
+}
+
+/// `--full`은 긴 줄도 자르지 않되 제어 문자는 글자로 바꿈
+#[test]
+fn the_full_view_does_not_cut_a_long_line() {
+    let f = Fixture::new();
+    let line = format!(
+        "export const MAX_RETRY = 3; // {}\u{1b}[2J끝말",
+        "a".repeat(300)
+    );
+    f.commit("src/retry.ts", &format!("{line}\n"), "긴 줄");
+    let ai = f.answering(claims(&[RIGHT]));
+    let (_, short, _) = f.run(&ai, &["--fetched", QUESTION]);
+    assert!(short.contains("aaa…") && !short.contains("끝말"), "{short}");
+    for n in 1..=2 {
+        let _ = fs::remove_file(f.log().join(format!("prompt-{n}")));
+    }
+    let (_, full, _) = f.run(&ai, &["--fetched", "--full", QUESTION]);
+    assert!(full.contains("aaa\\u{1b}[2J끝말"), "{full}");
+    assert!(!full.contains('\u{1b}'), "{full:?}");
+
+    // 커밋 근거의 긴 제목과 긴 본문 줄
+    let message = format!(
+        "zzneedle {}제목끝\n\n{}본문끝",
+        "b".repeat(300),
+        "c".repeat(300)
+    );
+    f.commit("src/a.ts", "export const A = 1;\n", &message);
+    for n in 1..=2 {
+        let _ = fs::remove_file(f.log().join(format!("prompt-{n}")));
+    }
+    let ai = f.ai(&[
+        &[init(), result(json!({ "terms": ["zzneedle"] }))],
+        &[init(), claims(&[("zzneedle 이야기", &[1])])],
+    ]);
+    let (_, full, _) = f.run(&ai, &["--fetched", "--full", "값?"]);
+    assert!(full.contains("bbb제목끝\""), "{full}");
+    assert!(full.contains("ccc본문끝"), "{full}");
 }
 
 #[test]
