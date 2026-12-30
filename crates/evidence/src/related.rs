@@ -110,14 +110,14 @@ fn is_foreign(c: char) -> bool {
 /// 글에서 코드 이름과 경로처럼 보이는 것. 영어와 한글 낱말도 걸리며, 넓게 걸리는 쪽을 택함
 pub fn names_in(text: &str) -> Vec<String> {
     let mut out = BTreeSet::new();
+    // `v$VERSION`, `$A$B`처럼 낱말 가운데의 `$`에서도 나눠 봄. 앞의 `$`를 뗀 이름도 여기서 나옴
     let mut add = |s: &str| {
-        // 셸과 PHP의 `$name`은 `name`으로 정의함
-        let bare = s.trim_start_matches('$');
-        if COMMON.contains(&bare.to_ascii_lowercase().as_str()) {
-            return;
-        }
-        for name in [s, bare] {
-            if name.len() >= 3 && name.chars().any(|c| c.is_ascii_alphabetic()) {
+        for name in std::iter::once(s).chain(s.split('$')) {
+            let bare = name.trim_start_matches('$').to_ascii_lowercase();
+            if name.len() >= 3
+                && name.chars().any(|c| c.is_ascii_alphabetic())
+                && !COMMON.contains(&bare.as_str())
+            {
                 out.insert(name.to_owned());
             }
         }
@@ -183,12 +183,13 @@ fn mentioned<'a>(
                 }
                 meter.add(end - start)?;
                 let part = &token[start..end];
-                let bare = part.trim_start_matches('$');
                 if names.contains(part) {
                     hit(part);
                 }
-                if bare != part && names.contains(bare) {
-                    hit(bare);
+                for piece in part.split('$') {
+                    if piece != part && names.contains(piece) {
+                        hit(piece);
+                    }
                 }
             }
         }

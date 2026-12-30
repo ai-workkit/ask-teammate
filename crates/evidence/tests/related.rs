@@ -524,3 +524,43 @@ fn a_name_of_four_kilobytes_or_more_cannot_confirm() {
     let (_, search) = judge(&f.path(), &r, &"n".repeat(4095));
     assert!(search.complete);
 }
+
+/// `line`의 `$` 뒤 이름을 다른 파일에서 3에서 9로 바꿈
+fn changes_the_variable(line: &str, name: &str) {
+    let (got, search) = changed_elsewhere(
+        &[("use", line), ("def", &format!("{name}=3\n"))],
+        ("use", 1),
+        "def",
+        &format!("{name}=9\n"),
+    );
+    assert_eq!(search.related.len(), 1, "{line}");
+    assert_eq!(got, Status::RecordOnly, "{line}");
+}
+
+#[test]
+fn a_variable_after_a_letter_is_searched() {
+    changes_the_variable("docker push \"app:v$VERSION\"\n", "VERSION");
+}
+
+#[test]
+fn two_variables_in_a_row_are_searched() {
+    changes_the_variable("retry \"$PREFIX$RETRY\"\n", "RETRY");
+}
+
+#[test]
+fn a_variable_after_another_and_an_underscore_is_searched() {
+    changes_the_variable("retry \"$HOSTNAME_$RETRY\"\n", "RETRY");
+}
+
+/// 근거가 정의이고 바뀐 쪽이 `v$VERSION`처럼 쓰는 줄
+#[test]
+fn a_use_with_a_dollar_sign_in_the_middle_is_found() {
+    let (got, search) = changed_elsewhere(
+        &[("def", "VERSION=3\n"), ("use", "echo start\n")],
+        ("def", 1),
+        "use",
+        "docker push \"app:v$VERSION\"\n",
+    );
+    assert_eq!(search.related.len(), 1);
+    assert_eq!(got, Status::RecordOnly);
+}

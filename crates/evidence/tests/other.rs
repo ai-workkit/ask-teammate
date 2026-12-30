@@ -365,3 +365,28 @@ fn reverts_are_read_children_first_even_with_skewed_clocks() {
     );
     assert_eq!(commit_state(&f, &c).0, EvidenceState::Same);
 }
+
+/// `git revert -m 2`는 둘째 부모 쪽을 남김. 첫째 부모 쪽의 커밋이 빠짐
+#[test]
+fn reverting_a_merge_keeps_the_side_the_message_names() {
+    let f = Fixture::new();
+    f.write("a", "1\n");
+    f.commit("처음");
+    f.git(&["switch", "-q", "-c", "feat"]);
+    f.write("b", "x\n");
+    let on_branch = f.commit("가지");
+    f.git(&["switch", "-q", "main"]);
+    f.write("c", "y\n");
+    let on_main = f.commit("본 가지");
+    f.git(&["switch", "-q", "feat"]);
+    f.git(&["merge", "-q", "--no-ff", "-m", "본 가지를 합침", "main"]);
+    f.git(&["switch", "-q", "main"]);
+    f.git(&["merge", "-q", "--ff-only", "feat"]);
+    f.git(&["revert", "--no-edit", "-m", "2", "HEAD"]);
+    let revert = f.head();
+    assert_eq!(
+        commit_state(&f, &on_branch),
+        (EvidenceState::Changed, vec![revert], None)
+    );
+    assert_eq!(commit_state(&f, &on_main).0, EvidenceState::Same);
+}
