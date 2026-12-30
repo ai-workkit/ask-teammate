@@ -32,6 +32,16 @@ pub struct Record {
     pub cut_tail: bool,
     /// 다른 AI가 시작한 세션. 부르는 쪽이 통째로 건너뛸 수 있음
     pub agent_session: bool,
+    /// 앞 이력이 다른 파일에 있음(Codex의 복사와 되감기)
+    pub history_base: Option<HistoryBase>,
+}
+
+/// 이 파일 앞에 이어지는 이력의 자리
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryBase {
+    pub session_id: String,
+    pub end_ordinal_exclusive: Option<u64>,
+    pub end_byte_offset: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +60,8 @@ pub enum What {
     Suggested(String),
     /// 누가 썼는지 알 수 없는 글. 사람의 말로 다루지 않음
     Unattributed(String),
+    /// 사람이 붙여 넣어 건넨 자료. 그 사람의 말이나 결정이 아님
+    Pasted(String),
     /// AI가 쓴 글
     Ai(String),
     /// 대화를 압축하며 AI가 만든 요약
@@ -80,6 +92,7 @@ impl Event {
             What::Person(s)
             | What::Suggested(s)
             | What::Unattributed(s)
+            | What::Pasted(s)
             | What::Ai(s)
             | What::Summary(s)
             | What::Read(s)
@@ -194,6 +207,18 @@ pub(crate) fn may_carry(v: &Value) -> bool {
     ]
     .iter()
     .any(|k| v.get(k).is_some_and(|x| !x.is_null()))
+}
+
+/// 처음 보는 최상위 줄은 한두 단계 안쪽의 이름까지 봄
+pub(crate) fn may_carry_within(v: &Value, depth: u8) -> bool {
+    may_carry(v)
+        || depth > 0
+            && match v {
+                Value::Object(map) => map.values().any(|x| may_carry_within(x, depth - 1)),
+                // 목록은 단계로 세지 않음
+                Value::Array(all) => all.iter().any(|x| may_carry_within(x, depth)),
+                _ => false,
+            }
 }
 
 /// 처음 보는 종류를 셈. 이름 가짓수에 상한을 둠

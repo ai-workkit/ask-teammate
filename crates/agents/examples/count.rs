@@ -25,7 +25,7 @@ fn main() -> ExitCode {
 }
 
 fn print(record: &Record) {
-    let mut counts = [0u64; 8];
+    let mut counts = [0u64; 9];
     let mut unknown_exit = 0;
     let mut not_run = 0;
     for event in &record.events {
@@ -42,6 +42,7 @@ fn print(record: &Record) {
                 not_run += u64::from(*outcome == Outcome::NotRun);
                 7
             }
+            What::Pasted(_) => 8,
         };
         counts[kind] += 1;
     }
@@ -55,6 +56,7 @@ fn print(record: &Record) {
         "읽은 경로",
         "고친 경로",
         "명령",
+        "붙여 넣은 글",
     ];
     for (name, n) in names.iter().zip(counts) {
         println!("{name}: {n}");

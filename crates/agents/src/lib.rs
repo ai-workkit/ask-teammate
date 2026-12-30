@@ -6,4 +6,4 @@
 pub mod claude;
 mod record;
 
-pub use record::{Error, Event, Limits, Outcome, Record, Tool, What};
+pub use record::{Error, Event, HistoryBase, Limits, Outcome, Record, Tool, What};
