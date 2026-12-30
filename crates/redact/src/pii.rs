@@ -57,8 +57,8 @@ static RESIDENT: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
-/// 날짜나 IP 뒤에 이어진 날짜. 번호의 숫자로 세지 않음
-static DATE: LazyLock<Regex> = LazyLock::new(|| re(r"(?:19|20)\d\d-\d\d-\d\d"));
+/// 날짜나 IP 뒤에 이어진 날짜. 번호의 숫자로 세지 않음. 예외라서 ASCII 숫자로 적은 것만(D-010)
+static DATE: LazyLock<Regex> = LazyLock::new(|| re(r"(?:19|20)[0-9]{2}-[0-9]{2}-[0-9]{2}"));
 
 pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
     for found in EMAIL.captures_iter(text) {
@@ -88,9 +88,7 @@ pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
         // 날짜나 IP 뒤에 가장 짧은 번호(7자리)만큼의 숫자가 남으면 그 부분을 가림
         let (from, number) = match data {
             Some(data) => {
-                let rest = &found.as_str()[data.end()..];
-                let digits = rest.bytes().filter(u8::is_ascii_digit).count();
-                let digits = digits - 8 * dates(text, start + data.end(), found.end());
+                let digits = digits_beside_dates(text, start + data.end(), found.end());
                 (start + data.end(), digits >= 7)
             }
             None => (
@@ -170,20 +168,26 @@ fn labelled(text: &str, at: usize) -> bool {
     .any(|word| head.contains(word))
 }
 
-/// 그 구간에서 따로 적힌 날짜의 수. 앞뒤에 숫자나 붙임표가 붙으면 번호의 일부로 봄
-fn dates(text: &str, from: usize, to: usize) -> usize {
-    static JOINED: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"^(?:[0-9]|{DASH})")));
-    static JOINED_BEFORE: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"(?:[0-9]|{DASH})$")));
-    DATE.find_iter(&text[from..to])
-        .filter(|date| {
-            let before = &text[..from + date.start()];
-            let mut head = before.len().saturating_sub(4);
-            while !before.is_char_boundary(head) {
-                head += 1;
-            }
-            !JOINED_BEFORE.is_match(&before[head..]) && !JOINED.is_match(&text[from + date.end()..])
-        })
-        .count()
+/// 그 구간에서 따로 적힌 날짜를 뺀 숫자의 수. 전각 같은 다른 숫자도 셈.
+/// 날짜 앞뒤에 숫자나 붙임표가 붙으면 번호의 일부로 봄
+fn digits_beside_dates(text: &str, from: usize, to: usize) -> usize {
+    static JOINED: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"^(?:\d|{DASH})")));
+    static JOINED_BEFORE: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"(?:\d|{DASH})$")));
+    // 이 덩어리의 숫자 아닌 글자는 구분자뿐
+    let count = |part: &str| part.chars().filter(|c| c.is_numeric()).count();
+    let (mut digits, mut counted) = (0, from);
+    for date in DATE.find_iter(&text[from..to]) {
+        let (start, end) = (from + date.start(), from + date.end());
+        let mut head = start.saturating_sub(4);
+        while !text.is_char_boundary(head) {
+            head += 1;
+        }
+        if !JOINED_BEFORE.is_match(&text[head..start]) && !JOINED.is_match(&text[end..]) {
+            digits += count(&text[counted..start]);
+            counted = end;
+        }
+    }
+    digits + count(&text[counted..to])
 }
 
 /// 국제 번호는 숫자가 9개 이상. 점으로만 끊은 것은 소수와 가리려고 점이 셋 이상

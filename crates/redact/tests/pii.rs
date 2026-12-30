@@ -571,3 +571,33 @@ fn digits_that_only_look_like_a_date_count() {
     .collect();
     assert_masked(&cases);
 }
+
+/// 전각 숫자
+fn wide(ascii: &str) -> String {
+    ascii
+        .chars()
+        .map(|c| match c.to_digit(10) {
+            Some(d) => char::from_u32('０' as u32 + d).unwrap_or(c),
+            None => c,
+        })
+        .collect()
+}
+
+#[test]
+fn wide_digits_after_an_added_date_count() {
+    let head = "+2026-12-30 ";
+    // 해의 앞 두 자리만 보통 숫자인 날짜
+    let date = format!("20{}", wide("26-12-31"));
+    let number = ["010", "1234", "5678"].join(" ");
+    let masked = |rest: String| (format!("{head}{rest}"), format!("{head}[가림:phone]"));
+    assert_masked(&[
+        masked(date.clone()),
+        masked(format!("{date} {number}")),
+        masked(format!("{date} 1234567")),
+        masked(wide(&number)),
+        masked(wide("1234567")),
+        masked(format!("82{}", wide("1234567"))),
+    ]);
+    let short = format!("{head}{}", wide("123456"));
+    assert_masked(&[(short.clone(), short)]);
+}
