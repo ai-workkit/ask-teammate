@@ -98,7 +98,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     let secret_names =
         "(?:secret|token|apikey|api[_-]key|access[_-]?key|private[_-]?key|credential|passphrase)";
     // 대화에서 쓰는 이름. `PASS`는 시험 결과라 소문자 `pass`만
-    let spoken = r"비밀\s?번호|비번|패스워드|암호|(?:API|액세스|시크릿|인증)\s?키|토큰|비밀\s?키|시크릿|(?:api|secret|access)[ _-]?(?:key|token)|secret[ _-]access[ _-]key(?:[ \t]*\[[^\]\r\n]*\])?|password|passwd|(?-u:\b)pw(?-u:\b)|(?-i:(?-u:\b)[Pp]ass(?-u:\b))|client[ _-]secret";
+    let spoken = r"비밀\s?번호|비번|패스워드|암호|(?:API|액세스|시크릿|인증)\s?키|토큰|비밀\s?키|시크릿|(?:api|secret|access)[ _-]?(?:key|token)|secret[ _-]access[ _-]key(?:[ \t\u{a0}\u{3000}\u{202f}\u{2009}\u{2007}]*\[[^\]\r\n]*\])?|password|passwd|(?-u:\b)pw(?-u:\b)|(?-i:(?-u:\b)[Pp]ass(?-u:\b))|client[ _-]secret";
     // 설정 파일과 호출. 값 자리가 정해진 곳이라 글자만인 값도 가림(`literal`).
     // 화면 문구나 다른 뜻으로도 흔한 자리는 글자와 숫자가 섞인 값만(`mixed`)
     // 요소의 본문. 다음 줄, CDATA도 봄
@@ -447,6 +447,14 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             Check::Value,
         ),
         // 도구마다 정해진 자리
+        // `aws configure`의 물음과 답
+        rule(
+            "secret",
+            format!(
+                r"(?i)aws{SP}+secret{SP}+access{SP}+key{SP}*\[[^\]\r\n]*\]:{SP}*(?P<v>[A-Za-z0-9/+]{{40}})"
+            ),
+            Check::None,
+        ),
         rule(
             "secret",
             format!(r"(?i)aws_?secret_?access_?key[\x22']?{SP}*[:=]{SP}*[\x22']?(?P<v>[A-Za-z0-9/+]{{40}})"),

@@ -827,3 +827,45 @@ fn blanks_after_a_label() {
     }
     assert!(leaked.is_empty(), "{leaked:#?}");
 }
+
+#[test]
+fn blanks_around_aws_names() {
+    let r = Redactor::new::<&str>([]);
+    let mut leaked = Vec::new();
+    for blank in ["\u{a0}", "\u{3000}", "\u{202f}", "\u{2009}", "\u{2007}"] {
+        for (before, after) in [
+            ("aws_secret_access_key", "= "),
+            ("aws_secret_access_key", "="),
+            ("AWS Secret Access Key [None]:", ""),
+            ("AWS Secret Access Key", "[None]: "),
+        ] {
+            let (value, parts) = fill("{W}");
+            let text = format!("{before}{blank}{after}{value}");
+            let masked = r.text(&text);
+            if parts.iter().any(|part| masked.contains(part)) {
+                leaked.push(format!("{before:?} {blank:?} {after:?}"));
+            }
+            assert_eq!(r.text(&masked), masked, "{before:?} {blank:?}");
+        }
+    }
+    assert!(leaked.is_empty(), "{leaked:#?}");
+}
+
+/// `aws configure`의 물음 뒤 40자는 글자만이거나 `/`로 시작해도 비밀 키
+#[test]
+fn aws_configure_answer_is_masked() {
+    let r = Redactor::new::<&str>([]);
+    let letters = "qwertyuiop".repeat(4);
+    let slashed = format!("/{}", &"abcdEFGH/".repeat(5)[..39]);
+    for value in [letters, slashed] {
+        for blank in [" ", "\u{a0}", "\u{3000}"] {
+            let text = format!("AWS Secret Access Key [None]:{blank}{value}");
+            assert!(!r.text(&text).contains(&value[1..]), "{blank:?}");
+        }
+    }
+    // `aws` 없이 적은 물음은 대화의 규칙으로 가림
+    for blank in ["\u{a0}", "\u{3000}", "\u{202f}"] {
+        let (text, parts) = fill(&format!("Secret Access Key{blank}[None]: {{V}}"));
+        assert!(!r.text(&text).contains(&parts[0]), "{blank:?}");
+    }
+}

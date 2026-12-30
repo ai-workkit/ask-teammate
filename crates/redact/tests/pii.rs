@@ -540,3 +540,34 @@ fn tabbed_international_numbers_are_masked() {
         ("x +1969-12-29 1".to_owned(), format!("x {phone}")),
     ]);
 }
+
+/// 날짜 뒤에 남은 숫자가 6자리까지는 남고 7자리부터 가림
+#[test]
+fn short_rest_after_an_added_date_stays() {
+    let six = "+2026-12-30 123456".to_owned();
+    assert_masked(&[
+        (six.clone(), six),
+        (
+            "+2026-12-30 1234567".to_owned(),
+            "+2026-12-30 [가림:phone]".to_owned(),
+        ),
+    ]);
+}
+
+/// 번호의 일부가 날짜로 읽혀도 숫자나 붙임표가 붙어 있으면 날짜로 빼지 않음
+#[test]
+fn digits_that_only_look_like_a_date_count() {
+    let date = ["1999", "-12-", "31"].concat();
+    let head = "+2026-12-30 ";
+    let cases: Vec<(String, String)> = [
+        format!("82-{date}"),
+        format!("82\u{2212}{date}"),
+        format!("{date}-82"),
+        format!("82{date}"),
+        format!("{date}82"),
+    ]
+    .iter()
+    .map(|rest| (format!("{head}{rest}"), format!("{head}[가림:phone]")))
+    .collect();
+    assert_masked(&cases);
+}

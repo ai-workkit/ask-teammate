@@ -89,8 +89,8 @@ pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
         let (from, number) = match data {
             Some(data) => {
                 let rest = &found.as_str()[data.end()..];
-                let digits = DATE.replace_all(rest, "");
-                let digits = digits.bytes().filter(u8::is_ascii_digit).count();
+                let digits = rest.bytes().filter(u8::is_ascii_digit).count();
+                let digits = digits - 8 * dates(text, start + data.end(), found.end());
                 (start + data.end(), digits >= 7)
             }
             None => (
@@ -168,6 +168,22 @@ fn labelled(text: &str, at: usize) -> bool {
     ]
     .iter()
     .any(|word| head.contains(word))
+}
+
+/// 그 구간에서 따로 적힌 날짜의 수. 앞뒤에 숫자나 붙임표가 붙으면 번호의 일부로 봄
+fn dates(text: &str, from: usize, to: usize) -> usize {
+    static JOINED: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"^(?:[0-9]|{DASH})")));
+    static JOINED_BEFORE: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"(?:[0-9]|{DASH})$")));
+    DATE.find_iter(&text[from..to])
+        .filter(|date| {
+            let before = &text[..from + date.start()];
+            let mut head = before.len().saturating_sub(4);
+            while !before.is_char_boundary(head) {
+                head += 1;
+            }
+            !JOINED_BEFORE.is_match(&before[head..]) && !JOINED.is_match(&text[from + date.end()..])
+        })
+        .count()
 }
 
 /// 국제 번호는 숫자가 9개 이상. 점으로만 끊은 것은 소수와 가리려고 점이 셋 이상
