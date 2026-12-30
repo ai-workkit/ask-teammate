@@ -224,7 +224,11 @@ pub(crate) fn may_carry_within(v: &Value, depth: u8) -> bool {
 
 /// 처음 보는 종류를 셈. 이름 가짓수에 상한을 둠
 pub(crate) fn count_unknown(unknown: &mut BTreeMap<String, usize>, at: &str, name: &str) {
-    let mut key = format!("{at}={}", kind_name(name));
+    count_key(unknown, format!("{at}={}", kind_name(name)));
+}
+
+/// 이미 가린 이름으로 셈
+pub(crate) fn count_key(unknown: &mut BTreeMap<String, usize>, mut key: String) {
     if unknown.len() >= 200 && !unknown.contains_key(&key) {
         key = "(그 밖의 종류)".to_owned();
     }

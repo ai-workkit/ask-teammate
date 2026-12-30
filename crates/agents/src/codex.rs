@@ -6,8 +6,8 @@
 //! 대화와 도구 결과는 `event_msg`의 `item_completed`에서 읽음. 같은 내용이 담긴
 //! `response_item`에는 프로그램이 넣은 글이 섞여 있어 읽지 않음
 
-use crate::record::{Cursor, count_unknown, each_line, kind_name, may_carry};
-use crate::{Error, Event, Limits, Outcome, Record, Tool, What};
+use crate::record::{Cursor, count_key, count_unknown, each_line, kind_name, may_carry};
+use crate::{Error, Event, HistoryBase, Limits, Outcome, Record, Tool, What};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -39,9 +39,9 @@ const IGNORED_RESPONSE_ITEMS: &[&str] = &[
 const COUNTED_ITEMS: &[&str] = &[
     // AI가 다른 AI에게 시킨 일. 사람의 말도 이 AI의 답도 아님
     "CollabAgentToolCall",
-    "Extension",
     "ImageView",
     "McpToolCall",
+    "Plan",
     "Reasoning",
     "WebSearch",
 ];
@@ -56,6 +56,7 @@ struct Session {
     by_person: bool,
     /// 다른 AI가 시작한 세션
     agent: bool,
+    history_base: Option<HistoryBase>,
     /// 지금 차례의 작업 폴더
     now: String,
     /// 시작 폴더를 벗어난 적이 있음
@@ -66,8 +67,12 @@ struct Session {
 fn started_by_agent(meta: &Value) -> bool {
     let thread = meta.get("thread_source").and_then(Value::as_str);
     meta.get("parent_thread_id").is_some_and(|p| !p.is_null())
-        || matches!(thread, Some("subagent" | "guardian_review"))
+        || matches!(
+            thread,
+            Some("subagent" | "guardian_review" | "memory_consolidation")
+        )
         || meta.pointer("/source/subagent").is_some()
+        || meta.pointer("/source/internal").is_some()
 }
 
 /// 사람이 시작한 세션인지. 하위 에이전트의 표시가 있거나 모르는 출처면 아님
@@ -138,6 +143,7 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
         skipped: reader.skipped,
         cut_tail,
         agent_session: session.agent,
+        history_base: session.history_base,
     })
 }
 
@@ -233,6 +239,17 @@ impl Reader {
                 owned(self.at.opt_str(git, "git.commit_hash")?),
             ),
         };
+        let history_base = match payload.get("history_base") {
+            None | Some(Value::Null) => None,
+            Some(base) => Some(HistoryBase {
+                session_id: self
+                    .at
+                    .str(base, "payload.history_base.thread_id")?
+                    .to_owned(),
+                end_ordinal_exclusive: base.get("end_ordinal_exclusive").and_then(Value::as_u64),
+                end_byte_offset: base.get("end_byte_offset").and_then(Value::as_u64),
+            }),
+        };
         let cwd = self.at.str(payload, "payload.cwd")?.to_owned();
         self.session = Some(Session {
             id: self.at.str(payload, "payload.id")?.to_owned(),
@@ -244,6 +261,7 @@ impl Reader {
             commit,
             by_person: started_by_person(payload),
             agent: started_by_agent(payload),
+            history_base,
         });
         Ok(())
     }
@@ -313,6 +331,13 @@ impl Reader {
                 Ok(())
             }
             "ContextCompaction" => Ok(()),
+            // 무슨 확장인지까지 셈
+            "Extension" => {
+                let inner = item.get("kind").and_then(Value::as_str);
+                let inner = inner.map_or(String::new(), |k| format!(":{}", kind_name(k)));
+                count_key(&mut self.unknown, format!("item.type=Extension{inner}"));
+                Ok(())
+            }
             known if COUNTED_ITEMS.contains(&known) => {
                 count_unknown(&mut self.unknown, "item.type", known);
                 Ok(())
@@ -354,8 +379,7 @@ impl Reader {
         let status = self.at.str(item, "item.status")?;
         let outcome = match (status, exit_code) {
             ("declined", _) => Outcome::NotRun,
-            // 실행하지 못하면 음수 코드가 적힘
-            ("failed", Some(..0)) => Outcome::NotRun,
+            // `failed`의 음수 코드는 돌다가 중단되거나 실패한 때에도 적힘
             ("completed" | "failed", Some(code @ 0..)) => Outcome::Exited(code),
             ("completed" | "failed" | "in_progress", _) => Outcome::Unknown,
             (other, _) => return Err(self.at.unknown("item.status", other)),

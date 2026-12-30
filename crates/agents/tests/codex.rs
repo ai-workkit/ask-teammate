@@ -346,7 +346,7 @@ fn a_command_that_did_not_run_has_no_exit_code() {
         whats(&record),
         [
             command("declined", Outcome::NotRun),
-            command("failed", Outcome::NotRun),
+            command("failed", Outcome::Unknown),
             command("failed", Outcome::Exited(1)),
             command("failed", Outcome::Unknown),
             command("in_progress", Outcome::Unknown),
@@ -592,4 +592,63 @@ fn what_is_taken_out_is_bounded() {
     };
     let got = codex::read(dir.path(), &path, limits);
     assert_eq!(got.unwrap_err(), Error::ResultTooLarge);
+}
+
+/// 앞 이력이 다른 파일에 있다는 표시를 내보냄
+#[test]
+fn the_history_base_is_reported() {
+    let mut m = meta();
+    m["payload"]["history_base"] =
+        json!({"thread_id": "c-0", "end_ordinal_exclusive": 10, "end_byte_offset": 999});
+    let base = read(&[m]).unwrap().history_base.unwrap();
+    assert_eq!(base.session_id, "c-0");
+    assert_eq!(base.end_ordinal_exclusive, Some(10));
+    assert_eq!(base.end_byte_offset, Some(999));
+    assert_eq!(read(&[meta()]).unwrap().history_base, None);
+}
+
+#[test]
+fn a_plan_and_extensions_are_counted_by_kind() {
+    let record = read(&[
+        meta(),
+        item(json!({"type": "Plan", "text": SECRET})),
+        item(json!({"type": "Extension", "kind": "web.search"})),
+        item(json!({"type": "Extension", "kind": "web.search"})),
+        item(json!({"type": "Extension", "kind": SECRET})),
+        item(json!({"type": "Extension"})),
+    ])
+    .unwrap();
+    let counted: Vec<(&str, usize)> = record
+        .unknown
+        .iter()
+        .map(|(k, n)| (k.as_str(), *n))
+        .collect();
+    assert_eq!(
+        counted,
+        [
+            ("item.type=Extension", 1),
+            ("item.type=Extension:(이름이 아닌 값)", 1),
+            ("item.type=Extension:web.search", 2),
+            ("item.type=Plan", 1),
+        ]
+    );
+    assert!(record.events.is_empty());
+}
+
+#[test]
+fn internal_sessions_are_agent_sessions() {
+    for fields in [
+        json!({"source": {"internal": "guardian"}, "thread_source": "user"}),
+        json!({"source": {"internal": "memory_consolidation"}}),
+        json!({"thread_source": "memory_consolidation"}),
+    ] {
+        let mut m = meta();
+        m["payload"]
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let record = read(&[m, user("글")]).unwrap();
+        assert!(record.agent_session, "{fields}");
+        assert_eq!(record.events[0].what, What::Unattributed("글".into()));
+    }
 }
