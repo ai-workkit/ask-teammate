@@ -250,6 +250,12 @@ impl Repo {
         }
     }
 
+    /// 이력이 잘린 저장소(`--depth` 복제)
+    pub(crate) fn is_shallow(&self) -> Result<bool, Error> {
+        let out = self.run(&["rev-parse", "--is-shallow-repository"])?;
+        Ok(out.trim_ascii() != b"false")
+    }
+
     /// 커밋의 일반 파일. 링크, 폴더, submodule은 `None`
     pub(crate) fn file(&self, commit: &str, path: &str) -> Result<Option<Blob>, Error> {
         let out = self.run(&["ls-tree", "-z", "--full-tree", commit, "--", path])?;
