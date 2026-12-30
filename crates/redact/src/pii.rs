@@ -36,6 +36,14 @@ static ABROAD: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
+/// diff로 더한 줄의 날짜와 네 칸짜리 IP. 국제 번호가 아님
+static DATE_OR_IP: LazyLock<Regex> = LazyLock::new(|| {
+    let octet = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)";
+    re(&format!(
+        r"^\+(?:20\d\d-\d\d-\d\d|{octet}(?:\.{octet}){{3}})(?: |$)"
+    ))
+});
+
 pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
     for found in EMAIL.captures_iter(text) {
         let (Some(all), Some(local), Some(domain)) =
@@ -50,7 +58,9 @@ pub(crate) fn find(text: &str, spans: &mut Vec<Span>) {
     // 국제 표기가 끝난 자리. 차례로 담겨 있음
     let mut abroad = Vec::new();
     for found in ABROAD.find_iter(text) {
-        if international(found.as_str()) && !glued_before(text, found.start()) {
+        let start = found.start();
+        let data = at_line_start(text, start) && DATE_OR_IP.is_match(found.as_str());
+        if !data && international(found.as_str()) && !glued_before(text, start) {
             abroad.push(found.end());
             spans.push((found.range(), Some("phone")));
         }
@@ -78,12 +88,16 @@ fn international(number: &str) -> bool {
     digits >= 9 && (!dotted || number.matches('.').count() >= 3)
 }
 
-/// 낱말이나 수에 붙어 있음
+fn at_line_start(text: &str, at: usize) -> bool {
+    at == 0 || text[..at].ends_with('\n')
+}
+
+/// 낱말이나 수에 붙어 있음. 줄 맨 앞의 `+`, `-`는 diff 표시라 붙은 것이 아님
 fn glued_before(text: &str, start: usize) -> bool {
-    text[..start]
-        .chars()
-        .next_back()
-        .is_some_and(|c| c.is_ascii_alphanumeric() || "_.-/+".contains(c))
+    text[..start].chars().next_back().is_some_and(|c| {
+        let diff = matches!(c, '+' | '-') && at_line_start(text, start - 1);
+        !diff && (c.is_ascii_alphanumeric() || "_.-/+".contains(c))
+    })
 }
 
 /// 맞는 자리를 차례로 봄. 받지 않은 자리는 통째로 넘기지 않고 바로 뒤에서 다시 찾음.
@@ -138,7 +152,19 @@ fn kept_address(local: &str, domain: &str) -> bool {
     let local = local.to_ascii_lowercase();
     let machine = matches!(
         local.as_str(),
-        "root" | "deploy" | "ubuntu" | "ec2-user" | "admin" | "git" | "app" | "getty"
+        "root"
+            | "deploy"
+            | "ubuntu"
+            | "centos"
+            | "ec2-user"
+            | "admin"
+            | "git"
+            | "app"
+            | "getty"
+            | "postgres"
+            | "postgresql"
+            | "jenkins"
+            | "kubernetes-admin"
     ) && INSIDE.is_match(domain);
     if kotlin || unit || machine {
         return true;

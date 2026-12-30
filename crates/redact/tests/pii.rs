@@ -124,6 +124,20 @@ const LEAKS: &[(&str, &str, &str)] = &[
         "[가림:phone]/[가림:phone]",
     ),
     ("+82 10 2345 6789abc", "2345", "[가림:phone]abc"),
+    // diff로 더하거나 뺀 줄
+    ("+010-2345-6789,홍길동", "2345", "+[가림:phone],홍길동"),
+    ("+01023456789,홍길동", "2345", "+[가림:phone],홍길동"),
+    ("-010-2345-6789", "2345", "-[가림:phone]"),
+    ("a\n-010-2345-6789\nb", "2345", "a\n-[가림:phone]\nb"),
+    ("a\n+02-345-6789", "6789", "a\n+[가림:phone]"),
+    ("-+82 10-2345-6789", "2345", "-[가림:phone]"),
+    ("a\n+82.10.2345.6789", "2345", "a\n[가림:phone]"),
+    (r"a\n+010-2345-6789\n", "2345", r"a\n+[가림:phone]\n"),
+    (
+        "+2026-12-30 010-2345-6789",
+        "2345",
+        "+2026-12-30 [가림:phone]",
+    ),
     // 비밀값 규칙과 겹치면 비밀값의 종류를 남김
     (
         "password: kim.minsu@corp.test",
@@ -143,6 +157,11 @@ const LEAKS: &[(&str, &str, &str)] = &[
 ];
 
 const KEEP: &[&str] = &[
+    "+2026-12-30 10:20:30",
+    "a\n+2026-12-30\n+192.168.100.200\n",
+    "+192.168.100.200 8080",
+    "postgres@db.corp.internal postgresql@db.corp.local centos@node1.local",
+    "jenkins@ci.corp.internal kubernetes-admin@cluster.local",
     "user@example.com, a@mail.example.org, b@shop.example",
     "noreply@corp.test no-reply@corp.test",
     "12345+someone@users.noreply.github.com",
