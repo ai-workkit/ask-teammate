@@ -4,7 +4,60 @@
 
 ## 지금 상태
 
-만드는 중이며 쓸 수 있는 기능은 아직 없음. `askt`, `asktd`, `askt-server`는 실행하면 오류로 끝남.
+만드는 중이며 쓸 수 있는 명령은 `askt verify` 하나임. `asktd`, `askt-server`는 실행하면 오류로 끝남.
+
+## askt verify
+
+근거 목록을 받아 지금 코드에서도 맞는지 판정함. 네트워크와 AI를 쓰지 않음. git 2.45 이상이 필요함.
+
+```bash
+cargo install --locked --path crates/client --bin askt
+git -C ../shop fetch
+askt verify --repo ../shop --fetched list.json
+```
+
+`list.json`
+
+```json
+{
+  "claims": [
+    {"text": "결제 재시도는 3번이에요.", "evidence": ["e1"]},
+    {"text": "시간 제한은 30초예요.", "evidence": ["e2"]}
+  ],
+  "evidence": [
+    {"id": "e1", "kind": "code", "commit": "cf78bcc74859", "path": "src/pay/retry.ts", "lines": [1, 1]},
+    {"id": "e2", "kind": "code", "commit": "cf78bcc74859", "path": "src/pay/timeout.ts", "lines": [1, 1]}
+  ]
+}
+```
+
+시험용으로 지어낸 저장소에서 돌린 출력
+
+```console
+견준 것: origin/main 74240d0fcbfb (방금 받았다고 함)
+
+[확인 못 함] 결제 재시도는 3번이에요.
+  e1 code src/pay/retry.ts:1  그대로
+  읽지 않은 관련 변경 1개
+    cbe38a1e42de  MAX_RETRY
+
+[근거 바뀜] 시간 제한은 30초예요.
+  e2 code src/pay/timeout.ts:1  바뀜 (바꾼 커밋 74240d0fcbfb)
+  읽지 않은 관련 변경 1개
+    74240d0fcbfb  TIMEOUT, src/pay/timeout.ts
+
+문장 2개: 근거 그대로 0, 근거 바뀜 1, 확인 못 함 1, 모름 0
+「근거 그대로」는 근거가 낡지 않았다는 뜻. 문장이 맞는지는 보지 않음
+```
+
+| 종료 코드 | 뜻 |
+|---|---|
+| 0 | 모든 문장의 근거가 그대로임. 문장이 맞다는 뜻은 아님 |
+| 1 | 낡았거나 틀린 근거가 있음 |
+| 2 | 판단하지 못한 것이 있음 |
+| 3 | 명령이나 입력이 잘못됨 |
+
+입출력 형식은 [기술 설계의 askt verify](docs/05-기술-설계.md#askt-verify)에 있음.
 
 ## 문서
 
