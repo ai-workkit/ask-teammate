@@ -163,6 +163,13 @@ fn takes_time_in_proportion_to_size() {
         "github_pat_",
         "tokens=1 ",
         "A_TOKEN",
+        // 넘기는 꼴이 글자 그대로의 줄바꿈으로 길게 이어지는 모양
+        "API_KEY=${X}\\n",
+        "password=$X\\n",
+        "token=a.b().",
+        "cookie: a=${X}\\n",
+        "\\n",
+        "\\\\\\\\",
         token.as_str(),
     ] {
         let time = |bytes: usize| -> Duration {

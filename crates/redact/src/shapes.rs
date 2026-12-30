@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Captures, Regex};
 
 pub(crate) fn re(pattern: &str) -> Regex {
     Regex::new(pattern).unwrap_or_else(|e| panic!("정규식 {pattern}: {e}"))
@@ -18,6 +18,8 @@ enum Check {
     Value,
     /// 자리 표시도 파일 경로도 아님
     NotPath,
+    /// 자리 표시도 `/`, `./`, `~/`로 시작하는 경로도 아님. 비밀번호는 `.c`로 끝나도 가림
+    NotLocal,
     /// 글자와 숫자가 섞였고 경로가 아님. 코드의 타입 이름, 함수 이름을 남기려는 것
     Mixed,
     /// 글자에 숫자나 기호가 섞였고 경로가 아님. 대화에 적은 값
@@ -164,17 +166,17 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             ),
             Check::Value,
         ),
-        // 비밀번호는 모양을 따지지 않음
+        // 비밀번호는 글자와 숫자를 따지지 않음
         assigned(
             "password",
-            format!(r"(?i)(?:password|passwd|pwd){assign}(?P<v>[^\s'`$<{{\[*:=/~.\x22\\\x1c-\x1f]{P}{{7,}})"),
-            Check::None,
+            format!(r"(?i)(?:password|passwd|pwd){assign}(?P<v>{P}{{8,}})"),
+            Check::NotLocal,
         ),
         // 따옴표 안의 값은 빈칸이 있어도 닫는 따옴표까지
         rule(
             "password",
             format!(
-                r#"(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key)(?:[_-]?key)?{SP}*(?:\\*["'])?{SP}*(?:=>|:=|[:=]){SP}*"(?P<v>(?:\\.|[^"\\\r\n$<{{])(?:\\.|[^"\\\r\n]){{7,}})""#
+                r#"(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key)(?:[_-]?key)?{SP}*(?:\\*["'])?{SP}*(?:=>|:=|[:=]){SP}*"(?P<v>(?:\\.|[^"\\\r\n]){{8,}})""#
             ),
             Check::NotPath,
         ),
@@ -182,14 +184,14 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         rule(
             "password",
             format!(
-                r#"(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key)(?:[_-]?key)?{SP}*(?:\\*["'])?{SP}*(?:=>|:=|[:=]){SP}*\\+"(?P<v>[^"\\\r\n$<{{][^"\\\r\n]{{7,}})\\*""#
+                r#"(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key)(?:[_-]?key)?{SP}*(?:\\*["'])?{SP}*(?:=>|:=|[:=]){SP}*\\+"(?P<v>[^"\\\r\n]{{8,}})\\*""#
             ),
             Check::NotPath,
         ),
         rule(
             "password",
             format!(
-                r"(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key)(?:[_-]?key)?{SP}*(?:\\*[\x22'])?{SP}*[:=]{SP}*'(?P<v>(?:\\.|[^'\\\r\n$<{{])(?:\\.|[^'\\\r\n]){{7,}})'"
+                r"(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key)(?:[_-]?key)?{SP}*(?:\\*[\x22'])?{SP}*[:=]{SP}*'(?P<v>(?:\\.|[^'\\\r\n]){{8,}})'"
             ),
             Check::NotPath,
         ),
@@ -341,7 +343,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         ),
         rule(
             "url-password",
-            r#"(?i)[a-z][a-z0-9+.-]*://[^\s/:@]*:(?P<v>(?:\$[^\s/'"`{]|[^\s/'"`$<{*\[])[^\s/'"`]{2,})@"#.into(),
+            r#"(?i)[a-z][a-z0-9+.-]*://[^\s/:@]*:(?P<v>[^\s/'"`]{3,})@"#.into(),
             Check::Url,
         ),
         // 사용자 자리에 토큰만 적은 주소
@@ -358,41 +360,90 @@ static EXAMPLE_HOST: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)^(?:example\.(?:com|net|org)|(?:[a-z0-9-]+\.)+example)(?:[^a-z0-9.-]|$)")
 });
 
-/// 따옴표 없이 적은 오른쪽이 코드면 값이 아님
-static CODE: LazyLock<Regex> = LazyLock::new(|| {
-    // 호출은 숫자 없는 이름과 닫는 괄호까지 온전해야 함
-    re(
-        r"^(?:process\.env\.|os\.environ|os\.getenv\(|[A-Za-z_]+(?:\.[A-Za-z_]+)+\([^()\r\n]*\)(?:$|[\s,;.)\]}\x22']))",
-    )
+// 아래 셋은 값 전체가 그 꼴일 때만 넘김. 일부만 맞으면 가림
+
+/// 자리 표시. 안에 숫자가 섞인 글은 비밀일 수 있어 넣지 않음
+static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"^(?:\$(?:env:)?(?:[A-Za-z_]+|[A-Z_][A-Z0-9_]*)(?:/[\w./-]*)?|\$\{[A-Za-z_][\w.]*\}(?:/[\w./-]*)?",
+        r"|\$(?:\{\{?)?|\$\{\{[A-Za-z_ .]*\}\}|\$\([A-Za-z_ ./-]*\)?",
+        r"|<[A-Za-z_ .:-]*>?|\{\{?[A-Za-z_ .]*\}?\}?|\[[A-Za-z_ .:가-힣-]*\]?|\*+",
+        // `::`와 `==`는 코드의 경로와 비교
+        r"|:[A-Za-z_]+(?:::\w+)*|=+[A-Za-z_.]*|(?i:bearer|basic|token|digest|apikey))$",
+    ))
 });
+
+/// 따옴표 없이 적은 오른쪽의 코드. 호출의 인자는 비었거나 숫자 없는 짧은 이름, 세 자리까지의 수만.
+/// 빈칸에서 잘려 닫는 괄호가 없는 것도 봄
+static CODE: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"^(?:process\.env(?:\.\w+|\[(?:\\*[\x22']?\w*(?:\\*[\x22'])?)?\]?)?(?:\|\||\?\?)?",
+        r"|os\.(?:environ|getenv)(?:\.get)?(?:[\[(](?:\\*[\x22']?[A-Za-z_]\w*(?:\\*[\x22'])?)?[\])]?)?",
+        r"|[A-Za-z_]+(?:\.[A-Za-z_]+)+(?:\((?:(?:[A-Za-z_]{1,24}=)?(?:\\*[\x22'])?(?:[A-Za-z_.]{1,24}|\d{1,3})(?:\\*[\x22'])?)?\)(?:\.[A-Za-z_]+)*)*",
+        // 마지막 호출은 닫혔거나 인자까지만 적힌 것
+        r"\((?:(?:[A-Za-z_]{1,24}=)?(?:\\*[\x22'])?(?:[A-Za-z_.]{1,24}|\d{1,3})(?:\\*[\x22'])?)?(?:\)(?:\.[A-Za-z_]+)*)?)$",
+    ))
+});
+
+static FILE_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"^(?:(?:\.{0,2}|~)/[\w./@~+%${}-]*",
+        r"|[\w./@~+-]*\.(?:rs|go|py|js|jsx|ts|tsx|java|kt|rb|php|swift|c|h|cpp|sh|sql|md|txt|json|yaml|yml|toml|lock|env|pem|key)",
+        r"|[\w./-]*(?:::\w*)+[\w:<>]*)(?::(?:\d+|ro|rw))*$",
+    ))
+});
+
+/// 글자 그대로의 `\n`, `\r`, `\t`
+static ESCAPE: LazyLock<Regex> = LazyLock::new(|| re(r"\\+[nrt]"));
+
+/// 넘길지 보는 부분. 글자 그대로의 줄바꿈이 있으면 그 앞까지고, 뒤는 나눈 글에서 다시 훑음
+fn judged(value: &str) -> &str {
+    ESCAPE
+        .find(value)
+        .map_or(value, |found| &value[..found.start()])
+}
+
+/// 끝의 문장 부호를 뗀 것까지 `form` 전체에 맞는지 봄. 긴 값은 넘기지 않음
+fn whole(form: &Regex, value: &str) -> bool {
+    const LONGEST: usize = 256;
+    const TRAILING: &[char] = &[
+        '.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '"', '\'', '`', '\\',
+    ];
+    if value.len() > LONGEST {
+        return false;
+    }
+    let mut rest = value;
+    loop {
+        if form.is_match(rest) {
+            return true;
+        }
+        let Some(shorter) = rest.strip_suffix(TRAILING) else {
+            return false;
+        };
+        rest = shorter;
+    }
+}
 
 static COUNTED: LazyLock<Regex> = LazyLock::new(|| re("(?i)tokens|expir"));
 
-static FILE_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r"^(?:\.{0,2}/|~/)|::|\.(?:rs|go|py|js|jsx|ts|tsx|java|kt|rb|php|swift|c|h|cpp|sh|sql|md|txt|json|yaml|yml|toml|lock|env|pem|key)(?::\d+)*[.)\]]?$",
-    )
-});
-
 fn accepts(check: Check, value: &str, after: &str) -> bool {
-    // `::`와 `==`는 코드의 경로와 비교
-    let placeholder = value.starts_with(['$', '<', '{', '*', '[', ':', '='])
-        || ["bearer", "basic", "token", "digest", "apikey"]
-            .iter()
-            .any(|word| value.eq_ignore_ascii_case(word));
+    let value = judged(value);
+    let placeholder = whole(&PLACEHOLDER, value);
+    let path = || whole(&FILE_PATH, value);
     match check {
         Check::None => true,
         Check::Value => !placeholder,
-        Check::NotPath => !placeholder && !FILE_PATH.is_match(value),
+        Check::NotPath => !placeholder && !path(),
+        Check::NotLocal => !placeholder && !(value.starts_with(['/', '.', '~']) && path()),
         Check::Mixed => {
             !placeholder
-                && !FILE_PATH.is_match(value)
+                && !path()
                 && value.bytes().any(|b| b.is_ascii_digit())
                 && value.bytes().any(|b| b.is_ascii_alphabetic())
         }
         Check::Spoken => {
             !placeholder
-                && !FILE_PATH.is_match(value)
+                && !path()
                 && value.bytes().any(|b| b.is_ascii_alphabetic())
                 && value
                     .bytes()
@@ -402,7 +453,7 @@ fn accepts(check: Check, value: &str, after: &str) -> bool {
         Check::Url => {
             let hosts = after.split(['/', '?', '#', ' ', '\t', '\r', '\n', '"', '\'', '`']);
             let hosts = hosts.into_iter().next().unwrap_or_default();
-            !hosts.split(',').all(|host| EXAMPLE_HOST.is_match(host))
+            !placeholder && !hosts.split(',').all(|host| EXAMPLE_HOST.is_match(host))
         }
     }
 }
@@ -412,16 +463,29 @@ pub(crate) type Span = (Range<usize>, Option<&'static str>);
 
 pub(crate) fn find(text: &str) -> Vec<Span> {
     let mut spans = Vec::new();
+    scan(text, &mut spans);
+    // 글자 그대로의 줄바꿈을 같은 길이의 줄바꿈으로 바꾼 글. 위치가 같아 구간을 그대로 씀
+    if ESCAPE.is_match(text) {
+        let split = ESCAPE.replace_all(text, |found: &Captures<'_>| "\n".repeat(found[0].len()));
+        scan(&split, &mut spans);
+    }
+    spans
+}
+
+fn scan(text: &str, spans: &mut Vec<Span>) {
     for rule in RULES.iter() {
         let mut from = 0;
         while let Some(found) = rule.pattern.captures_at(text, from) {
             let Some(all) = found.get(0) else { break };
             let value = found.name("v").unwrap_or(all);
             let quoted = text[..value.start()].ends_with(['"', '\'', '`']);
-            let code = rule.assignment && !quoted && CODE.is_match(head(&text[value.start()..]));
+            let code = rule.assignment && !quoted && whole(&CODE, judged(value.as_str()));
             // `MAX_TOKENS=200000000` 같은 수는 비밀이 아님
             let number = rule.kind == "secret"
-                && value.as_str().bytes().all(|b| b.is_ascii_digit())
+                && judged(value.as_str())
+                    .trim_end_matches([',', ';', '.', ')'])
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
                 && COUNTED.is_match(&text[all.start()..value.start()]);
             if !code && !number && accepts(rule.check, value.as_str(), &text[all.end()..]) {
                 spans.push((value.range(), Some(rule.kind)));
@@ -436,7 +500,6 @@ pub(crate) fn find(text: &str) -> Vec<Span> {
             }
         }
     }
-    spans
 }
 
 static MARKER: LazyLock<Regex> = LazyLock::new(|| re(r"\*\*\*|\[가림:[a-z-]+\]"));
@@ -452,7 +515,10 @@ pub(crate) fn around_markers(text: &str, spans: Vec<Span>) -> Vec<Span> {
         .into_iter()
         .filter_map(|(mut range, kind)| {
             let first = touching(range.start);
-            if first.is_some_and(|m| range.end <= m.end) {
+            // 가린 자리에서 시작해 따옴표로 이어지면 가린 값 뒤에 붙은 다른 글임
+            let glued =
+                |m: &Range<usize>| m.start == range.start && text[m.end..].starts_with(['"', '\'']);
+            if first.is_some_and(|m| range.end <= m.end || glued(m)) {
                 return None;
             }
             if let Some(m) = first {
@@ -464,15 +530,6 @@ pub(crate) fn around_markers(text: &str, spans: Vec<Span>) -> Vec<Span> {
             Some((range, kind))
         })
         .collect()
-}
-
-/// 코드인지 보는 데 쓰는 앞부분. 끝까지 보면 값마다 남은 글을 다시 훑게 됨
-fn head(text: &str) -> &str {
-    let mut end = text.len().min(128);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 /// 겹치는 구간은 합치고 앞선 것의 종류를 남김

@@ -192,6 +192,14 @@ const LEAKS: &[&str] = &[
     "CLIENT_SECRET=Zx\\r{V}",
     "password=Zx9qLm2V\\n{V}",
     "Authorization: Bearer Zx9qLm2V\\n{V}",
+    // 넘기는 꼴 뒤에 붙은 비밀
+    "API_KEY=${X}\\nCLIENT_SECRET={V}",
+    "API_KEY={V}\\nmain.rs",
+    "API_KEY={V}\\nfoo::bar",
+    "password=ab.cd({V})",
+    "DB_PASSWORD=ab.cd({V})",
+    "password=ab.cd(x),{V}",
+    "X-Api-Key:$API_KEY\\nAuthorization:{V}",
     // 값 없는 조각으로 시작하는 쿠키
     "Cookie: consent; sid={V}",
     "{\"cookie\": \"consent; theme; sid={V}\"}",
@@ -242,6 +250,14 @@ const KEEP: &[&str] = &[
     "password = os.environ[\"DB_PASSWORD\"]",
     "API_KEY = os.getenv(\"API_KEY\")",
     "String password = request.getPassword();",
+    "password = models.CharField(max_length=128)",
+    "user.password = bcrypt.hash(password, 10)",
+    "ERR_INVALID_TOKEN = errors.New(\"invalid token\")",
+    "-v /etc/passwd:/etc/passwd:ro",
+    "const ACCESS_TOKEN_EXPIRY = 3600000000;",
+    "API_KEY=${API_KEY}\\nDB_HOST=db",
+    "password: <your password>",
+    "\"token\": \"${{ secrets.GITHUB_TOKEN }}\"",
     "password: z.string().min(8),",
     "token=${{ secrets.GITHUB_TOKEN }}",
     "git commit -m \"feat(auth): --token option added\"",
@@ -257,4 +273,65 @@ fn evidence_stays() {
     for text in KEEP {
         assert_eq!(r.text(text), *text);
     }
+}
+
+/// 넘기는 꼴(자리표시, 코드, 숫자, 경로) 뒤에 비밀이 이어져도 남지 않음
+#[test]
+fn nothing_hides_behind_a_skipped_form() {
+    let skipped = [
+        "${X}",
+        "$API_KEY",
+        "${{",
+        "<token>",
+        "********",
+        "[hidden]",
+        "::new",
+        "process.env.API_KEY",
+        "os.environ[\"API_KEY\"]",
+        "os.getenv(\"API_KEY\")",
+        "request.getPassword()",
+        "200000000",
+        "/etc/app/token.txt",
+        "src/auth/token.rs:42",
+        "bcrypt.hash(password",
+        "errors.New(\"invalid",
+    ];
+    let names = [
+        "API_KEY=",
+        "DB_PASSWORD=",
+        "password: ",
+        "token=",
+        "X-Api-Key:",
+        "MAX_TOKENS=",
+        "--password ",
+    ];
+    let secrets = [
+        "CLIENT_SECRET={V}",
+        "password={V}",
+        "Authorization:{V}",
+        "api_key: {V}",
+        "ghp_{A}",
+    ];
+    let r = Redactor::new::<&str>([]);
+    let mut leaked = Vec::new();
+    for name in names {
+        for form in skipped {
+            for joint in ["\\n", "\\t", "\\r\\n", ",", ";", " "] {
+                for secret in secrets {
+                    let (text, parts) = fill(&format!("{name}{form}{joint}{secret}"));
+                    let masked = r.text(&text);
+                    if parts.iter().any(|part| masked.contains(part)) {
+                        leaked.push(format!("{text} -> {masked}"));
+                    }
+                }
+            }
+        }
+    }
+    let shown = leaked.iter().take(12).cloned().collect::<Vec<_>>();
+    assert!(
+        leaked.is_empty(),
+        "{}개 샘:\n{}",
+        leaked.len(),
+        shown.join("\n")
+    );
 }
