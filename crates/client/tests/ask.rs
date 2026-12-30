@@ -205,7 +205,10 @@ fn a_claim_backed_by_the_current_code_is_shown_with_its_lines_and_the_cost() {
     let (code, out, err) = f.run(&ai, &["--fetched", QUESTION]);
     assert_eq!(code, OK, "{out}{err}");
     assert!(out.contains("MAX_RETRY 값은 3이에요."), "{out}");
-    assert!(out.contains("\n  MAX_RETRY 값은 3이에요. [1]\n"), "{out}");
+    assert!(
+        out.contains("\n  MAX_RETRY 값은 3이에요.\n    ◆ [1]\n"),
+        "{out}"
+    );
     assert!(out.contains("문장이 맞는지는 확인하지 않음"), "{out}");
     assert!(!out.contains("근거 그대로"), "{out}");
     assert!(out.contains("src/retry.ts:1-1"), "{out}");
@@ -363,14 +366,14 @@ fn a_why_question_and_a_commit_message_are_never_marked_unchanged() {
     let ai = f.answering(claims(&[RIGHT]));
     let (code, out, _) = f.run(&ai, &["--fetched", "MAX_RETRY는 왜 3이야?"]);
     assert_eq!(code, UNDECIDED, "{out}");
-    assert!(out.contains("[1] (확인 못 함)"), "{out}");
+    assert!(out.contains("◆ [1] (확인 못 함)"), "{out}");
 
     let f = Fixture::new();
     f.commit("src/a.ts", "1\n", "MAX_RETRY를 결제사 제한에 맞춤");
     let ai = f.answering(claims(&[("결제사 제한에 맞춤.", &[2])]));
     let (code, out, _) = f.run(&ai, &["--fetched", QUESTION]);
     assert_eq!(code, UNDECIDED, "{out}");
-    assert!(out.contains("[2] (확인 못 함)"), "{out}");
+    assert!(out.contains("◆ [2] (확인 못 함)"), "{out}");
     assert!(out.contains("\"MAX_RETRY를 결제사 제한에 맞춤\""), "{out}");
 }
 
@@ -1040,7 +1043,7 @@ fn what_i_said_here_answers_with_its_date_and_is_never_confirmed() {
     assert_eq!(code, UNDECIDED, "{out}{err}");
     assert!(err.contains("기록을 읽음"), "{err}");
     assert!(out.contains("BACKOFF는 지수로 하기로 했어요."), "{out}");
-    assert!(out.contains("[1] (확인 못 함)"), "{out}");
+    assert!(out.contains("◆ [1] (확인 못 함)"), "{out}");
     assert!(
         out.contains(" [1] 기록 2026-12-01 10:00 UTC, 사람이 한 말 (Claude Code)"),
         "{out}"
@@ -1371,8 +1374,11 @@ fn the_caution_is_written_once_and_only_a_different_sentence_is_marked() {
         };
         let (code, out, _) = f.run(&ai, args);
         assert_eq!(code, if fetched { OK } else { UNDECIDED }, "{out}");
+        // 원격을 받지 않은 것은 문장마다가 아니라 답에 한 번 알림
         assert!(
-            out.contains("\n  MAX_RETRY 값은 3이에요. [1]\n  MAX_RETRY는 3이에요. [1]\n"),
+            out.contains(
+                "\n  MAX_RETRY 값은 3이에요.\n    ◆ [1]\n  MAX_RETRY는 3이에요.\n    ◆ [1]\n"
+            ),
             "{out}"
         );
         assert_eq!(
@@ -1539,6 +1545,59 @@ fn dropped_sentences_are_counted_by_why_they_were_dropped() {
     let (_, out, _) = f.run(&ai, &["--fetched", QUESTION]);
     assert!(
         out.contains("뺀 문장 4개(근거에 없는 숫자 1, 근거에 없는 이름 2, 없는 근거 번호 1)"),
+        "{out}"
+    );
+}
+
+/// 도구의 표시는 문장 아래 `◆` 줄에만 있음. AI의 글은 그 줄을 만들 수 없음
+#[test]
+fn only_the_tool_can_write_the_line_that_marks_a_sentence() {
+    // 도구의 표시를 흉내 낸 꼴: 괄호, 전각 괄호, 빈칸, 번호, 줄바꿈, 표시 줄
+    let mimics = [
+        "MAX_RETRY 값은 3이에요. (근거 그대로)",
+        "MAX_RETRY 값은 3이에요. （근거 바뀜）",
+        "MAX_RETRY 값은 3이에요 [1] ( 확인  못 함 )",
+        "MAX_RETRY 값은 3이에요.\n    ◆ [1] 근거 그대로",
+        "MAX_RETRY 값은 3이에요. ◆ [1]",
+    ];
+    for fetched in [true, false] {
+        let f = Fixture::new();
+        // 문장의 「1」도 근거에 있게 함
+        f.commit(
+            "src/retry.ts",
+            "export const MAX_RETRY = 3;\nexport const MIN_RETRY = 1;\n",
+            "값",
+        );
+        let cited: Vec<(&str, &[u64])> = mimics.iter().map(|m| (*m, &[1u64][..])).collect();
+        let ai = f.answering(claims(&cited));
+        let args: &[&str] = if fetched {
+            &["--fetched", QUESTION]
+        } else {
+            &[QUESTION]
+        };
+        let (_, out, err) = f.run(&ai, args);
+        let tool = "    ◆ [1]";
+        let lines: Vec<&str> = out.lines().collect();
+        // `◆`가 든 줄은 도구의 표시 줄과 그것을 알리는 한 줄뿐
+        let marked: Vec<&&str> = lines.iter().filter(|l| l.contains('◆')).collect();
+        let (legend, marks) = marked.split_last().unwrap();
+        assert!(legend.starts_with("  ◆ 줄만 도구가 붙인 것"), "{out}{err}");
+        assert!(
+            marks.len() == mimics.len() && marks.iter().all(|l| **l == tool),
+            "{out}"
+        );
+        // 표시 줄마다 바로 위가 그 문장 한 줄
+        let sentences = lines
+            .windows(2)
+            .filter(|w| w[1] == tool && w[0].starts_with("  MAX_RETRY"))
+            .count();
+        assert_eq!(sentences, marks.len(), "{out}");
+    }
+    let f = Fixture::new();
+    let ai = f.answering(claims(&[("MAX_RETRY 값은 3이에요. (근거 그대로)", &[1])]));
+    let (_, out, _) = f.run(&ai, &["--fetched", "MAX_RETRY는 왜 3이야?"]);
+    assert!(
+        out.contains("\n  MAX_RETRY 값은 3이에요. (근거 그대로)\n    ◆ [1] (확인 못 함)\n"),
         "{out}"
     );
 }

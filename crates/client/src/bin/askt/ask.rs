@@ -41,6 +41,9 @@ const MAX_SNIPPETS: usize = 30;
 const MAX_MESSAGES: usize = 8;
 const MAX_EVIDENCE_TEXT: usize = 24 * 1024;
 const MAX_RECORDS: usize = 8;
+/// 도구가 문장에 붙이는 줄의 머리. AI의 글에 든 것은 `◇`로 바꿔 도구만 이 줄을 만들 수 있음.
+/// 흉내 낼 수 있는 표시 낱말을 하나씩 막지 않아도 됨
+const TOOL_MARK: char = '◆';
 /// `--full` 없이 보이는 조각의 줄
 const SHOWN_LINES: usize = 3;
 const MAX_CLAIMS: usize = 5;
@@ -669,11 +672,15 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
         let apart = mark(&claim.apart_from_fetch)
             .map(|m| format!(" ({m})"))
             .unwrap_or_default();
-        let _ = writeln!(out, "  {} {numbers}{apart}", clean(&mask(&claim.text)));
+        let text = clean(&mask(&claim.text)).replace(TOOL_MARK, "◇");
+        let _ = writeln!(out, "  {text}\n    {TOOL_MARK} {numbers}{apart}");
         cited.extend(claim.numbers.iter().copied());
     }
     if !outcome.claims.is_empty() {
-        out.push_str("\n  번호는 근거 줄을 가리킴. 문장이 맞는지는 확인하지 않음\n");
+        let _ = writeln!(
+            out,
+            "\n  {TOOL_MARK} 줄만 도구가 붙인 것. 번호는 근거 줄을 가리키며 문장이 맞는지는 확인하지 않음"
+        );
         if !o.fetched {
             out.push_str(
                 "  원격을 방금 받지 않아 지금도 맞는지는 확인 못 함(`git fetch` 뒤 `--fetched`)\n",
