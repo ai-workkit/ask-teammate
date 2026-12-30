@@ -82,10 +82,31 @@ fn kill_group(pid: u32) {
         .status();
 }
 
+/// 그 신호를 무시하도록 된 채 시작했는지. 자식은 무시를 물려받으므로 혼자 든 묶음에 신호를 보낸
+/// `kill`이 살아서 끝나면 무시하는 것임
+fn ignored(name: &str) -> bool {
+    Command::new("/bin/kill")
+        .args(["-s", name, "0"])
+        .process_group(0)
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// 끝내라는 신호에 AI와 빈 폴더를 치운 뒤 그 신호의 원래 동작을 함. AI는 따로 묶여 있어
 /// 터미널의 Ctrl-C가 닿지 않으므로 여기서 끝내야 함
 pub fn watch_signals() -> std::io::Result<()> {
-    let mut signals = Signals::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM])?;
+    // 처음부터 무시하도록 된 신호는 그대로 둠(`nohup`). 받기 시작한 뒤에는 알 수 없어 먼저 봄
+    let watched = [
+        (SIGHUP, "HUP"),
+        (SIGINT, "INT"),
+        (SIGQUIT, "QUIT"),
+        (SIGTERM, "TERM"),
+    ]
+    .into_iter()
+    .filter(|(_, name)| !ignored(name))
+    .map(|(signal, _)| signal);
+    let mut signals = Signals::new(watched)?;
     thread::spawn(move || {
         // 첫 신호에 끝냄
         if let Some(signal) = signals.forever().next() {
