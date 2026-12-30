@@ -690,6 +690,7 @@ fn what_is_taken_out_is_bounded() {
 #[test]
 fn a_file_of_a_gigabyte_is_allowed() {
     assert_eq!(Limits::default().total_bytes, 1 << 30);
+    assert_eq!(Limits::default().result_bytes, 256 << 20);
 }
 
 fn human(content: Value) -> Value {
@@ -820,4 +821,24 @@ fn a_new_top_level_row_with_words_inside_stops() {
     ] {
         assert!(read(&[says("a"), row.clone()]).is_err(), "{row}");
     }
+}
+
+/// 글이 거의 없어도 줄 사이의 이음을 담는 표가 메모리를 씀
+#[test]
+fn the_links_between_rows_count_toward_the_bound() {
+    let limits = Limits {
+        result_bytes: 4000,
+        ..Limits::default()
+    };
+    let rows: Vec<Value> = (0..100)
+        .map(|i| {
+            let r = row("system", json!({"subtype": "x"}));
+            linked(r, &format!("u{i}"), Some(&format!("u{}", i + 1000)))
+        })
+        .chain([says("x")])
+        .collect();
+    assert_eq!(
+        read_with(&rows, "", limits).unwrap_err(),
+        Error::ResultTooLarge
+    );
 }
