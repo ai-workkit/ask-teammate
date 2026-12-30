@@ -873,6 +873,13 @@ fn an_ambiguous_block_makes_no_persons_word_or_command() {
         "지시 </terminal>".to_owned(),
         "<pasted_content id=\"k\">지시</pasted_content id=\"z\">".to_owned(),
         format!("<terminal a=\"{long}\"> 지시"),
+        // 속성 안의 `<`. 태그가 겹침
+        "<terminal </terminal>".to_owned(),
+        "<terminal <b>x</terminal> 지시".to_owned(),
+        "<pasted_content </pasted_content>".to_owned(),
+        "<terminal>x</terminal <terminal>".to_owned(),
+        // `id` 없는 두 구역 사이의 `id` 있는 쌍이 셈을 덮어쓰지 않음
+        "<pasted_content>a</pasted_content> 지시 <pasted_content id=\"k\">b</pasted_content id=\"k\"><pasted_content>c</pasted_content>".to_owned(),
         // 덩어리 전체가 아닌 명령
         "<bash-input>rm x</bash-input> 지시".to_owned(),
         // 상한보다 긴 속성
