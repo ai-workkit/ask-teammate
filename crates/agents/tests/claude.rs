@@ -1,6 +1,6 @@
 //! 시험 자료는 모두 지어낸 것. 모양만 Claude Code 2.1.358의 시험 세션을 따름
 
-use askt_agents::{Error, Limits, Record, Tool, What, claude};
+use askt_agents::{Error, Limits, Outcome, Record, Tool, What, claude};
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -74,10 +74,10 @@ fn whats(r: &Record) -> Vec<What> {
     r.events.iter().map(|e| e.what.clone()).collect()
 }
 
-fn command(command: &str, exit_code: Option<i32>) -> What {
+fn command(command: &str, outcome: Outcome) -> What {
     What::Command {
         command: command.to_owned(),
-        exit_code,
+        outcome,
     }
 }
 
@@ -131,7 +131,7 @@ fn reads_words_paths_and_commands() {
 
     assert_eq!(record.tool, Tool::ClaudeCode);
     assert_eq!(record.tool_version, "2.1.358");
-    assert_eq!(record.session_id, "s-1");
+    assert_eq!(record.session_id.as_deref(), Some("s-1"));
     assert_eq!(record.commit, None);
     assert!(!record.cut_tail);
     assert_eq!(
@@ -142,8 +142,8 @@ fn reads_words_paths_and_commands() {
             What::Read("/work/repo/a.sh".into()),
             What::Unattributed("짧게".into()),
             What::Edit("/work/repo/a.sh".into()),
-            command("ls nope", Some(2)),
-            command("git log", Some(0)),
+            command("ls nope", Outcome::Exited(2)),
+            command("git log", Outcome::Exited(0)),
             What::Read("/work/repo/src".into()),
             What::Summary("요약 글".into()),
         ]
@@ -157,40 +157,246 @@ fn reads_words_paths_and_commands() {
 /// 거절됐거나 결과가 없는 호출은 읽었다고, 끝났다고 하지 않음
 #[test]
 fn only_what_happened_is_reported() {
+    let out = |extra: Value| {
+        let mut o = json!({"stdout": "", "stderr": "", "interrupted": false});
+        o.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({"toolUseResult": o})
+    };
+    let bash = |id: &str, name: &str| call(id, "Bash", json!({"command": name}));
     let record = read(&[
-        call("t1", "Read", json!({"file_path": "/etc/x"})),
+        call("r", "Read", json!({"file_path": "/etc/x"})),
         result(
-            "t1",
+            "r",
             true,
             "Permission to use Read has been denied",
             json!({}),
         ),
-        call("t2", "Bash", json!({"command": "rm x"})),
+        bash("a", "denied"),
         result(
-            "t2",
+            "a",
             true,
             "Permission to use Bash has been denied",
             json!({}),
         ),
-        call("t3", "Bash", json!({"command": "sleep 9"})),
+        bash("b", "rejected"),
         result(
-            "t3",
-            false,
-            "",
-            json!({"toolUseResult": {"interrupted": false, "backgroundTaskId": "b1"}}),
+            "b",
+            true,
+            "no",
+            json!({"permissionDecision": {"decision": "reject"}}),
         ),
-        call("t4", "Edit", json!({"file_path": "/work/repo/a"})),
-        call("t5", "Bash", json!({"command": "make"})),
+        bash("c", "no tool"),
+        result(
+            "c",
+            true,
+            "<tool_use_error>Error: No such tool</tool_use_error>",
+            json!({}),
+        ),
+        bash("d", "kind"),
+        result("d", true, "x", json!({"toolDenialKind": "permission-rule"})),
+        bash("e", "background"),
+        result("e", false, "", out(json!({"backgroundTaskId": "b1"}))),
+        bash("f", "interrupted"),
+        result("f", false, "", out(json!({"interrupted": true}))),
+        bash("g", "diff a b"),
+        result(
+            "g",
+            false,
+            "1c1",
+            out(json!({"returnCodeInterpretation": "Files differ"})),
+        ),
+        bash("h", "timeout"),
+        result(
+            "h",
+            true,
+            "Command timed out",
+            json!({"permissionDecision": {"decision": "accept"}}),
+        ),
+        user(
+            json!([{"type": "tool_result", "tool_use_id": "i", "is_error": true,
+                    "content": [{"type": "text", "text": "Exit code 2\nx"}]}]),
+            json!({}),
+        ),
+        bash("i", "list content"),
+        user(
+            json!([{"type": "tool_result", "tool_use_id": "i", "is_error": true,
+                    "content": [{"type": "text", "text": "Exit code 2\nx"}]}]),
+            json!({}),
+        ),
+        call("j", "Edit", json!({"file_path": "/work/repo/a"})),
+        call("k", "Read", json!({"file_path": "/twice"})),
+        call("k", "Read", json!({"file_path": "/twice"})),
+        result("k", true, "denied", json!({})),
+        bash("l", "no result"),
     ])
     .unwrap();
     assert_eq!(
         whats(&record),
         [
-            command("rm x", None),
-            command("sleep 9", None),
-            command("make", None)
+            command("denied", Outcome::NotRun),
+            command("rejected", Outcome::NotRun),
+            command("no tool", Outcome::NotRun),
+            command("kind", Outcome::NotRun),
+            command("background", Outcome::Unknown),
+            command("interrupted", Outcome::Unknown),
+            command("diff a b", Outcome::Unknown),
+            command("timeout", Outcome::Unknown),
+            command("list content", Outcome::Exited(2)),
+            command("no result", Outcome::Unknown),
         ]
     );
+}
+
+/// 줄 사이의 이음(`uuid`, `parentUuid`)을 더함
+fn linked(mut row: Value, uuid: &str, parent: Option<&str>) -> Value {
+    row["uuid"] = json!(uuid);
+    row["parentUuid"] = json!(parent);
+    row
+}
+
+fn text(t: &str) -> Value {
+    ai(json!({"type": "text", "text": t}))
+}
+
+#[test]
+fn a_rewound_branch_is_not_part_of_the_conversation() {
+    let record = read(&[
+        linked(says("처음"), "1", None),
+        linked(text("답"), "2", Some("1")),
+        linked(says("버린 지시"), "3", Some("2")),
+        linked(
+            call("t", "Bash", json!({"command": "rm old"})),
+            "4",
+            Some("3"),
+        ),
+        linked(text("버린 답"), "5", Some("4")),
+        linked(says("새 지시"), "6", Some("2")),
+        linked(text("새 답"), "7", Some("6")),
+    ])
+    .unwrap();
+    assert_eq!(
+        whats(&record),
+        [
+            What::Person("처음".into()),
+            What::Ai("답".into()),
+            What::Person("새 지시".into()),
+            What::Ai("새 답".into()),
+        ]
+    );
+    assert_eq!(record.skipped.get("rewound"), Some(&3));
+}
+
+#[test]
+fn rewinding_the_first_prompt_drops_the_first_branch() {
+    let record = read(&[
+        linked(says("버린 처음"), "1", None),
+        linked(text("버린 답"), "2", Some("1")),
+        linked(says("다시 처음"), "3", None),
+    ])
+    .unwrap();
+    assert_eq!(whats(&record), [What::Person("다시 처음".into())]);
+}
+
+/// 나란히 부른 도구의 결과 줄은 옆으로 갈라지지만 버린 갈래가 아님
+#[test]
+fn parallel_tool_calls_are_not_a_rewind() {
+    let record = read(&[
+        linked(says("둘 다"), "1", None),
+        linked(call("a", "Bash", json!({"command": "one"})), "2", Some("1")),
+        linked(call("b", "Bash", json!({"command": "two"})), "3", Some("2")),
+        linked(result("a", false, "", json!({})), "4", Some("2")),
+        linked(text("끝"), "5", Some("4")),
+    ])
+    .unwrap();
+    assert_eq!(record.events.len(), 4, "{:?}", whats(&record));
+}
+
+#[test]
+fn compaction_and_a_missing_parent_keep_the_earlier_part() {
+    let boundary = |uuid: &str, logical: &str| {
+        let mut r = linked(
+            row("system", json!({"subtype": "compact_boundary"})),
+            uuid,
+            None,
+        );
+        if !logical.is_empty() {
+            r["logicalParentUuid"] = json!(logical);
+        }
+        r
+    };
+    // 이어지는 경계와, 앞을 가리키지 못하는 경계
+    for logical in ["2", "gone", ""] {
+        let record = read(&[
+            linked(says("압축 전"), "1", None),
+            linked(text("답"), "2", Some("1")),
+            boundary("3", logical),
+            linked(
+                user(json!("요약"), json!({"isCompactSummary": true})),
+                "4",
+                Some("3"),
+            ),
+            linked(says("압축 뒤"), "5", Some("4")),
+        ])
+        .unwrap();
+        assert_eq!(record.events.len(), 4, "{logical}: {:?}", whats(&record));
+    }
+}
+
+#[test]
+fn an_api_error_is_not_an_answer() {
+    let mut failed = text("API Error: 529 Overloaded");
+    failed["isApiErrorMessage"] = json!(true);
+    let record = read(&[says("q"), failed]).unwrap();
+    assert_eq!(whats(&record), [What::Person("q".into())]);
+}
+
+#[test]
+fn the_session_is_named_only_when_it_can_be_told() {
+    let parent = |mut r: Value| {
+        r["sessionId"] = json!("parent");
+        r
+    };
+    let derived = json!({"type": "derived-from", "sessionId": "s-1", "sessions": []});
+    // 파일 이름은 s.jsonl
+    let id = |rows: &[Value]| read(rows).unwrap().session_id;
+    assert_eq!(id(&[says("a"), says("b")]).as_deref(), Some("s-1"));
+    assert_eq!(id(&[parent(says("a")), says("b")]), None);
+    assert_eq!(id(&[parent(says("a")), derived.clone()]), None);
+    let mut own = says("b");
+    own["sessionId"] = json!("s");
+    assert_eq!(id(&[parent(says("a")), own]).as_deref(), Some("s"));
+}
+
+#[test]
+fn a_version_that_is_not_a_name_is_hidden() {
+    let mut r = says("a");
+    r["version"] = json!(SECRET);
+    let err = read(&[r.clone(), json!({"type": "new", "message": 1})]).unwrap_err();
+    assert!(!format!("{err} {err:?}").contains(SECRET), "{err:?}");
+    assert_ne!(read(&[r]).unwrap().tool_version, SECRET);
+}
+
+#[test]
+fn a_fifo_is_refused_without_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let root = dir.path().to_owned();
+    std::thread::spawn(move || {
+        tx.send(claude::read(&root, &path, Limits::default()))
+            .unwrap()
+    });
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("멈춤");
+    assert_eq!(got.unwrap_err(), Error::NotAFile);
 }
 
 #[test]
@@ -255,6 +461,22 @@ fn an_unknown_shape_stops_and_says_where_without_the_content() {
             "isSidechain",
             "true",
         ),
+        (json!({"type": "new-row", "cwd": "/x"}), "type", "new-row"),
+        (
+            json!({"type": "new-row", "command": SECRET}),
+            "type",
+            "new-row",
+        ),
+        (
+            attachment(json!({"type": "new_attachment", "content": SECRET})),
+            "attachment.type",
+            "new_attachment",
+        ),
+        (
+            attachment(json!({"type": "new_attachment", "role": "user"})),
+            "attachment.type",
+            "new_attachment",
+        ),
     ];
     for (bad, at, found) in cases {
         let err = read(&[says("앞 줄"), bad]).unwrap_err();
@@ -309,9 +531,7 @@ fn unrelated_new_kinds_are_counted_not_read() {
     rows.push(json!({"type": "tomorrow-row", "x": SECRET}));
     rows.push(json!({"type": "tomorrow-row"}));
     rows.push(json!({"type": SECRET}));
-    rows.push(attachment(
-        json!({"type": "tomorrow_attachment", "content": "x"}),
-    ));
+    rows.push(attachment(json!({"type": "tomorrow_attachment", "n": 1})));
     rows.push(user(
         json!([{"type": "image", "source": {}}]),
         json!({"promptSource": "typed"}),
