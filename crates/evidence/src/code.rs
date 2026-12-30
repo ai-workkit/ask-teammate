@@ -36,6 +36,8 @@ pub enum Unverifiable {
     Blank,
     /// 시간이나 크기 상한에 닿아 판정을 끝내지 못함
     Limit,
+    /// 기본 브랜치에 들어가지 않은 커밋
+    NotOnTarget,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +52,8 @@ pub struct CodeCheck {
     pub moved_to: Option<Location>,
     /// 근거 줄을 없애거나 바꾼 커밋
     pub changed_by: Vec<String>,
+    /// 판정에 쓴 줄. 반대 증거를 찾을 이름이 여기서 나옴
+    pub cited: Vec<String>,
 }
 
 impl CodeCheck {
@@ -61,6 +65,7 @@ impl CodeCheck {
             on_target: false,
             moved_to: None,
             changed_by: Vec::new(),
+            cited: Vec::new(),
         }
     }
 
@@ -249,6 +254,10 @@ fn judge(repo: &Session, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Er
             check
         }
     };
+    check.cited = snippet
+        .iter()
+        .map(|l| String::from_utf8_lossy(l).into_owned())
+        .collect();
     if let Some(c) = &commit {
         check.commit_found = true;
         check.on_target = repo.is_ancestor(c, target)?;
