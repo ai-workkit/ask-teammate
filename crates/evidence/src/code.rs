@@ -1,11 +1,11 @@
 //! 코드 근거 판정. docs/05-기술-설계.md 「낡은 근거 판정」 1~4
 
-use crate::git::{Blob, CommitId, Error, Repo, is_repo_path};
+use crate::git::{Blob, CommitId, Error, Repo, Session, is_repo_path};
 use crate::history::{Step, follow};
 use askt_proto::{EvidenceState, Location};
 
-/// 근거로 삼는 줄의 수 상한
-const MAX_LINES: u32 = 2000;
+/// 근거로 삼는 줄의 수 상한(시작값)
+const MAX_LINES: u32 = 200;
 /// `changed_by`를 찾을 때 파일을 다시 읽는 커밋 수 상한
 const MAX_STEPS: usize = 200;
 
@@ -34,8 +34,8 @@ pub enum Unverifiable {
     TextMismatch,
     /// 빈 줄만 가리킴
     Blank,
-    /// 파일이 상한보다 큼
-    TooLarge,
+    /// 시간이나 크기 상한에 닿아 판정을 끝내지 못함
+    Limit,
 }
 
 #[derive(Debug, Clone)]
@@ -81,25 +81,52 @@ fn lines(content: &[u8]) -> Vec<&[u8]> {
         .collect()
 }
 
-/// `snippet`이 이어져 나타나는 첫 줄 번호(1부터)
-fn matches(content: &[u8], snippet: &[&[u8]]) -> Vec<u32> {
-    lines(content)
-        .windows(snippet.len())
-        .enumerate()
-        .filter(|(_, w)| *w == snippet)
-        .map(|(i, _)| i as u32 + 1)
-        .collect()
+/// `snippet`이 이어져 나타나는 첫 줄 번호(1부터). 줄 단위 KMP라 파일 크기에 비례함
+fn matches(repo: &Session, content: &[u8], snippet: &[&[u8]]) -> Result<Vec<u32>, Error> {
+    // back[i]: snippet[..=i]의 앞이자 뒤인 가장 긴 부분의 길이
+    let mut back = vec![0; snippet.len()];
+    let mut k = 0;
+    for i in 1..snippet.len() {
+        while k > 0 && snippet[i] != snippet[k] {
+            k = back[k - 1];
+        }
+        if snippet[i] == snippet[k] {
+            k += 1;
+        }
+        back[i] = k;
+    }
+
+    let mut out = Vec::new();
+    let mut k = 0;
+    for (i, line) in lines(content).into_iter().enumerate() {
+        if i % 4096 == 0 {
+            repo.check_time()?;
+        }
+        while k > 0 && snippet[k] != line {
+            k = back[k - 1];
+        }
+        if snippet[k] == line {
+            k += 1;
+        }
+        if k == snippet.len() {
+            out.push((i + 2 - k) as u32);
+            k = back[k - 1];
+        }
+    }
+    Ok(out)
 }
 
 /// `r`이 `target`에서도 맞는지 판정함
 pub fn check_code(repo: &Repo, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Error> {
-    match judge(repo, target, r) {
-        Err(Error::OutputTooLarge) => Ok(CodeCheck::unverifiable(Unverifiable::TooLarge)),
+    match judge(&repo.session(), target, r) {
+        Err(Error::OutputTooLarge | Error::Timeout) => {
+            Ok(CodeCheck::unverifiable(Unverifiable::Limit))
+        }
         other => other,
     }
 }
 
-fn judge(repo: &Repo, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Error> {
+fn judge(repo: &Session, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Error> {
     use Unverifiable as U;
 
     if !is_repo_path(&r.path) {
@@ -113,6 +140,12 @@ fn judge(repo: &Repo, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Error
         return Ok(CodeCheck::unverifiable(U::BadLines));
     }
     let count = (last - first + 1) as usize;
+    if r.text
+        .as_ref()
+        .is_some_and(|t| t.len() as u64 > repo.limits().file_bytes)
+    {
+        return Ok(CodeCheck::unverifiable(U::Limit));
+    }
     let recorded = r.text.as_ref().map(|t| lines(t.as_bytes()));
 
     // 1. 근거 커밋을 찾음. 있으면 그 커밋의 줄이 기준
@@ -164,7 +197,7 @@ fn judge(repo: &Repo, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Error
             continue;
         };
         exists = true;
-        let at = matches(&blob.content, &snippet);
+        let at = matches(repo, &blob.content, &snippet)?;
         if !at.is_empty() {
             let same_blob = original.as_ref().is_some_and(|o| o.id == blob.id);
             found = Some((path.clone(), at, same_blob));
@@ -180,9 +213,10 @@ fn judge(repo: &Repo, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Error
 
     let mut check = match found {
         Some((path, at, same_blob)) => {
-            let twins = original
-                .as_ref()
-                .map_or(1, |o| matches(&o.content, &snippet).len());
+            let twins = match &original {
+                Some(o) => matches(repo, &o.content, &snippet)?.len(),
+                None => 1,
+            };
             let line = if same_blob && at.contains(&first) {
                 Some(first)
             } else if at.len() == 1 && twins == 1 {
@@ -223,11 +257,12 @@ fn judge(repo: &Repo, target: &CommitId, r: &CodeRef) -> Result<CodeCheck, Error
 }
 
 /// 근거 줄의 수를 줄인 커밋. 못 찾으면 파일을 건드린 커밋 모두
-fn changed_by(repo: &Repo, steps: &[Step], snippet: &[&[u8]]) -> Result<Vec<String>, Error> {
+fn changed_by(repo: &Session, steps: &[Step], snippet: &[&[u8]]) -> Result<Vec<String>, Error> {
     let count = |rev: &str, path: &str| -> Result<usize, Error> {
-        Ok(repo
-            .file(rev, path)?
-            .map_or(0, |b| matches(&b.content, snippet).len()))
+        match repo.file(rev, path)? {
+            Some(b) => Ok(matches(repo, &b.content, snippet)?.len()),
+            None => Ok(0),
+        }
     };
     let mut out = Vec::new();
     let skipped = steps.len().saturating_sub(MAX_STEPS);

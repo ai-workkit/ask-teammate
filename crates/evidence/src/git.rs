@@ -5,16 +5,37 @@
 //! - 원격에서 객체를 받지 않음
 //! - 출력 크기와 실행 시간에 상한을 둠
 
+use std::cell::Cell;
+use std::ffi::OsStr;
 use std::fmt;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const MAX_OUTPUT: u64 = 32 * 1024 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(30);
+/// 판정 한 번에 쓰는 상한. 값은 측정해 정한 것이 아닌 시작값
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// git 호출과 비교를 모두 합친 시간
+    pub time: Duration,
+    /// git에서 읽는 바이트의 합
+    pub total_bytes: u64,
+    /// 견주는 파일 하나의 크기
+    pub file_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            time: Duration::from_secs(30),
+            total_bytes: 64 * 1024 * 1024,
+            file_bytes: 4 * 1024 * 1024,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -22,6 +43,8 @@ pub enum Error {
     NotARepository(PathBuf),
     /// `origin/HEAD`가 없어 기본 브랜치를 알 수 없음
     NoDefaultBranch,
+    /// PATH의 절대 경로에서 저장소 밖의 git을 찾지 못함
+    GitNotFound,
     /// git을 띄우지 못함
     Spawn(std::io::Error),
     /// git이 실패함. 표준 오류의 앞부분
@@ -35,6 +58,7 @@ impl fmt::Display for Error {
         match self {
             Self::NotARepository(p) => write!(f, "git 저장소의 맨 위 폴더가 아님: {}", p.display()),
             Self::NoDefaultBranch => write!(f, "origin의 기본 브랜치를 알 수 없음"),
+            Self::GitNotFound => write!(f, "PATH의 절대 경로에서 git을 찾지 못함"),
             Self::Spawn(e) => write!(f, "git을 실행하지 못함: {e}"),
             Self::Git(s) => write!(f, "git 실패: {s}"),
             Self::Timeout => write!(f, "git이 시간 상한을 넘음"),
@@ -77,9 +101,24 @@ pub(crate) struct Output {
     stderr: Vec<u8>,
 }
 
+/// PATH의 절대 경로 항목에서 실행 파일 `git`을 찾음. 저장소 안의 것은 고르지 않음
+fn find_git(path: &OsStr, repo: &Path) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("git"))
+        .find(|git| {
+            let executable = git
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+            executable && git.canonicalize().is_ok_and(|real| !real.starts_with(repo))
+        })
+}
+
 #[derive(Debug)]
 pub struct Repo {
     git_dir: PathBuf,
+    git: PathBuf,
+    limits: Limits,
 }
 
 impl Repo {
@@ -101,21 +140,85 @@ impl Repo {
         if !git_dir.join("HEAD").is_file() {
             return Err(fail());
         }
-        Ok(Self { git_dir })
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let git = find_git(&path, &dir).ok_or(Error::GitNotFound)?;
+        Ok(Self {
+            git_dir,
+            git,
+            limits: Limits::default(),
+        })
+    }
+
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// 마감 시각과 읽을 바이트를 함께 쓰는 호출 묶음을 시작함
+    pub(crate) fn session(&self) -> Session<'_> {
+        Session {
+            repo: self,
+            deadline: Instant::now() + self.limits.time,
+            left: Cell::new(self.limits.total_bytes),
+        }
+    }
+
+    /// 해시 모양의 값을 커밋으로 바꿈. 모양이 다르거나 없으면 `None`
+    pub fn resolve_commit(&self, hash: &str) -> Result<Option<CommitId>, Error> {
+        self.session().resolve_commit(hash)
+    }
+
+    /// 마지막으로 받은 원격 기본 브랜치의 이름과 커밋. 받는 일은 부르는 쪽이 함
+    pub fn default_branch(&self) -> Result<(String, CommitId), Error> {
+        let session = self.session();
+        let out = session.output(&["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])?;
+        let full = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let name = full
+            .strip_prefix("refs/remotes/")
+            .filter(|n| out.status.success() && n.starts_with("origin/"))
+            .ok_or(Error::NoDefaultBranch)?;
+        let commit = session
+            .verify_commit(&full)?
+            .ok_or(Error::NoDefaultBranch)?;
+        Ok((name.to_owned(), commit))
+    }
+}
+
+pub(crate) struct Session<'a> {
+    repo: &'a Repo,
+    deadline: Instant,
+    left: Cell<u64>,
+}
+
+impl Session<'_> {
+    pub(crate) fn limits(&self) -> Limits {
+        self.repo.limits
+    }
+
+    /// 마감이 지났으면 실패. 프로세스 안의 긴 비교에서도 부름
+    pub(crate) fn check_time(&self) -> Result<(), Error> {
+        if Instant::now() < self.deadline {
+            Ok(())
+        } else {
+            Err(Error::Timeout)
+        }
     }
 
     /// 종료 코드를 보지 않고 결과를 돌려줌
     pub(crate) fn output(&self, args: &[&str]) -> Result<Output, Error> {
-        // PATH의 상대 항목은 버림. 저장소 안의 `git`이 대신 실행되지 않게 함
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let path = std::env::join_paths(std::env::split_paths(&path).filter(|p| p.is_absolute()))
-            .unwrap_or_default();
+        self.check_time()?;
+        // git이 다시 부르는 프로그램이 찾는 곳. 비우면 현재 폴더를 뒤지므로 정해 둠
+        let own = self.repo.git.parent().ok_or(Error::GitNotFound)?;
+        let path = std::env::join_paths([own, Path::new("/usr/bin"), Path::new("/bin")])
+            .map_err(|_| Error::GitNotFound)?;
 
         let mut git_dir = std::ffi::OsString::from("--git-dir=");
-        git_dir.push(&self.git_dir);
+        git_dir.push(&self.repo.git_dir);
 
-        let mut cmd = Command::new("git");
-        cmd.env_clear()
+        let mut cmd = Command::new(&self.repo.git);
+        // 현재 폴더는 저장소가 아닌 곳
+        cmd.current_dir("/")
+            .env_clear()
             .env("PATH", path)
             .env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -152,26 +255,27 @@ impl Repo {
             .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().map_err(Error::Spawn)?;
-        let stdout = drain(child.stdout.take().expect("piped"), MAX_OUTPUT + 1);
+        let stdout = drain(child.stdout.take().expect("piped"), self.left.get() + 1);
         let stderr = drain(child.stderr.take().expect("piped"), 4096);
 
-        let deadline = Instant::now() + TIMEOUT;
         let mut kill = |error: Error| {
             let _ = child.kill();
             let _ = child.wait();
             error
         };
-        let out = match stdout.recv_timeout(TIMEOUT) {
+        let out = match stdout.recv_timeout(self.deadline.saturating_duration_since(Instant::now()))
+        {
             Ok(out) => out,
             Err(_) => return Err(kill(Error::Timeout)),
         };
-        if out.len() as u64 > MAX_OUTPUT {
+        let Some(left) = self.left.get().checked_sub(out.len() as u64) else {
             return Err(kill(Error::OutputTooLarge));
-        }
+        };
+        self.left.set(left);
         let status = loop {
             match child.try_wait().map_err(Error::Spawn)? {
                 Some(status) => break status,
-                None if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
+                None if Instant::now() < self.deadline => thread::sleep(Duration::from_millis(2)),
                 None => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -216,7 +320,7 @@ impl Repo {
     }
 
     /// 해시 모양의 값을 커밋으로 바꿈. 모양이 다르거나 없으면 `None`
-    pub fn resolve_commit(&self, hash: &str) -> Result<Option<CommitId>, Error> {
+    pub(crate) fn resolve_commit(&self, hash: &str) -> Result<Option<CommitId>, Error> {
         if !is_hash(hash) {
             return Ok(None);
         }
@@ -225,18 +329,6 @@ impl Repo {
         Ok(self
             .verify_commit(&hash)?
             .filter(|c| c.0.starts_with(&hash)))
-    }
-
-    /// 마지막으로 받은 원격 기본 브랜치의 이름과 커밋. 받는 일은 부르는 쪽이 함
-    pub fn default_branch(&self) -> Result<(String, CommitId), Error> {
-        let out = self.output(&["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])?;
-        let full = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        let name = full
-            .strip_prefix("refs/remotes/")
-            .filter(|n| out.status.success() && n.starts_with("origin/"))
-            .ok_or(Error::NoDefaultBranch)?;
-        let commit = self.verify_commit(&full)?.ok_or(Error::NoDefaultBranch)?;
-        Ok((name.to_owned(), commit))
     }
 
     pub(crate) fn is_ancestor(&self, a: &CommitId, b: &CommitId) -> Result<bool, Error> {
@@ -252,19 +344,23 @@ impl Repo {
 
     /// 커밋의 일반 파일. 링크, 폴더, submodule은 `None`
     pub(crate) fn file(&self, commit: &str, path: &str) -> Result<Option<Blob>, Error> {
-        let out = self.run(&["ls-tree", "-z", "--full-tree", commit, "--", path])?;
+        let out = self.run(&["ls-tree", "-z", "-l", "--full-tree", commit, "--", path])?;
         for entry in out.split(|b| *b == 0) {
             let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
                 continue;
             };
             let meta = String::from_utf8_lossy(&entry[..tab]);
-            let mut meta = meta.split(' ');
-            let (mode, kind, id) = (meta.next(), meta.next(), meta.next());
+            let mut meta = meta.split_ascii_whitespace();
+            let (mode, kind, id, size) = (meta.next(), meta.next(), meta.next(), meta.next());
             if &entry[tab + 1..] != path.as_bytes()
                 || !matches!(mode, Some("100644" | "100755"))
                 || kind != Some("blob")
             {
                 continue;
+            }
+            // 읽기 전에 크기를 봄
+            if size.and_then(|s| s.parse().ok()).unwrap_or(u64::MAX) > self.limits().file_bytes {
+                return Err(Error::OutputTooLarge);
             }
             let id = id.unwrap_or_default().to_owned();
             let content = self.run(&["cat-file", "blob", &id])?;

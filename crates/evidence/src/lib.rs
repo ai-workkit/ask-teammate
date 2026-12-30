@@ -5,4 +5,4 @@ mod git;
 mod history;
 
 pub use code::{CodeCheck, CodeRef, Unverifiable, check_code};
-pub use git::{CommitId, Error, Repo};
+pub use git::{CommitId, Error, Limits, Repo};

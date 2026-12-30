@@ -1,6 +1,6 @@
 //! 근거 커밋부터 지금까지 파일이 거친 길
 
-use crate::git::{CommitId, Error, Repo};
+use crate::git::{CommitId, Error, Session};
 
 /// 한 커밋에서 따라가던 파일에 일어난 일
 pub(crate) struct Step {
@@ -12,7 +12,7 @@ pub(crate) struct Step {
 
 /// `path`를 `from`부터 `to`까지 이름 바꿈을 따라가며 모음. 오래된 것부터
 pub(crate) fn follow(
-    repo: &Repo,
+    repo: &Session,
     from: &CommitId,
     to: &CommitId,
     path: &str,
