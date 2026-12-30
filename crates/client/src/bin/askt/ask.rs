@@ -283,8 +283,13 @@ fn terms_of(question: &str, suggested: &Value) -> Vec<String> {
     out
 }
 
-/// 이름의 마지막 `_` 조각이 이것이면 그 환경 변수의 값을 비밀값으로 알고 가림
-const SECRET_ENDS: [&str; 7] = [
+/// 이름을 `_`로 나눈 조각 어디에든 이것이 있으면 그 환경 변수의 값은 비밀값으로 알고 가림
+const SECRET_NAMES: [&str; 12] = [
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "KEY",
     "PASS",
     "PWD",
     "PW",
@@ -293,21 +298,32 @@ const SECRET_ENDS: [&str; 7] = [
     "CREDENTIALS",
     "COOKIE",
 ];
+/// 조각이 이렇게 끝나도 가림. `PGPASSWORD`, `MYTOKEN`, `PRIVATEKEY`
+const SECRET_SUFFIXES: [&str; 5] = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY"];
+/// `KEY`로 끝나지만 열쇠가 아닌 낱말. 조각이 정확히 이것일 때만 뺌
+const NOT_KEYS: [&str; 4] = ["MONKEY", "HOTKEY", "DONKEY", "TURKEY"];
+/// 이름의 마지막 조각이 이것이면 값이 아니라 방식이나 자리임. `URL`은 값에 토큰이 들 수 있고
+/// 모양 규칙이 다 잡는다고 할 수 없어 넣지 않음
+const PLAIN_ENDS: [&str; 7] = ["METHOD", "POLICY", "SOCK", "FILE", "PATH", "DIR", "TTL"];
 
-/// 이름의 끝으로 정함. `VAULT_AUTH_METHOD`, `TOKEN_URL`처럼 뒤에 다른 말이 오면 값이 아님
+/// 넓게 가리고 예외만 목록으로 둠(D-010)
 fn is_secret_name(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    // `SECRET_KEY_BASE`, `APP_KEY_BASE64`
-    let name = ["_BASE", "_BASE64"]
-        .iter()
-        .find_map(|end| name.strip_suffix(end))
-        .unwrap_or(&name);
-    ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY"]
-        .iter()
-        .any(|end| name.ends_with(end))
-        || name
-            .rsplit_once('_')
-            .is_some_and(|(_, last)| SECRET_ENDS.contains(&last))
+    // 셸이 두는 지금 폴더
+    if name == "PWD" || name == "OLDPWD" {
+        return false;
+    }
+    let mut parts = name.split('_');
+    if parts
+        .next_back()
+        .is_some_and(|last| PLAIN_ENDS.contains(&last))
+    {
+        return false;
+    }
+    name.split('_').any(|part| {
+        SECRET_NAMES.contains(&part)
+            || !NOT_KEYS.contains(&part) && SECRET_SUFFIXES.iter().any(|end| part.ends_with(end))
+    })
 }
 
 /// 저장소의 글과 질문이 AI와 화면으로 나가기 전에 거치는 가림. 줄 수를 지킴.
@@ -881,31 +897,44 @@ mod tests {
     }
 
     #[test]
-    fn environment_values_are_known_secrets_by_how_the_name_ends() {
+    fn environment_names_are_secret_wherever_the_word_is_unless_the_end_says_otherwise() {
         for name in [
-            "GH_TOKEN",
+            "DB_PASSWORD_PROD",
+            "GITHUB_TOKEN_2",
+            "STRIPE_SECRET_KEY_LIVE",
+            "COOKIE",
+            "DB_PWD",
             "PGPASSWORD",
-            "ANTHROPIC_API_KEY",
+            "MYTOKEN",
+            "MYTOKEN_2",
             "APIKEY",
-            "DB_PASS",
-            "MYSQL_PWD",
             "REDIS_AUTH",
+            "DB_PASS",
+            "GPG_PW",
             "AWS_CREDENTIALS",
-            "SESSION_COOKIE",
             "SECRET_KEY_BASE",
-            "APP_KEY_BASE64",
+            "TOKEN_URL",
+            "AWS_ACCESSKEY",
+            "STORAGE_ACCOUNTKEY",
+            "PRIVATEKEY",
+            "MASTERKEY",
         ] {
             assert!(is_secret_name(name), "{name}");
         }
         for name in [
             "VAULT_AUTH_METHOD",
-            "TOKEN_URL",
-            "PASSWORD_POLICY",
             "SSH_AUTH_SOCK",
             "PWD",
             "OLDPWD",
+            "PASSWORD_POLICY",
+            "TOKEN_FILE",
+            "SECRET_PATH",
+            "KEY_DIR",
+            "TOKEN_TTL",
             "PATH",
             "HOME",
+            "MONKEY",
+            "APP_HOTKEY",
         ] {
             assert!(!is_secret_name(name), "{name}");
         }

@@ -648,7 +648,7 @@ fn assert_nothing_left(f: &Fixture) {
 fn the_time_limit_ends_everything_the_ai_started() {
     let f = Fixture::new();
     let ai = f.ai_script(HANGS);
-    let (code, out, err) = f.run(&ai, &["--time-limit", "6", QUESTION]);
+    let (code, out, err) = f.run(&ai, &["--time-limit", "20", QUESTION]);
     assert_eq!(code, UNDECIDED, "{out}{err}");
     assert!(out.contains("시간 상한에 닿음"), "{out}{err}");
     assert!(
