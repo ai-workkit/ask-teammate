@@ -378,66 +378,47 @@ fn masked_file(content: Vec<u8>, mask: Mask) -> Option<(String, String)> {
 /// 경로, 줄 번호, 그 줄에 든 낱말의 번호
 type Hits = BTreeMap<String, BTreeMap<u32, BTreeSet<usize>>>;
 
-/// 낱말을 찾음. 대소문자가 있는 글자가 든 낱말만 `-i`로 찾음. 한글처럼 없는 낱말에 `-i`를
-/// 주면 `git grep`이 큰 글에서 몹시 느려짐. 출력이 상한을 넘으면 하나씩 찾아 넘는 낱말만 빼고
-/// 그 낱말을 알림
+/// 낱말을 한 번에 찾음. 출력이 상한을 넘으면 하나씩 찾아 넘는 낱말만 빼고 그 낱말을 알림
 fn hits(session: &Session, at: &CommitId, terms: &[String]) -> Result<(Hits, Vec<String>), Error> {
     let mut hits = Hits::new();
     let mut common = Vec::new();
-    let (cased, uncased): (Vec<usize>, Vec<usize>) =
-        (0..terms.len()).partition(|&i| has_case(&terms[i]));
-    for (group, ignore_case) in [(cased, true), (uncased, false)] {
-        if group.is_empty() {
-            continue;
-        }
-        let words: Vec<&str> = group.iter().map(|&i| terms[i].as_str()).collect();
-        match grep(session, at, &words, ignore_case) {
-            Ok(out) => add_hits(session, at, terms, &group, &out, &mut hits)?,
-            Err(Error::OutputTooLarge) => {
-                // 상한을 넘겨 끊은 호출은 읽은 것으로 세지 않아 남은 몫이 그대로임
-                for (&i, &word) in group.iter().zip(&words) {
-                    match grep(session, at, &[word], ignore_case) {
-                        Ok(out) => add_hits(session, at, terms, &[i], &out, &mut hits)?,
-                        Err(Error::OutputTooLarge) => common.push(word.to_owned()),
-                        Err(e) => return Err(e),
-                    }
+    match grep(session, at, terms) {
+        Ok(out) => add_hits(session, at, terms, 0..terms.len(), &out, &mut hits)?,
+        Err(Error::OutputTooLarge) => {
+            // 상한을 넘겨 끊은 호출은 읽은 것으로 세지 않아 남은 몫이 그대로임
+            for i in 0..terms.len() {
+                match grep(session, at, &terms[i..=i]) {
+                    Ok(out) => add_hits(session, at, terms, i..i + 1, &out, &mut hits)?,
+                    Err(Error::OutputTooLarge) => common.push(terms[i].clone()),
+                    Err(e) => return Err(e),
                 }
             }
-            Err(e) => return Err(e),
         }
+        Err(e) => return Err(e),
     }
     Ok((hits, common))
 }
 
-fn has_case(term: &str) -> bool {
-    term.chars()
-        .any(|c| c.to_lowercase().ne([c]) || c.to_uppercase().ne([c]))
-}
-
-fn grep(
-    session: &Session,
-    at: &CommitId,
-    words: &[&str],
-    ignore_case: bool,
-) -> Result<Vec<u8>, Error> {
+fn grep(session: &Session, at: &CommitId, terms: &[String]) -> Result<Vec<u8>, Error> {
     let mut args = vec![
         "grep",
         "-n",
         "-I",
         "-z",
+        "-i",
         "-F",
         "--no-color",
         "--no-column",
         "--no-textconv",
         "--no-recurse-submodules",
     ];
-    if ignore_case {
-        args.push("-i");
+    // 괄호로 묶으면 `git grep`이 줄마다 견줌. 묶지 않으면 걸릴 줄을 미리 건너뛰어 찾는데, 한
+    // 낱말이 매 줄에 있고 다른 낱말이 없는 큰 파일에서 파일 크기의 제곱으로 느려짐
+    args.push("(");
+    for term in terms {
+        args.extend(["-e", term]);
     }
-    for word in words {
-        args.extend(["-e", word]);
-    }
-    args.extend([at.as_str(), "--"]);
+    args.extend([")", at.as_str(), "--"]);
     let out = session.output(&args)?;
     // 1은 찾은 것이 없음
     if !matches!(out.status.code(), Some(0 | 1)) {
@@ -451,14 +432,11 @@ fn add_hits(
     session: &Session,
     at: &CommitId,
     terms: &[String],
-    asked: &[usize],
+    asked: std::ops::Range<usize>,
     out: &[u8],
     hits: &mut Hits,
 ) -> Result<(), Error> {
-    let lower: Vec<(usize, String)> = asked
-        .iter()
-        .map(|&i| (i, terms[i].to_lowercase()))
-        .collect();
+    let lower: Vec<(usize, String)> = asked.map(|i| (i, terms[i].to_lowercase())).collect();
     let prefix = format!("{}:", at.as_str());
     for record in out.split(|b| *b == b'\n') {
         session.check_time()?;
@@ -949,32 +927,6 @@ mod tests {
         let found = repo.find_messages(&at, &terms, 10, &whole).unwrap();
         assert_eq!(found[0].text.len(), 1000);
         assert!(!found[0].text.contains("secret"), "{}", found[0].text);
-    }
-
-    /// 대소문자가 있는 글자가 든 낱말은 섞여 있어도 대소문자를 가리지 않고, 없는 낱말도 함께 찾음
-    #[test]
-    fn words_with_and_without_case_are_both_found() {
-        let dir = tempfile::tempdir().unwrap();
-        let d = dir.path();
-        git(d, &["init", "-q", "-b", "main"]);
-        for (name, text) in [
-            ("a.txt", "MAX_Retry\n"),
-            ("b.txt", "재시도 횟수\n"),
-            ("c.txt", "결제API 주소\n"),
-        ] {
-            std::fs::write(d.join(name), text).unwrap();
-        }
-        git(d, &["add", "-A"]);
-        git(d, &["commit", "-q", "-m", "c"]);
-        let repo = Repo::open(d).unwrap();
-        let at = head(&repo, d);
-        let terms = ["max_retry", "재시도", "결제api"].map(str::to_owned);
-        let found = repo.find_lines(&at, &terms, 10, AS_IS).unwrap();
-        let mut paths: Vec<&str> = found.snippets.iter().map(|s| s.path.as_str()).collect();
-        paths.sort_unstable();
-        assert_eq!(paths, ["a.txt", "b.txt", "c.txt"]);
-        assert!(super::has_case("결제api") && super::has_case("É"));
-        assert!(!super::has_case("재시도_3회") && !super::has_case("30"));
     }
 
     /// 흔한 낱말 하나 때문에 검색 전체가 끝나지 않음
