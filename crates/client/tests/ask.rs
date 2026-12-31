@@ -1334,6 +1334,157 @@ fn a_forked_codex_session_does_not_cut_the_one_it_came_from() {
     assert!(!out.contains(BROKEN), "{out}");
 }
 
+/// 세션 가운데 다른 저장소로 옮겨 가 한 말은 쓰지 않음. 세션을 시작한 폴더로 정하지 않음
+#[test]
+fn a_codex_session_that_moves_to_another_repository_leaves_those_words_out() {
+    let f = Fixture::new();
+    let other = f.dir.path().join("repo-private");
+    fs::create_dir(&other).unwrap();
+    git(&other, &["init", "-q"]);
+    f.codex_record("aaaa", None, &[(1, "BACKOFF 여기말")]);
+    let file = f
+        .dir
+        .path()
+        .join(".codex/sessions/2026/12/01/rollout-2026-12-01T10-00-00-aaaa.jsonl");
+    let mut body = fs::read_to_string(&file).unwrap();
+    for (cwd, text) in [(other.to_str().unwrap(), "저쪽말"), (&f.work(), "돌아온말")] {
+        let turn = json!({"timestamp": AT, "ordinal": 7, "type": "turn_context",
+                          "payload": {"cwd": cwd}});
+        let words = json!({"timestamp": AT, "ordinal": 8, "type": "event_msg",
+            "payload": {"type": "item_completed", "item": {"type": "AgentMessage",
+                "content": [{"type": "Text", "text": format!("BACKOFF {text}")}]}}});
+        body.push_str(&format!("{turn}\n{words}\n"));
+    }
+    fs::write(&file, body).unwrap();
+    let (all, _) = asked_with_records(&f);
+    assert!(all.contains("여기말") && all.contains("돌아온말"), "{all}");
+    assert!(!all.contains("저쪽말"), "{all}");
+}
+
+/// 이름이 이 저장소의 이름으로 시작하는 옆 저장소의 기록은 답과 화면 어디에도 나오지 않음
+#[test]
+fn a_neighbour_whose_name_starts_the_same_is_another_repository() {
+    let f = Fixture::new();
+    let other = f.dir.path().join("repo-private");
+    fs::create_dir(&other).unwrap();
+    git(&other, &["init", "-q"]);
+    let other = other.canonicalize().unwrap();
+    f.claude_record("s-1", &[said(&f.work(), AT, "BACKOFF 여기말")]);
+    let folder: String = other
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let dir = f.dir.path().join(".claude/projects").join(folder);
+    fs::create_dir_all(&dir).unwrap();
+    let row = said(other.to_str().unwrap(), AT, "BACKOFF 저쪽말");
+    fs::write(dir.join("s-2.jsonl"), format!("{row}\n")).unwrap();
+    let ai = f.ai(&[&[init(), backoff()], &[init(), claims(&[])]]);
+    let (_, out, err) = f.run(&ai, &["--records", WHY]);
+    let all = everything(&f, &out);
+    assert!(all.contains("여기말"), "{all}");
+    assert!(
+        !all.contains("저쪽말") && !err.contains("저쪽말"),
+        "{all}{err}"
+    );
+}
+
+/// 까닭을 물어 기록까지 보냈는데 그 답을 받지 못하면, 저장소의 답이 기록까지 본 답처럼
+/// 보이지 않게 함
+#[test]
+fn a_lost_answer_from_records_is_said_beside_the_answer_from_the_repository() {
+    let why = "MAX_RETRY는 왜 3이야?";
+    let over = json!({"type": "result", "subtype": "error_max_budget_usd", "is_error": true,
+                      "total_cost_usd": 0.02});
+    for (last, wanted) in [
+        (over, "비용 상한에 닿음"),
+        (
+            claims(&[("MAX_RETRY는 9번이에요.", &[1])]),
+            "답은 있었으나 근거 확인에 걸려 뺌",
+        ),
+        (claims(&[]), "찾은 근거로는 알 수 없음"),
+    ] {
+        let f = Fixture::new();
+        f.claude_record(
+            "s-1",
+            &[said(&f.work(), AT, "MAX_RETRY는 결제사 제한 때문")],
+        );
+        let ai = f.ai(&[
+            &[init(), terms()],
+            &[init(), claims(&[RIGHT])],
+            &[init(), last],
+        ]);
+        let (code, out, err) = f.run(&ai, &["--records", "--fetched", why]);
+        assert_eq!(code, UNDECIDED, "{out}{err}");
+        assert!(out.contains(RIGHT.0), "{out}");
+        assert!(
+            out.contains(&format!("기록을 더해 다시 물은 답은 쓰지 못함: {wanted}")),
+            "{out}"
+        );
+    }
+}
+
+/// 기록 폴더를 읽지 못한 것과 기록이 없는 것을 가림
+#[test]
+fn a_record_folder_that_cannot_be_read_is_said_on_the_screen() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.claude_record("s-1", &[said(&f.work(), AT, "BACKOFF 여기말")]);
+    f.codex_record("aaaa", None, &[(1, "BACKOFF 저기말")]);
+    let folders = [".claude/projects", ".codex/sessions/2026/12"].map(|d| f.dir.path().join(d));
+    let set = |mode| {
+        for d in &folders {
+            fs::set_permissions(d, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    set(0o000);
+    // root는 권한과 상관없이 읽음
+    let shut = fs::read_dir(&folders[0]).is_err();
+    let (_, out) = asked_with_records(&f);
+    set(0o755);
+    if shut {
+        assert!(out.contains("열지 못한 기록 폴더 2개"), "{out}");
+    }
+}
+
+/// 다른 저장소에서 시작한 Codex 기록은 첫 줄만 보고 열지 않음
+#[test]
+fn a_codex_record_started_in_another_repository_is_not_opened() {
+    let f = Fixture::new();
+    let other = f.dir.path().join("repo-private");
+    fs::create_dir(&other).unwrap();
+    git(&other, &["init", "-q"]);
+    f.codex_record("eeee", None, &[(1, "BACKOFF 저쪽말")]);
+    let file = f
+        .dir
+        .path()
+        .join(".codex/sessions/2026/12/01/rollout-2026-12-01T10-00-00-eeee.jsonl");
+    let body = fs::read_to_string(&file).unwrap();
+    let moved = body.replace(&f.work(), other.to_str().unwrap());
+    assert_ne!(body, moved);
+    fs::write(&file, moved).unwrap();
+    f.codex_record("aaaa", None, &[(1, "BACKOFF 여기말")]);
+    let (all, out) = asked_with_records(&f);
+    assert!(all.contains("여기말") && !all.contains("저쪽말"), "{all}");
+    assert!(out.contains("기록 파일 1개를 읽음"), "{out}");
+}
+
+/// 압축된 파일은 첫 줄도 읽지 못해 어느 저장소의 것인지 모름
+#[test]
+fn compressed_codex_files_are_counted_on_the_screen() {
+    let f = Fixture::new();
+    f.codex_record("aaaa", None, &[(1, "BACKOFF 여기말")]);
+    let dir = f.dir.path().join(".codex/sessions/2026/12/01");
+    fs::write(dir.join("rollout-2026-12-01T09-00-00-eeee.jsonl.zst"), "z").unwrap();
+    let (all, out) = asked_with_records(&f);
+    assert!(all.contains("여기말"), "{all}");
+    assert!(
+        out.contains("압축돼 읽지 않은 Codex 기록 파일 1개"),
+        "{out}"
+    );
+}
+
 /// 긴 한 줄에서도 조각에 찾은 낱말이 있고 상한을 넘지 않음
 #[test]
 fn an_excerpt_of_a_long_line_holds_the_word_it_was_found_by() {

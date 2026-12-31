@@ -1,6 +1,7 @@
 //! `scripts/measure-ask.py`를 지어낸 AI로 시험함. 진짜 AI는 부르지 않음. python3이 필요함
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -64,6 +65,9 @@ fn measure(top: &Path, args: &[&str]) -> (i32, String, String) {
         .arg(top.join("claude"))
         .args(args)
         .env("PYTHONUTF8", "1")
+        // 이 컴퓨터의 진짜 기록을 열지 않게 함
+        .env("CLAUDE_CONFIG_DIR", top.join("config"))
+        .env("CODEX_HOME", top.join("codex"))
         .output()
         .unwrap();
     (
@@ -101,6 +105,50 @@ fn both_ways_are_asked_and_counted_side_by_side() {
     for hidden in ["검사는", "make check", here] {
         assert!(!out.contains(hidden), "{hidden}\n{out}");
     }
+}
+
+/// 기록을 켜고 끈 것을 견줌. 채점할 화면은 남기되 남이 읽지 못하는 새 폴더에만
+#[test]
+fn records_are_compared_and_the_screens_are_kept_only_in_a_new_private_folder() {
+    let ai = AI.replace("CONTRIBUTING*", "'\"record\"'*").replace(
+        r#"{"text":"9번 돌려요.","evidence":[1]}"#,
+        r#"{"text":"check","evidence":[1]}"#,
+    );
+    let top = folder(&ai);
+    fs::write(top.path().join("questions"), "검사는?\n").unwrap();
+    let here = top.path().join("repo").canonicalize().unwrap();
+    let here = here.to_str().unwrap();
+    let name = here.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let records = top.path().join("config/projects").join(name);
+    fs::create_dir_all(&records).unwrap();
+    let said = format!(
+        r#"{{"type":"user","version":"2.1.358","sessionId":"s","uuid":"u","timestamp":"2026-12-01T10:00:00Z","cwd":"{here}","isSidechain":false,"promptSource":"sdk","message":{{"role":"user","content":"MAX_RETRY 뒤에 make check"}}}}"#
+    );
+    fs::write(records.join("s.jsonl"), said + "\n").unwrap();
+    let args = ["--compare", "records", "--repeat", "1", "--budget", "1"];
+    let args = [&args[..], &["--answers", "answers"]].concat();
+    let (code, out, err) = measure(top.path(), &args);
+    assert_eq!(code, 0, "{out}{err}");
+    for wanted in [
+        "| 질문 | 내 기록 | 답이 나옴 |",
+        "| Q1 | 끔 | 0/1 | 0 | 0 | $0.0200 | ",
+        "| Q1 | 켬 | 1/1 | 2 | 0 | $0.0300 | ",
+        "| Q1 | 켬 | 1 | 기록 |",
+    ] {
+        assert!(out.contains(wanted), "{wanted}\n{out}");
+    }
+    assert!(!out.contains("make check"), "{out}");
+    let answers = top.path().join("answers");
+    let kept = fs::read_to_string(answers.join("Q1-켬-1.txt")).unwrap();
+    assert!(kept.contains("make check를 돌려요."), "{kept}");
+    assert!(answers.join("Q1-끔-1.txt").is_file());
+    let mode = fs::metadata(&answers).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "{mode:o}");
+    // 앞서 남긴 것을 덮지 않고, 부르기 전에 그침
+    let before = calls(top.path());
+    let (code, _, err) = measure(top.path(), &args);
+    assert_eq!(code, 2, "{err}");
+    assert_eq!(calls(top.path()), before);
 }
 
 #[test]

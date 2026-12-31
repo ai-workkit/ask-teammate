@@ -6,6 +6,7 @@
 use askt_agents::{Error, Event, HistoryBase, Limits, Record, Tool, What, claude, codex};
 use askt_evidence::{Mask, Repo, has_private_key};
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -37,6 +38,10 @@ pub struct Search {
     pub unread: usize,
     /// 되감은 자리를 알 수 없어 뺀 Codex 파일 수
     pub unplaced: usize,
+    /// 압축돼 읽지 않은 Codex 파일 수. 첫 줄도 읽지 못해 어느 저장소의 것인지 모름
+    pub packed: usize,
+    /// 있는데 열지 못한 폴더 수
+    pub shut: usize,
     /// 개인 키 머리말이 있어 뺀 말의 수
     pub keyed: usize,
 }
@@ -91,11 +96,16 @@ fn file(tool: Tool, path: PathBuf) -> Option<File> {
     })
 }
 
-fn entries(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| Some(e.ok()?.path()))
+/// 폴더 안의 것. 폴더가 아니면 비어 있고, 열지 못하면 `shut`에 셈
+fn entries(dir: &Path, shut: &mut usize) -> Vec<PathBuf> {
+    let read = std::fs::read_dir(dir).and_then(|all| all.map(|e| Ok(e?.path())).collect());
+    read.unwrap_or_else(|e| {
+        *shut += usize::from(!matches!(
+            e.kind(),
+            ErrorKind::NotADirectory | ErrorKind::NotFound
+        ));
+        Vec::new()
+    })
 }
 
 /// Claude Code가 작업 폴더의 경로로 짓는 폴더 이름. 영문과 숫자가 아닌 글자는 `-`
@@ -111,9 +121,10 @@ fn project_name(dir: &Path) -> String {
 
 /// 이름이 이 저장소의 작업 폴더나 그 안에서 시작한 것처럼 보이는 폴더의 파일만 고름.
 /// 다른 프로젝트의 기록은 열지 않음
-fn claude_files(root: &Path, repo: &Repo) -> Vec<File> {
+fn claude_files(root: &Path, repo: &Repo, shut: &mut usize) -> Vec<File> {
     let names: Vec<String> = repo.work_dirs().iter().map(|d| project_name(d)).collect();
-    entries(root)
+    entries(root, shut)
+        .into_iter()
         .filter(|dir| {
             let name = dir.file_name().unwrap_or_default().to_string_lossy();
             names.iter().any(|mine| {
@@ -121,7 +132,7 @@ fn claude_files(root: &Path, repo: &Repo) -> Vec<File> {
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
             })
         })
-        .flat_map(|dir| entries(&dir))
+        .flat_map(|dir| entries(&dir, shut))
         .filter_map(|path| file(Tool::ClaudeCode, path))
         .collect()
 }
@@ -161,7 +172,10 @@ fn codex_files(root: &Path, repo: &Repo, deadline: Instant, search: &mut Search)
     let mut paths = vec![root.to_owned()];
     // 연, 월, 일 아래의 파일
     for _ in 0..4 {
-        paths = paths.iter().flat_map(|d| entries(d)).collect();
+        paths = paths
+            .iter()
+            .flat_map(|d| entries(d, &mut search.shut))
+            .collect();
     }
     let mine = |head: &codex::Head| repo.owns(Path::new(&head.cwd));
     let mut rollouts = Vec::new();
@@ -177,6 +191,7 @@ fn codex_files(root: &Path, repo: &Repo, deadline: Instant, search: &mut Search)
             search.unread += usize::from(head.is_none());
             head
         } else {
+            search.packed += usize::from(path.extension().is_some_and(|e| e == "zst"));
             None
         };
         match rollout_name(&path) {
@@ -303,7 +318,7 @@ pub fn search(
 ) -> Search {
     let mut search = Search::default();
     let mut files = match &folders.claude {
-        Some(root) => claude_files(root, repo),
+        Some(root) => claude_files(root, repo, &mut search.shut),
         None => Vec::new(),
     };
     if let Some(root) = &folders.codex {

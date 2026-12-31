@@ -687,6 +687,25 @@ struct Outcome {
     stopped: Option<String>,
     /// 기록을 열었으면 읽은 것
     records: Option<records::Search>,
+    /// 저장소로는 답했고 기록을 더해 다시 물은 답은 쓰지 못한 까닭
+    lost: Option<String>,
+}
+
+impl Outcome {
+    /// 남은 문장이 없는 까닭
+    fn why_empty(&self) -> &str {
+        self.stopped.as_deref().unwrap_or({
+            if !self.dropped.is_empty() {
+                "답은 있었으나 근거 확인에 걸려 뺌"
+            } else if self.found.is_empty() && !self.common.is_empty() {
+                "너무 흔한 검색어를 빼서 근거를 찾지 못함"
+            } else if self.found.is_empty() {
+                "근거를 찾지 못함"
+            } else {
+                "찾은 근거로는 알 수 없음"
+            }
+        })
+    }
 }
 
 fn answer(o: &Options) -> Result<(u8, String), Failure> {
@@ -730,19 +749,7 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
     });
     let status = Status::lowest(outcome.claims.iter().map(|c| &c.status));
     if outcome.claims.is_empty() {
-        let why = outcome
-            .stopped
-            .as_deref()
-            .unwrap_or(if !outcome.dropped.is_empty() {
-                "답은 있었으나 근거 확인에 걸려 뺌"
-            } else if outcome.found.is_empty() && !outcome.common.is_empty() {
-                "너무 흔한 검색어를 빼서 근거를 찾지 못함"
-            } else if outcome.found.is_empty() {
-                "근거를 찾지 못함"
-            } else {
-                "찾은 근거로는 알 수 없음"
-            });
-        let _ = writeln!(out, "  모름: {}", clean(why));
+        let _ = writeln!(out, "  모름: {}", clean(outcome.why_empty()));
     }
     let mut cited = BTreeSet::new();
     for claim in &outcome.claims {
@@ -833,6 +840,16 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
     }
     if let Some(r) = &outcome.records {
         let _ = writeln!(out, "\n  기록 파일 {}개를 읽음", r.read);
+        if let Some(why) = &outcome.lost {
+            let _ = writeln!(
+                out,
+                "  기록을 더해 다시 물은 답은 쓰지 못함: {}. 위의 답은 저장소만 본 것",
+                clean(why)
+            );
+        }
+        if r.shut > 0 {
+            let _ = writeln!(out, "  열지 못한 기록 폴더 {}개", r.shut);
+        }
         if r.unread > 0 {
             let _ = writeln!(
                 out,
@@ -845,6 +862,13 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
                 out,
                 "  되감은 자리를 알 수 없어 뺀 Codex 기록 파일 {}개",
                 r.unplaced
+            );
+        }
+        if r.packed > 0 {
+            let _ = writeln!(
+                out,
+                "  압축돼 읽지 않은 Codex 기록 파일 {}개. 이 저장소의 대화가 들었는지 모름",
+                r.packed
             );
         }
         if r.keyed > 0 {
@@ -1015,6 +1039,7 @@ fn think(
         common: Vec::new(),
         stopped: None,
         records: None,
+        lost: None,
     };
     // 저장소를 읽는 일도 남은 시간 안에서만 함
     let judge = Judge {
@@ -1230,6 +1255,7 @@ impl Asked<'_> {
             common: outcome.common.clone(),
             stopped: None,
             records: None,
+            lost: None,
         };
         self.round(items, spent, &mut second)?;
         if !second.claims.is_empty() {
@@ -1241,6 +1267,8 @@ impl Asked<'_> {
             }
             outcome.stopped = second.stopped;
             outcome.found = second.found;
+        } else {
+            outcome.lost = Some(second.why_empty().to_owned());
         }
         Ok(())
     }
