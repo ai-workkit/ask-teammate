@@ -460,6 +460,15 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             format!(r"(?i)aws_?secret_?access_?key[\x22']?{SP}*[:=]{SP}*[\x22']?(?P<v>[A-Za-z0-9/+]{{40}})"),
             Check::None,
         ),
+        // 위 두 자리의 값이 40자보다 길면 붙은 글자까지 끝까지. 위 규칙을 늘리면 긴 값이 삼킨
+        // 다음 이름을 놓칠 수 있어 따로 둠
+        rule(
+            "secret",
+            format!(
+                r"(?i)aws(?:{SP}+secret{SP}+access{SP}+key{SP}*\[[^\]\r\n]*\]:|_?secret_?access_?key[\x22']?{SP}*[:=]){SP}*[\x22']?(?P<v>[A-Za-z0-9/+]{{41,}}{C}*)"
+            ),
+            Check::None,
+        ),
         rule(
             "secret",
             r"(?i)[?&](?:key|sig|signature|x-amz-signature|x-goog-signature)=(?P<v>[A-Za-z0-9%+/=_-]{12,})".into(),

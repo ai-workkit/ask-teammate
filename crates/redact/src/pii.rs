@@ -190,9 +190,9 @@ fn digits_beside_dates(text: &str, from: usize, to: usize) -> usize {
     digits + count(&text[counted..to])
 }
 
-/// 국제 번호는 숫자가 9개 이상. 점으로만 끊은 것은 소수와 가리려고 점이 셋 이상
+/// 국제 번호는 숫자가 9개 이상. 전각 같은 다른 숫자도 셈. 점으로만 끊은 것은 소수와 가리려고 점이 셋 이상
 fn international(number: &str) -> bool {
-    let digits = number.bytes().filter(u8::is_ascii_digit).count();
+    let digits = number.chars().filter(|c| c.is_numeric()).count();
     let dotted = number
         .bytes()
         .all(|b| b == b'+' || b == b'.' || b.is_ascii_digit())

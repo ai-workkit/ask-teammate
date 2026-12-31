@@ -601,3 +601,41 @@ fn wide_digits_after_an_added_date_count() {
     let short = format!("{head}{}", wide("123456"));
     assert_masked(&[(short.clone(), short)]);
 }
+
+/// 국제 번호도 날짜 뒤의 번호처럼 전각 숫자를 셈
+#[test]
+fn wide_digits_in_an_international_number_count() {
+    let phone = "[가림:phone]";
+    let rest = ["10", "2345", "6789"];
+    let dashed = rest.map(wide).join("-");
+    assert_masked(&[
+        (format!("+82-{dashed}"), phone.to_owned()),
+        (
+            format!("+82 {}", rest.map(wide).join(" ")),
+            phone.to_owned(),
+        ),
+        (format!("+82{}", wide(&rest.concat())), phone.to_owned()),
+        // 뒤 네 자리만 전각
+        (format!("+82-10-2345-{}", wide("6789")), phone.to_owned()),
+        (format!("전화 +82-{dashed} 끝"), format!("전화 {phone} 끝")),
+    ]);
+    // 여덟 자리까지는 보통 숫자처럼 남음
+    let short = format!("+8{}", wide("2345678"));
+    assert_masked(&[(short.clone(), short)]);
+}
+
+/// 날짜 앞의 붙은 글자를 볼 때 여러 바이트 글자의 가운데를 자르지 않음
+#[test]
+fn a_date_after_wide_characters_is_read_whole() {
+    let head = "+2026-12-30";
+    for blank in ["\u{3000}", "\u{a0}", "\u{202f}"] {
+        // 날짜 두 개뿐이면 남음
+        let dates = format!("{head}{blank}{}{blank}2026-12-31", wide("1"));
+        // 날짜 밖의 숫자가 일곱 개면 가림
+        let number = format!("{head}{blank}{}{blank}2026-12-31", wide("1234567"));
+        assert_masked(&[
+            (dates.clone(), dates),
+            (number, format!("{head}{blank}{}", "[가림:phone]")),
+        ]);
+    }
+}
