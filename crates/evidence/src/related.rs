@@ -509,7 +509,7 @@ impl History {
         let mut order = Vec::new();
         let mut scanned = HashSet::new();
         for (r, check) in evidence {
-            let since = match repo.resolve_commit(&r.commit) {
+            let since = match repo.resolve_near(&r.commit, &self.target) {
                 Ok(Some(since)) => since,
                 Ok(None) | Err(Error::Timeout | Error::OutputTooLarge) => {
                     complete = false;
@@ -620,6 +620,17 @@ pub fn related_to_claim(
 type Hits = Vec<(String, BTreeSet<String>)>;
 
 fn scan(repo: &Session, range: &Range, target: &CommitId, wanted: Wanted) -> Result<Scan, Error> {
+    // 지금 커밋 뒤의 커밋은 없음
+    if matches!(range, Range::Since(since) if since == target) {
+        repo.check_time()?;
+        return Ok(Scan {
+            wanted,
+            bytes: [0, 0],
+            order: Vec::new(),
+            hits: HashMap::new(),
+            all: true,
+        });
+    }
     let (command, ends) = match range {
         // 병합 커밋은 부모마다 견줌. 한쪽을 그대로 고른 병합도 드러남
         Range::Since(since) => (

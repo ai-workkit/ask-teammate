@@ -5,9 +5,36 @@ use crate::git::{CommitId, Error, Session};
 /// 한 커밋에서 따라가던 파일에 일어난 일
 pub(crate) struct Step {
     pub commit: String,
-    pub before: String,
     /// 지웠으면 `None`
     pub after: Option<String>,
+    /// 첫 부모에서와 이 커밋에서의 blob. 일반 파일이 아니면 `None`
+    pub old: Option<String>,
+    pub new: Option<String>,
+}
+
+/// `--raw`의 `옛모드 새모드 옛blob 새blob 상태`
+struct Raw {
+    old: Option<String>,
+    new: Option<String>,
+    status: String,
+}
+
+impl Raw {
+    fn parse(meta: &str) -> Self {
+        let mut meta = meta.split(' ');
+        let (old_mode, new_mode) = (meta.next(), meta.next());
+        let (old, new) = (meta.next(), meta.next());
+        let file = |mode: Option<&str>, id: Option<&str>| {
+            matches!(mode, Some("100644" | "100755"))
+                .then(|| id.map(str::to_owned))
+                .flatten()
+        };
+        Self {
+            old: file(old_mode, old),
+            new: file(new_mode, new),
+            status: meta.next().unwrap_or_default().to_owned(),
+        }
+    }
 }
 
 /// 커밋 하나가 파일 하나에 한 일
@@ -62,25 +89,16 @@ pub(crate) fn changes(
                 new: None,
             });
         } else if let Some(meta) = token.strip_prefix(':') {
-            // `옛모드 새모드 옛blob 새blob 상태`
             let Some(at) = tokens.next() else { break };
             let Some(change) = changes.last_mut() else {
                 continue;
             };
-            let mut meta = meta.split(' ');
-            let (old_mode, new_mode) = (meta.next(), meta.next());
-            let (old, new) = (meta.next(), meta.next());
             // 폴더였던 때의 아래 파일은 이 파일이 아님
             if *at != *path {
                 continue;
             }
-            let file = |mode: Option<&str>, id: Option<&str>| {
-                matches!(mode, Some("100644" | "100755"))
-                    .then(|| id.map(str::to_owned))
-                    .flatten()
-            };
-            change.old = file(old_mode, old);
-            change.new = file(new_mode, new);
+            let raw = Raw::parse(meta);
+            (change.old, change.new) = (raw.old, raw.new);
         }
     }
     Ok(changes)
@@ -125,6 +143,11 @@ pub(crate) fn follow(
     to: &CommitId,
     path: &str,
 ) -> Result<Vec<Step>, Error> {
+    // 뒤의 커밋이 없음
+    if from == to {
+        repo.check_time()?;
+        return Ok(Vec::new());
+    }
     let range = format!("{}..{}", from.as_str(), to.as_str());
     let out = repo.run(&[
         "log",
@@ -134,7 +157,8 @@ pub(crate) fn follow(
         "-z",
         "--format=%x01%H",
         "-M",
-        "--name-status",
+        "--raw",
+        "--no-abbrev",
         "--no-ext-diff",
         "--no-textconv",
         "--ignore-submodules=all",
@@ -154,10 +178,12 @@ pub(crate) fn follow(
             commit = hash.to_owned();
             continue;
         }
-        if token.is_empty() {
+        let Some(meta) = token.strip_prefix(':') else {
             continue;
-        }
-        let renames = token.starts_with('R') || token.starts_with('C');
+        };
+        let raw = Raw::parse(meta);
+        let status = |s: char| raw.status.starts_with(s);
+        let renames = status('R') || status('C');
         let Some(old) = tokens.next() else { break };
         let new = if renames {
             tokens.next()
@@ -166,17 +192,18 @@ pub(crate) fn follow(
         };
         let Some(new) = new else { break };
         match &current {
-            Some(c) if *c == old && !token.starts_with('C') => {
-                let after = (!token.starts_with('D')).then(|| new.into_owned());
+            Some(c) if *c == old && !status('C') => {
+                let after = (!status('D')).then(|| new.into_owned());
                 steps.push(Step {
                     commit: commit.clone(),
-                    before: c.clone(),
                     after: after.clone(),
+                    old: raw.old,
+                    new: raw.new,
                 });
                 current = after;
             }
             // 지운 뒤 같은 이름이 다시 생기면 그 파일을 이어서 봄
-            None if token.starts_with('A') && *new == *path => current = Some(path.to_owned()),
+            None if status('A') && *new == *path => current = Some(path.to_owned()),
             _ => {}
         }
     }

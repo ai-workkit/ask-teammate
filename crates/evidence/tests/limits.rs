@@ -50,15 +50,11 @@ fn a_large_file_of_one_repeated_line() {
     assert_ne!(got.state, Changed);
 }
 
-/// 이름을 여러 번 바꾸고 고친 파일. 판정 한 번에 git을 수백 번 부름
+/// 백 번 고친 파일
 fn long_history() -> (Fixture, String) {
     let f = Fixture::new();
-    f.write("a", "keep\nvalue = 0\n");
-    let c = f.commit("처음");
-    for i in 1..=100 {
-        f.write("a", &format!("keep\nvalue = {i}\n"));
-        f.commit("올림");
-    }
+    let versions: Vec<_> = (0..=100).map(|i| format!("keep\nvalue = {i}\n")).collect();
+    let c = f.versions("a", &versions);
     (f, c)
 }
 
