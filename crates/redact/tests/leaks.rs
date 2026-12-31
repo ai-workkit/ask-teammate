@@ -869,3 +869,23 @@ fn aws_configure_answer_is_masked() {
         assert!(!r.text(&text).contains(&parts[0]), "{blank:?}");
     }
 }
+
+/// 40자를 넘는 답도 끝까지 가림. 글자만이라 다른 규칙이 뒤를 가려 주지 않음
+#[test]
+fn long_aws_answers_are_masked_to_the_end() {
+    let r = Redactor::new::<&str>([]);
+    for extra in [1, 4, 12, 40, 90] {
+        let value = format!("{}{}", "qwertyuiop".repeat(4), "Z".repeat(extra));
+        for head in ["AWS Secret Access Key [None]: ", "aws_secret_access_key = "] {
+            let masked = r.text(&format!("{head}{value}\nDefault region name [None]: x"));
+            assert_eq!(
+                masked,
+                format!("{head}[가림:secret]\nDefault region name [None]: x"),
+                "{extra}"
+            );
+            // 뒤에 다른 글자가 붙어도 남기지 않음
+            let masked = r.text(&format!("{head}{value}６"));
+            assert_eq!(masked, format!("{head}[가림:secret]"), "{extra}");
+        }
+    }
+}
