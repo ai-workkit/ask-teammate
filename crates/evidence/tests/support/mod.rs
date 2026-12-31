@@ -3,8 +3,9 @@
 #![allow(dead_code)]
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub struct Fixture {
     pub dir: tempfile::TempDir,
@@ -53,6 +54,36 @@ impl Fixture {
         self.git(&["add", "-A"]);
         self.git(&["commit", "-q", "--allow-empty", "-m", message]);
         self.head()
+    }
+
+    /// 파일 `path`의 판마다 커밋 하나를 `main`에 쌓고 처음 커밋을 돌려줌. 작업 폴더에는 쓰지 않음.
+    /// 커밋이 많아도 git을 두 번만 띄움
+    pub fn versions(&self, path: &str, contents: &[String]) -> String {
+        let mut stream = String::new();
+        for (i, content) in contents.iter().enumerate() {
+            stream += &format!(
+                "commit refs/heads/main\nmark :{}\ncommitter t <t@example.invalid> {i} +0000\n\
+                 data 1\nc\nM 100644 inline {path}\ndata {}\n{content}\n",
+                i + 1,
+                content.len()
+            );
+        }
+        stream += "get-mark :1\n";
+        let mut import = Command::new("git")
+            .current_dir(self.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = import.stdin.take().unwrap();
+        stdin.write_all(stream.as_bytes()).unwrap();
+        drop(stdin);
+        let out = import.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
 
     pub fn head(&self) -> String {

@@ -10,6 +10,10 @@ mod other;
 mod related;
 mod verdict;
 
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
+
 pub use code::{Anchor, Anchors, CodeCheck, CodeRef, Unverifiable, check_code, check_code_with};
 pub use find::{Lines, Mask, Message, Snippet, has_private_key, is_secret_path};
 pub use git::{CommitId, Error, Limits, Repo};

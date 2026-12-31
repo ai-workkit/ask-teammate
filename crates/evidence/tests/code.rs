@@ -115,6 +115,25 @@ fn changed_value_names_the_commit_that_changed_it() {
     assert_eq!(got.changed_by, [bump], "줄을 바꾼 커밋만");
 }
 
+/// 링크가 가리키는 글이 근거 줄과 같아도 파일의 줄이 아님
+#[test]
+fn a_file_replaced_by_a_link_lost_its_lines_there() {
+    let (f, _) = setup();
+    f.write("a", "value\n");
+    let c = f.commit("파일");
+    f.remove("a");
+    std::os::unix::fs::symlink("value", f.path().join("a")).unwrap();
+    let link = f.commit("링크로");
+    f.remove("a");
+    f.write("a", "other\n");
+    f.commit("다시 파일로");
+    let mut r = evidence(&c, [1, 1], None);
+    r.path = "a".into();
+    let got = check(&f, &r);
+    assert_eq!(got.state, Changed);
+    assert_eq!(got.changed_by, [link]);
+}
+
 #[test]
 fn change_then_revert_is_same() {
     let (f, c) = setup();

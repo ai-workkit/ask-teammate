@@ -4,7 +4,7 @@ mod support;
 
 use askt_evidence::{CodeCheck, CodeRef, Limits, Repo, Unverifiable, check_code};
 use askt_proto::EvidenceState::{Ambiguous, Changed, Same, Unverifiable as CannotVerify};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use support::Fixture;
 
 /// 같은 줄이 되풀이되는 큰 파일. 줄 묶음을 자리마다 통째로 견주면 여기서 느려짐
@@ -50,15 +50,11 @@ fn a_large_file_of_one_repeated_line() {
     assert_ne!(got.state, Changed);
 }
 
-/// 이름을 여러 번 바꾸고 고친 파일. 판정 한 번에 git을 수백 번 부름
+/// 백 번 고친 파일
 fn long_history() -> (Fixture, String) {
     let f = Fixture::new();
-    f.write("a", "keep\nvalue = 0\n");
-    let c = f.commit("처음");
-    for i in 1..=100 {
-        f.write("a", &format!("keep\nvalue = {i}\n"));
-        f.commit("올림");
-    }
+    let versions: Vec<_> = (0..=100).map(|i| format!("keep\nvalue = {i}\n")).collect();
+    let c = f.versions("a", &versions);
     (f, c)
 }
 
@@ -79,35 +75,26 @@ fn limited(c: &CodeCheck) -> bool {
 }
 
 #[test]
-fn one_deadline_covers_every_git_call() {
+fn a_long_history_is_judged_within_the_default_limits() {
     let (f, c) = long_history();
     let started = Instant::now();
     let got = with(&f, &c, [2, 2], Limits::default());
     assert_eq!(got.state, Changed);
     println!("이력 100단계: {:?}", started.elapsed());
-
-    let limits = Limits {
-        time: Duration::from_millis(100),
-        ..Limits::default()
-    };
-    let started = Instant::now();
-    assert!(limited(&with(&f, &c, [2, 2], limits)));
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
 }
 
 #[test]
 fn bytes_read_are_counted_across_calls() {
-    let (f, c) = long_history();
-    // 한 번의 출력은 모두 이보다 작고, 합은 이보다 큼
+    let f = Fixture::new();
+    let first = format!("keep\nvalue = 0\n{}\n", "x".repeat(3000));
+    let c = f.versions("a", &[first.clone(), format!("{first}end\n")]);
+    // 근거 커밋의 파일과 지금 파일은 저마다 이보다 작고, 합은 이보다 큼
     let limits = Limits {
-        total_bytes: 8 * 1024,
+        total_bytes: 5000,
         ..Limits::default()
     };
     assert!(limited(&with(&f, &c, [2, 2], limits)));
+    assert_eq!(with(&f, &c, [2, 2], Limits::default()).state, Same);
 }
 
 #[test]

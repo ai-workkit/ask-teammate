@@ -2,15 +2,17 @@
 
 use crate::enclosing::{Enclosing, enclosing};
 use crate::git::{Blob, CommitId, Error, Repo, Session, is_repo_path};
-use crate::history::{Step, changes, follow, renamed_from};
+use crate::history::{Change, Step, changes, follow, renamed_from};
 use askt_proto::{EvidenceState, Location};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 /// 근거로 삼는 줄의 수 상한(시작값)
 const MAX_LINES: u32 = 200;
 /// `changed_by`와 근거 줄을 넣은 커밋을 찾을 때 파일을 다시 읽는 커밋 수 상한
 const MAX_STEPS: usize = 200;
+/// 근거 줄을 넣은 커밋을 찾을 때 처음에 한 번에 읽는 커밋 수. 못 찾으면 갑절씩 늘림
+const FIRST_READ: usize = 4;
 /// 대신 삼을 커밋을 찾는 데 근거 하나가 쓰는 시간(시작값)
 const ANCHOR_TIME: Duration = Duration::from_secs(5);
 /// 판정 한 번에서 모든 근거가 합쳐 쓰는 시간(시작값)
@@ -47,11 +49,42 @@ impl Anchors {
             return Err(Error::OutputTooLarge);
         }
         let found = matches(repo, &content, snippet)?.len();
+        self.hold(repo, id.to_owned(), content);
+        Ok(found)
+    }
+
+    fn hold(&mut self, repo: &Session, id: String, content: Vec<u8>) {
+        let size = content.len() as u64;
         if self.held + size <= repo.limits().total_bytes {
             self.held += size;
-            self.blobs.insert(id.to_owned(), content);
+            self.blobs.insert(id, content);
         }
-        Ok(found)
+    }
+
+    /// 아직 두지 않은 blob을 한 번에 읽어 `snippet`이 있는 곳의 수를 `counted`에 담음
+    fn count_ahead(
+        &mut self,
+        repo: &Session,
+        changes: &[Change],
+        snippet: &[&[u8]],
+        counted: &mut HashMap<String, usize>,
+    ) -> Result<(), Error> {
+        let ids: BTreeSet<&str> = changes
+            .iter()
+            .flat_map(|c| [&c.old, &c.new])
+            .filter_map(|id| id.as_deref())
+            .filter(|id| !counted.contains_key(*id) && !self.blobs.contains_key(*id))
+            .collect();
+        let blobs = match repo.blobs(&ids.into_iter().collect::<Vec<_>>()) {
+            // 앞의 몇 개만으로 정해질 수 있어, 묶음이 크면 하나씩 읽음
+            Err(Error::OutputTooLarge) => return Ok(()),
+            blobs => blobs?,
+        };
+        for (id, content) in blobs {
+            counted.insert(id.clone(), matches(repo, &content, snippet)?.len());
+            self.hold(repo, id, content);
+        }
+        Ok(())
     }
 }
 
@@ -237,7 +270,7 @@ fn judge(
     let recorded = r.text.as_ref().map(|t| lines(t.as_bytes()));
 
     // 1. 근거 커밋을 찾음. 있으면 그 커밋의 줄이 기준
-    let commit = repo.resolve_commit(&r.commit)?;
+    let commit = repo.resolve_near(&r.commit, target)?;
     let original: Option<Blob> = match &commit {
         Some(c) => match repo.file(c.as_str(), &r.path)? {
             Some(blob) => Some(blob),
@@ -282,7 +315,15 @@ fn judge(
     let mut found_content = Vec::new();
     let mut exists = false;
     for path in candidates.iter() {
-        let Some(blob) = repo.file(target.as_str(), path)? else {
+        let blob = match &original {
+            // 지금 커밋에서 읽은 근거. 둔 내용도 읽은 것으로 셈
+            Some(o) if commit.as_ref() == Some(target) && *path == r.path => {
+                repo.charge(o.content.len() as u64)?;
+                Some(o.clone())
+            }
+            _ => repo.file(target.as_str(), path)?,
+        };
+        let Some(blob) = blob else {
             continue;
         };
         exists = true;
@@ -453,40 +494,47 @@ fn put_in(
     // 이웃한 커밋은 blob을 나눠 가져 한 번만 셈
     let mut counted: HashMap<String, usize> = HashMap::new();
     loop {
-        let mut count_of = |id: &Option<String>| -> Result<usize, Error> {
-            let Some(id) = id else { return Ok(0) };
-            if let Some(n) = counted.get(id) {
-                return Ok(*n);
-            }
-            let n = anchors.count(repo, id, snippet)?;
-            counted.insert(id.clone(), n);
-            Ok(n)
-        };
+        let list = changes(repo, &tip, &path, left)?;
+        let (mut read, mut next) = (0, FIRST_READ);
         let mut renamed = None;
-        for change in changes(repo, &tip, &path, left)? {
+        for (i, change) in list.iter().enumerate() {
             left -= 1;
+            if i == read {
+                read = list.len().min(i + next);
+                next *= 2;
+                anchors.count_ahead(repo, &list[i..read], snippet, &mut counted)?;
+            }
+            let mut count_of = |id: &Option<String>| -> Result<usize, Error> {
+                let Some(id) = id else { return Ok(0) };
+                if let Some(n) = counted.get(id) {
+                    return Ok(*n);
+                }
+                let n = anchors.count(repo, id, snippet)?;
+                counted.insert(id.clone(), n);
+                Ok(n)
+            };
             if count_of(&change.new)? != 1 {
                 return Ok(None);
             }
             // 첫 커밋
             if !change.parent {
-                return Ok(Some(change.commit));
+                return Ok(Some(change.commit.clone()));
             }
             let parent = format!("{}^", change.commit);
             match count_of(&change.old)? {
                 1 => continue,
                 0 if change.old.is_none() => match renamed_from(repo, &change.commit, &path)? {
                     Some(old) => match count(repo, &parent, &old, snippet)? {
-                        0 => return Ok(Some(change.commit)),
+                        0 => return Ok(Some(change.commit.clone())),
                         1 => {
                             renamed = Some((parent, old));
                             break;
                         }
                         _ => return Ok(None),
                     },
-                    None => return Ok(Some(change.commit)),
+                    None => return Ok(Some(change.commit.clone())),
                 },
-                0 => return Ok(Some(change.commit)),
+                0 => return Ok(Some(change.commit.clone())),
                 _ => return Ok(None),
             }
         }
@@ -499,20 +547,25 @@ fn put_in(
 
 /// 근거 줄의 수를 줄인 커밋. 못 찾으면 파일을 건드린 커밋 모두
 fn changed_by(repo: &Session, steps: &[Step], snippet: &[&[u8]]) -> Result<Vec<String>, Error> {
-    let mut out = Vec::new();
-    let skipped = steps.len().saturating_sub(MAX_STEPS);
-    for step in &steps[skipped..] {
-        let before = count(repo, &format!("{}^", step.commit), &step.before, snippet)?;
-        let after = match &step.after {
-            Some(path) => count(repo, &step.commit, path, snippet)?,
-            None => 0,
-        };
-        if after < before {
-            out.push(step.commit.clone());
-        }
+    let steps = &steps[steps.len().saturating_sub(MAX_STEPS)..];
+    // 이웃한 커밋은 blob을 나눠 가져 한 번만 읽고 셈
+    let ids: BTreeSet<&str> = steps
+        .iter()
+        .flat_map(|s| [&s.old, &s.new])
+        .filter_map(|id| id.as_deref())
+        .collect();
+    let mut counts = HashMap::new();
+    for (id, content) in repo.blobs(&ids.into_iter().collect::<Vec<_>>())? {
+        counts.insert(id, matches(repo, &content, snippet)?.len());
     }
+    let count = |id: &Option<String>| id.as_ref().and_then(|id| counts.get(id)).copied();
+    let mut out: Vec<String> = steps
+        .iter()
+        .filter(|s| count(&s.new).unwrap_or(0) < count(&s.old).unwrap_or(0))
+        .map(|s| s.commit.clone())
+        .collect();
     if out.is_empty() {
-        out = steps[skipped..].iter().map(|s| s.commit.clone()).collect();
+        out = steps.iter().map(|s| s.commit.clone()).collect();
     }
     Ok(out)
 }
@@ -520,7 +573,155 @@ fn changed_by(repo: &Session, steps: &[Step], snippet: &[&[u8]]) -> Result<Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::Limits;
+    use crate::related::History;
+    use crate::support::Fixture;
     use std::process::Command;
+
+    fn line_two(commit: &str) -> CodeRef {
+        CodeRef {
+            commit: commit.to_owned(),
+            path: "a".into(),
+            lines: [2, 2],
+            text: None,
+        }
+    }
+
+    /// 프로세스를 띄우는 시간은 컴퓨터가 바쁠수록 늘어, 커밋마다 띄우면 상한에 닿음
+    #[test]
+    fn a_long_history_does_not_start_git_for_every_commit() {
+        let calls = |steps: usize| {
+            let f = Fixture::new();
+            let contents: Vec<_> = (0..=steps)
+                .map(|i| format!("keep\nvalue = {i}\n"))
+                .collect();
+            let first = f.versions("a", &contents);
+            let repo = Repo::open(&f.path()).unwrap();
+            let target = repo.resolve_commit(&f.head()).unwrap().unwrap();
+            repo.calls.set(0);
+            let got = check_code(&repo, &target, &line_two(&first)).unwrap();
+            assert_eq!(got.state, EvidenceState::Changed);
+            // `value = 0`을 없앤 것은 바로 다음 커밋 하나
+            assert_eq!(got.changed_by.len(), 1);
+            repo.calls.get()
+        };
+        let (short, long) = (calls(3), calls(40));
+        assert_eq!(short, long);
+        assert!(long <= 10, "{long}");
+    }
+
+    /// 줄을 넣은 커밋이 파일의 이력에서 멀어도 커밋마다 띄우지 않음
+    #[test]
+    fn an_old_line_is_traced_without_starting_git_for_every_commit() {
+        let calls = |steps: usize| {
+            let f = Fixture::new();
+            let mut contents = vec!["keep\n".to_owned()];
+            contents.extend((0..steps).map(|i| format!("keep\nvalue = 0\nend = {i}\n")));
+            f.versions("a", &contents);
+            let repo = Repo::open(&f.path()).unwrap();
+            let target = repo.resolve_commit(&f.head()).unwrap().unwrap();
+            let session = repo.session();
+            repo.calls.set(0);
+            let put = put_in(
+                &session,
+                &mut Anchors::default(),
+                &target,
+                "a",
+                &[b"value = 0"],
+            )
+            .unwrap()
+            .unwrap();
+            let calls = repo.calls.get();
+            let at = session.resolve_commit(&put).unwrap().unwrap();
+            assert_eq!(
+                count(&session, at.as_str(), "a", &[b"value = 0"]).unwrap(),
+                1
+            );
+            let before = format!("{put}^");
+            assert_eq!(count(&session, &before, "a", &[b"value = 0"]).unwrap(), 0);
+            calls
+        };
+        // 이력을 읽는 한 번과, 갑절씩 묶어 읽는 내용
+        assert_eq!(calls(2), 2);
+        let long = calls(40);
+        assert!(long <= 6, "{long}");
+    }
+
+    fn limited(f: &Fixture, limits: Limits) -> Repo {
+        Repo::open(&f.path()).unwrap().with_limits(limits)
+    }
+
+    /// 묶어 읽다가 상한을 넘어도, 앞의 판만으로 정해지면 찾음
+    #[test]
+    fn versions_that_are_not_needed_do_not_use_up_the_limit() {
+        let f = Fixture::new();
+        let mut contents: Vec<_> = (0..4)
+            .map(|i| format!("{i}{}\n", "x".repeat(2000)))
+            .collect();
+        contents.push("value = 0\n".to_owned());
+        f.versions("a", &contents);
+        let total_bytes = 6000;
+        let repo = limited(
+            &f,
+            Limits {
+                total_bytes,
+                ..Limits::default()
+            },
+        );
+        let target = repo.resolve_commit(&f.head()).unwrap().unwrap();
+        let put = put_in(
+            &repo.session(),
+            &mut Anchors::default(),
+            &target,
+            "a",
+            &[b"value = 0"],
+        );
+        assert_eq!(put.unwrap().as_deref(), Some(target.as_str()));
+    }
+
+    /// 다시 읽지 않은 지금 파일도 읽은 양으로 셈
+    #[test]
+    fn a_file_read_once_is_counted_for_both_uses() {
+        let f = Fixture::new();
+        f.versions("a", &[format!("keep\nvalue = 0\n{}\n", "x".repeat(3000))]);
+        let head = f.head();
+        let state = |total_bytes| {
+            let repo = limited(
+                &f,
+                Limits {
+                    total_bytes,
+                    ..Limits::default()
+                },
+            );
+            let target = repo.resolve_commit(&head).unwrap().unwrap();
+            check_code(&repo, &target, &line_two(&head)).unwrap().state
+        };
+        assert_eq!(state(5000), EvidenceState::Unverifiable);
+        assert_eq!(state(7000), EvidenceState::Same);
+    }
+
+    /// 지금 커밋에서 읽은 근거는 뒤의 이력이 없음. 답이 정해진 것을 git에 묻지 않음
+    #[test]
+    fn evidence_read_at_the_target_starts_git_only_to_read_it() {
+        let f = Fixture::new();
+        let contents = ["keep\nvalue = 0\n", "keep\nvalue = 1\n"].map(str::to_owned);
+        f.versions("a", &contents);
+        let last = f.head();
+        let repo = Repo::open(&f.path()).unwrap();
+        let target = repo.resolve_commit(&last).unwrap().unwrap();
+        repo.calls.set(0);
+        let r = line_two(&last);
+        let check = check_code(&repo, &target, &r).unwrap();
+        assert_eq!(check.state, EvidenceState::Same);
+        assert!(check.on_target && check.commit_found && check.moved_to.is_none());
+        let mut history = History::new(target);
+        let got = history
+            .related_to_claim(&repo, "value는 1", &[(&r, &check)])
+            .unwrap();
+        assert!(got.complete && got.related.is_empty());
+        // 파일의 항목과 내용, 잘린 이력인지
+        assert_eq!(repo.calls.get(), 3);
+    }
 
     /// 같은 파일의 근거들은 파일의 판마다 한 번만 읽음
     #[test]

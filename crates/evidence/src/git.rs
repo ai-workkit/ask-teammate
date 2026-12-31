@@ -6,9 +6,10 @@
 //! - 출력 크기와 실행 시간에 상한을 둠
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -212,6 +213,9 @@ pub struct Repo {
     /// 저장소에 딸린 폴더
     roots: Vec<PathBuf>,
     limits: Limits,
+    /// git을 띄운 횟수
+    #[cfg(test)]
+    pub(crate) calls: Cell<usize>,
 }
 
 impl Repo {
@@ -241,6 +245,8 @@ impl Repo {
             git,
             roots,
             limits: Limits::default(),
+            #[cfg(test)]
+            calls: Cell::new(0),
         })
     }
 
@@ -416,6 +422,11 @@ impl Session<'_> {
 
     /// 종료 코드를 보지 않고 결과를 돌려줌
     pub(crate) fn output(&self, args: &[&str]) -> Result<Output, Error> {
+        self.output_with(args, None)
+    }
+
+    /// `input`이 있으면 표준 입력으로 줌
+    fn output_with(&self, args: &[&str], input: Option<String>) -> Result<Output, Error> {
         self.check_time()?;
         // git이 다시 부르는 프로그램이 찾는 곳. 비우면 현재 폴더를 뒤지므로 정해 둠
         let own = self.repo.git.parent().ok_or(Error::GitNotFound)?;
@@ -460,11 +471,20 @@ impl Session<'_> {
         }
         cmd.arg(git_dir)
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(match input {
+                Some(_) => Stdio::piped(),
+                None => Stdio::null(),
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        #[cfg(test)]
+        self.repo.calls.set(self.repo.calls.get() + 1);
         let mut child = cmd.spawn().map_err(Error::Spawn)?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            // 다 받기 전에 끝난 git은 종료 코드와 출력으로 드러남
+            thread::spawn(move || stdin.write_all(input.as_bytes()));
+        }
         let stdout = drain(child.stdout.take().expect("piped"), self.left.get() + 1);
         let stderr = drain(child.stderr.take().expect("piped"), 4096);
 
@@ -504,7 +524,11 @@ impl Session<'_> {
 
     /// 성공해야 하는 호출
     pub(crate) fn run(&self, args: &[&str]) -> Result<Vec<u8>, Error> {
-        let out = self.output(args)?;
+        self.run_with(args, None)
+    }
+
+    fn run_with(&self, args: &[&str], input: Option<String>) -> Result<Vec<u8>, Error> {
+        let out = self.output_with(args, input)?;
         if out.status.success() {
             Ok(out.stdout)
         } else {
@@ -541,7 +565,24 @@ impl Session<'_> {
             .filter(|c| c.0.starts_with(&hash)))
     }
 
+    /// 이미 확인한 커밋의 전체 해시면 git에 묻지 않음
+    pub(crate) fn resolve_near(
+        &self,
+        hash: &str,
+        known: &CommitId,
+    ) -> Result<Option<CommitId>, Error> {
+        if hash != known.as_str() {
+            return self.resolve_commit(hash);
+        }
+        self.check_time()?;
+        Ok(Some(known.clone()))
+    }
+
     pub(crate) fn is_ancestor(&self, a: &CommitId, b: &CommitId) -> Result<bool, Error> {
+        if a == b {
+            self.check_time()?;
+            return Ok(true);
+        }
         let out = self.output(&["merge-base", "--is-ancestor", a.as_str(), b.as_str()])?;
         match out.status.code() {
             Some(0) => Ok(true),
@@ -578,6 +619,36 @@ impl Session<'_> {
         Ok(out.trim_ascii() != b"false")
     }
 
+    /// blob마다의 내용. git을 한 번만 띄움. 하나라도 없거나 크면 실패
+    pub(crate) fn blobs(&self, ids: &[&str]) -> Result<HashMap<String, Vec<u8>>, Error> {
+        let mut blobs = HashMap::new();
+        if ids.is_empty() {
+            return Ok(blobs);
+        }
+        let input = ids.iter().map(|id| format!("{id}\n")).collect();
+        let out = self.run_with(&["cat-file", "--batch"], Some(input))?;
+        // `해시 종류 크기` 줄, 내용, 줄바꿈이 되풀이됨. 없는 것은 `해시 missing`
+        let mut rest = &out[..];
+        for id in ids {
+            let broken = || Error::Git(format!("blob을 읽지 못함: {id}"));
+            let end = rest.iter().position(|b| *b == b'\n').ok_or_else(broken)?;
+            let head = String::from_utf8_lossy(&rest[..end]);
+            let size = head
+                .strip_prefix(id)
+                .and_then(|h| h.strip_prefix(" blob "))
+                .and_then(|size| size.parse::<usize>().ok())
+                .ok_or_else(broken)?;
+            if size as u64 > self.limits().file_bytes {
+                return Err(Error::OutputTooLarge);
+            }
+            let body = &rest[end + 1..];
+            let content = body.get(..size).ok_or_else(broken)?;
+            blobs.insert((*id).to_owned(), content.to_vec());
+            rest = body.get(size + 1..).ok_or_else(broken)?;
+        }
+        Ok(blobs)
+    }
+
     /// 커밋의 일반 파일. 링크, 폴더, submodule은 `None`
     pub(crate) fn file(&self, commit: &str, path: &str) -> Result<Option<Blob>, Error> {
         let out = self.run(&["ls-tree", "-z", "-l", "--full-tree", commit, "--", path])?;
@@ -606,6 +677,7 @@ impl Session<'_> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Blob {
     pub id: String,
     pub content: Vec<u8>,
@@ -619,4 +691,96 @@ fn drain(pipe: impl Read + Send + 'static, limit: u64) -> mpsc::Receiver<Vec<u8>
         let _ = tx.send(buf);
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code::{CodeRef, Unverifiable, check_code};
+    use crate::support::Fixture;
+
+    /// `git`을 부르기 전에 `pause`만큼 자는 프로그램
+    fn slow(git: &Path, pause: Duration, dir: &Path) -> PathBuf {
+        let file = dir.join("git");
+        // 이 프로세스가 쓰려고 연 채로 다른 테스트가 프로세스를 띄우면 Linux가 실행을 거절함
+        let made = Command::new("/bin/sh")
+            .args(["-c", "printf '%s' \"$2\" > \"$1\" && chmod +x \"$1\"", "sh"])
+            .arg(&file)
+            .arg(format!(
+                "#!/bin/sh\nsleep {}\nexec '{}' \"$@\"\n",
+                pause.as_secs_f64(),
+                git.display()
+            ))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        file
+    }
+
+    /// 마감은 호출마다가 아니라 판정 하나에 하나. 컴퓨터가 빨라도 닿도록 호출마다 걸리는 시간의
+    /// 아래쪽을 정해 둠. 바빠서 더 걸려도 결과는 같음
+    #[test]
+    fn one_deadline_covers_every_git_call() {
+        let f = Fixture::new();
+        let contents: Vec<_> = (0..4).map(|i| format!("keep\nvalue = {i}\n")).collect();
+        let r = CodeRef {
+            commit: f.versions("a", &contents),
+            path: "a".into(),
+            lines: [2, 2],
+            text: None,
+        };
+        let mut repo = Repo::open(&f.path()).unwrap();
+        let target = repo.resolve_commit(&f.head()).unwrap().unwrap();
+        repo.calls.set(0);
+        assert_eq!(check_code(&repo, &target, &r).unwrap().reason, None);
+        let all = repo.calls.replace(0);
+        assert!(all >= 4, "{all}");
+
+        let pause = Duration::from_millis(200);
+        let dir = tempfile::tempdir().unwrap();
+        repo.git = slow(&repo.git, pause, dir.path());
+        // 호출 하나보다는 훨씬 길고, 모두 합친 것보다는 짧음
+        let repo = repo.with_limits(Limits {
+            time: pause * (all as u32 - 1),
+            ..Limits::default()
+        });
+        let got = check_code(&repo, &target, &r).unwrap();
+        assert_eq!(got.reason, Some(Unverifiable::Limit), "{got:?}");
+        // 마감 뒤에는 git을 더 띄우지 않음
+        assert!(repo.calls.get() < all, "{} / {all}", repo.calls.get());
+    }
+
+    #[test]
+    fn blobs_are_read_together_and_none_is_left_out() {
+        let f = Fixture::new();
+        // 머리 줄처럼 보이는 내용과 빈 파일
+        let texts = ["a\n0123 blob 3\nb", "", "끝\n"];
+        for (i, text) in texts.iter().enumerate() {
+            f.write(&i.to_string(), text);
+        }
+        f.commit("처음");
+        let ids: Vec<_> = (0..3)
+            .map(|i| f.git(&["rev-parse", &format!("HEAD:{i}")]))
+            .collect();
+        let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        let repo = Repo::open(&f.path()).unwrap();
+        let blobs = repo.session().blobs(&ids).unwrap();
+        for (id, text) in ids.iter().zip(texts) {
+            assert_eq!(blobs[*id], text.as_bytes());
+        }
+        assert_eq!(repo.calls.get(), 1);
+
+        let missing = "0123456789012345678901234567890123456789";
+        for ids in [[ids[0], missing], [missing, ids[0]]] {
+            let got = repo.session().blobs(&ids);
+            assert!(matches!(got, Err(Error::Git(_))), "{got:?}");
+        }
+        let small = repo.with_limits(Limits {
+            file_bytes: 4,
+            ..Limits::default()
+        });
+        assert!(small.session().blobs(&ids[2..]).is_ok());
+        let got = small.session().blobs(&ids);
+        assert!(matches!(got, Err(Error::OutputTooLarge)), "{got:?}");
+    }
 }
