@@ -1750,6 +1750,149 @@ fn the_full_view_does_not_cut_a_long_line() {
     assert!(full.contains("ccc본문끝"), "{full}");
 }
 
+/// `--guides`로 AI에게 준 근거의 `경로:처음-끝`. 커밋은 `commit`
+fn offered(f: &Fixture) -> Vec<String> {
+    data(f, 2)["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| match e["path"].as_str() {
+            Some(path) => format!("{path}:{}-{}", e["lines"][0], e["lines"][1]),
+            None => "commit".to_owned(),
+        })
+        .collect()
+}
+
+/// 안내 문서 셋이 있는 저장소. 검색어 `MAX_RETRY`는 문서에 없음
+fn with_guides() -> Fixture {
+    let f = Fixture::new();
+    f.commit("README.md", "# 가게\n", "소개");
+    f.commit("CONTRIBUTING.md", "PR 전에 `make check`를 돌림\n", "기여");
+    f.commit("AGENTS.md", "main에 push하지 않음\n", "규칙");
+    f
+}
+
+#[test]
+fn guide_documents_come_before_what_was_found_only_when_asked_for() {
+    let f = with_guides();
+    let ai = f.answering(claims(&[("PR 전에 make check를 돌려요.", &[2])]));
+    let (code, out, err) = f.run(&ai, &["--fetched", "--guides", QUESTION]);
+    assert_eq!(code, OK, "{out}{err}");
+    assert!(out.contains("[2] CONTRIBUTING.md:1-1"), "{out}");
+    let guides = ["AGENTS.md:1-1", "CONTRIBUTING.md:1-1", "README.md:1-1"];
+    assert_eq!(offered(&f)[..3], guides);
+    assert_eq!(offered(&f)[3..], ["src/retry.ts:1-1"]);
+
+    let f = with_guides();
+    let ai = f.answering(claims(&[RIGHT]));
+    f.run(&ai, &["--fetched", QUESTION]);
+    assert_eq!(offered(&f), ["src/retry.ts:1-1"], "기본은 그대로");
+}
+
+/// 검색어가 빗나가도 안내 문서로 답할 수 있음
+#[test]
+fn guide_documents_are_offered_when_the_search_finds_nothing() {
+    let f = with_guides();
+    let ai = f.ai(&[
+        &[init(), result(json!({"terms": ["zzz"]}))],
+        &[init(), claims(&[("main에 push하지 않아요.", &[1])])],
+    ]);
+    let (code, out, err) = f.run(&ai, &["--fetched", "--guides", "규칙?"]);
+    assert_eq!(code, OK, "{out}{err}");
+    assert!(out.contains("[1] AGENTS.md:1-1"), "{out}");
+}
+
+/// 큰 README가 다른 안내 문서와 찾은 조각의 자리를 다 쓰지 않음
+#[test]
+fn a_large_guide_leaves_room_for_the_others_and_for_what_was_found() {
+    let f = with_guides();
+    let long = format!("{}\n", "가".repeat(150)).repeat(300);
+    f.commit("README.md", &long, "긴 소개");
+    f.commit("AGENTS.md", &long, "긴 규칙");
+    let ai = f.answering(claims(&[RIGHT]));
+    f.run(&ai, &["--fetched", "--guides", QUESTION]);
+    let offered = offered(&f);
+    for wanted in [
+        "AGENTS.md:1-",
+        "CONTRIBUTING.md:1-1",
+        "README.md:1-",
+        "src/retry.ts:1-1",
+    ] {
+        assert!(
+            offered.iter().any(|o| o.starts_with(wanted)),
+            "{wanted} {offered:?}"
+        );
+    }
+    let sent = data(&f, 2);
+    let size: usize = sent["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["path"].as_str().is_some_and(|p| p.ends_with(".md")))
+        .map(|e| e.to_string().len())
+        .sum();
+    assert!((4 * 1024..=8 * 1024).contains(&size), "{size}");
+}
+
+/// 안내 문서로 이미 준 줄을 검색에서 또 주지 않음. 주지 못한 줄은 검색으로 줌
+#[test]
+fn lines_already_offered_as_a_guide_are_not_offered_twice() {
+    let f = with_guides();
+    let filler = format!("{}\n", "가".repeat(150)).repeat(300);
+    f.commit(
+        "README.md",
+        &format!("MAX_RETRY를 바꿈\n{filler}MAX_RETRY는 여기도 있음\n"),
+        "소개",
+    );
+    let ai = f.answering(claims(&[RIGHT]));
+    f.run(&ai, &["--fetched", "--guides", QUESTION]);
+    let offered = offered(&f);
+    let first = offered.iter().filter(|o| o.starts_with("README.md:1-"));
+    assert_eq!(first.count(), 1, "{offered:?}");
+    assert!(
+        offered.contains(&"README.md:299-302".to_owned()),
+        "{offered:?}"
+    );
+}
+
+/// 맨 위 폴더의 정해진 이름만. 번역본, 아래 폴더의 문서, 링크는 넣지 않음
+#[test]
+fn only_the_named_documents_at_the_top_are_guides() {
+    let f = with_guides();
+    f.commit("src/README.md", "아래 폴더\n", "추가");
+    f.commit("README.ko.md", "번역\n", "추가");
+    f.commit("README.png", "그림\n", "추가");
+    f.commit("AGENTS_OLD.md", "옛것\n", "추가");
+    std::os::unix::fs::symlink("AGENTS.md", f.repo().join("CONTRIBUTING")).unwrap();
+    f.commit("readme.txt", "소문자\n", "추가");
+    let ai = f.answering(claims(&[RIGHT]));
+    f.run(&ai, &["--fetched", "--guides", QUESTION]);
+    let expected = [
+        "AGENTS.md:1-1",
+        "CONTRIBUTING.md:1-1",
+        "README.md:1-1",
+        "readme.txt:1-1",
+        "src/retry.ts:1-1",
+    ];
+    assert_eq!(offered(&f), expected);
+}
+
+/// 안내 문서도 가림과 개인 키 규칙을 거침. 검색에도 걸린 파일을 두 번 세지 않음
+#[test]
+fn guide_documents_go_through_the_same_masking() {
+    let f = with_guides();
+    let header = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+    f.commit("AGENTS.md", "password: Zq7mFake1Kd41xy\n", "규칙");
+    f.commit("README.md", &format!("MAX_RETRY\n{header}\n"), "소개");
+    let ai = f.answering(claims(&[RIGHT]));
+    let (_, out, err) = f.run(&ai, &["--fetched", "--guides", QUESTION]);
+    assert!(offered(&f).contains(&"AGENTS.md:1-1".to_owned()), "{err}");
+    let sent = f.read("prompt-2");
+    assert!(!sent.contains("Zq7mFake"), "{sent}");
+    assert!(!sent.contains("PRIVATE KEY"), "{sent}");
+    assert!(out.contains("개인 키 머리말이 있어 뺀 파일 1개"), "{out}");
+}
+
 #[test]
 fn a_wrong_command_is_refused_before_any_ai_call() {
     let f = Fixture::new();

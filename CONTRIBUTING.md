@@ -5,6 +5,7 @@
 - macOS 또는 Linux. Windows는 지원하지 않음
 - Rust는 `rust-toolchain.toml`의 버전. rustup이 처음 빌드할 때 받음
 - git 2.45 이상
+- Python 3.10 이상. 측정 스크립트의 테스트가 씀
 
 ```bash
 cargo fmt --all --check
@@ -30,6 +31,7 @@ cargo test --workspace --locked
 | `crates/agents` | Claude Code와 Codex 연결. 도구마다 파일 하나 |
 | `crates/client` | `askt`, `asktd` |
 | `crates/server` | `askt-server` |
+| `scripts` | 측정 스크립트. 진짜 모델을 부르는 것은 상한을 받아야 돎 |
 
 ## 의존성
 
