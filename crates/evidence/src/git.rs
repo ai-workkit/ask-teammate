@@ -696,7 +696,59 @@ fn drain(pipe: impl Read + Send + 'static, limit: u64) -> mpsc::Receiver<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::code::{CodeRef, Unverifiable, check_code};
     use crate::support::Fixture;
+
+    /// `git`을 부르기 전에 `pause`만큼 자는 프로그램
+    fn slow(git: &Path, pause: Duration, dir: &Path) -> PathBuf {
+        let file = dir.join("git");
+        // 이 프로세스가 쓰려고 연 채로 다른 테스트가 프로세스를 띄우면 Linux가 실행을 거절함
+        let made = Command::new("/bin/sh")
+            .args(["-c", "printf '%s' \"$2\" > \"$1\" && chmod +x \"$1\"", "sh"])
+            .arg(&file)
+            .arg(format!(
+                "#!/bin/sh\nsleep {}\nexec '{}' \"$@\"\n",
+                pause.as_secs_f64(),
+                git.display()
+            ))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        file
+    }
+
+    /// 마감은 호출마다가 아니라 판정 하나에 하나. 컴퓨터가 빨라도 닿도록 호출마다 걸리는 시간의
+    /// 아래쪽을 정해 둠. 바빠서 더 걸려도 결과는 같음
+    #[test]
+    fn one_deadline_covers_every_git_call() {
+        let f = Fixture::new();
+        let contents: Vec<_> = (0..4).map(|i| format!("keep\nvalue = {i}\n")).collect();
+        let r = CodeRef {
+            commit: f.versions("a", &contents),
+            path: "a".into(),
+            lines: [2, 2],
+            text: None,
+        };
+        let mut repo = Repo::open(&f.path()).unwrap();
+        let target = repo.resolve_commit(&f.head()).unwrap().unwrap();
+        repo.calls.set(0);
+        assert_eq!(check_code(&repo, &target, &r).unwrap().reason, None);
+        let all = repo.calls.replace(0);
+        assert!(all >= 4, "{all}");
+
+        let pause = Duration::from_millis(200);
+        let dir = tempfile::tempdir().unwrap();
+        repo.git = slow(&repo.git, pause, dir.path());
+        // 호출 하나보다는 훨씬 길고, 모두 합친 것보다는 짧음
+        let repo = repo.with_limits(Limits {
+            time: pause * (all as u32 - 1),
+            ..Limits::default()
+        });
+        let got = check_code(&repo, &target, &r).unwrap();
+        assert_eq!(got.reason, Some(Unverifiable::Limit), "{got:?}");
+        // 마감 뒤에는 git을 더 띄우지 않음
+        assert!(repo.calls.get() < all, "{} / {all}", repo.calls.get());
+    }
 
     #[test]
     fn blobs_are_read_together_and_none_is_left_out() {
