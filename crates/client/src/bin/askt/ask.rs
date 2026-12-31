@@ -40,6 +40,11 @@ const MAX_TERM: usize = 64;
 const MAX_SNIPPETS: usize = 30;
 const MAX_MESSAGES: usize = 8;
 const MAX_EVIDENCE_TEXT: usize = 24 * 1024;
+/// 그 가운데 안내 문서의 몫. 나머지는 찾은 조각에 남김
+const MAX_GUIDE_TEXT: usize = 8 * 1024;
+/// 맨 위 폴더에서 `--guides`로 넣는 문서의 이름과 확장자. 대소문자를 가리지 않음
+const GUIDES: [&str; 3] = ["agents", "contributing", "readme"];
+const GUIDE_EXTENSIONS: [&str; 4] = ["", "md", "rst", "txt"];
 const MAX_RECORDS: usize = 8;
 /// 도구가 문장에 붙이는 줄의 머리. AI의 글에 든 것은 `*`로 바꿔 도구만 이 줄을 만들 수 있음.
 /// 흉내 낼 수 있는 표시 낱말을 하나씩 막지 않아도 됨
@@ -54,6 +59,8 @@ const USAGE: &str = "사용법: askt ask --local [<옵션>] \"<질문>\"
   --repo <폴더>      저장소의 맨 위 폴더. 기본은 현재 폴더
   --records          저장소로 모자라거나 까닭을 물으면 이 저장소에서 한 내 Claude Code,
                      Codex 대화도 찾음. 사람과 AI의 글을 가린 뒤 조각만 AI에게 보냄
+  --guides           맨 위 폴더의 AGENTS, CONTRIBUTING, README를 검색어와 상관없이 앞에서부터
+                     8KiB까지 근거 후보에 넣음. 기본은 검색에 걸린 조각만
   --fetched          원격을 방금 받았음. 없으면 지금도 맞는지는 확인 못 함으로 냄
   --full             근거 조각을 줄이지 않고 다 보이고 커밋은 본문도 보임. 기본은 문장마다
                      낱말과 수가 맞는 줄 둘레 3줄, 맞는 줄이 없으면 조각을 다 보임
@@ -83,6 +90,7 @@ struct Options {
     question: String,
     fetched: bool,
     records: bool,
+    guides: bool,
     full: bool,
     cost: f64,
     time: Duration,
@@ -113,6 +121,7 @@ fn options(args: &[OsString]) -> Result<Options, Failure> {
         question: String::new(),
         fetched: false,
         records: false,
+        guides: false,
         full: false,
         cost: DEFAULT_COST,
         time: Duration::from_secs(DEFAULT_SECONDS),
@@ -131,6 +140,7 @@ fn options(args: &[OsString]) -> Result<Options, Failure> {
             Some("--local") => local = true,
             Some("--fetched") => o.fetched = true,
             Some("--records") => o.records = true,
+            Some("--guides") => o.guides = true,
             Some("--full") => o.full = true,
             Some("--repo") => o.repo = value("--repo")?.into(),
             Some("--claude") => o.claude = Some(value("--claude")?.into()),
@@ -276,6 +286,58 @@ fn spread(paths: &[String], limit: usize, deadline: Instant) -> Option<Vec<&str>
         out.push(path);
     }
     Some(out)
+}
+
+/// 맨 위 폴더의 안내 문서. `GUIDES`의 차례
+fn guide_paths(paths: &[String]) -> Vec<String> {
+    let mut out: Vec<(usize, &String)> = paths
+        .iter()
+        .filter_map(|path| {
+            let lower = path.to_ascii_lowercase();
+            let (name, extension) = lower.split_once('.').unwrap_or((&lower, ""));
+            let at = GUIDES.iter().position(|g| *g == name)?;
+            GUIDE_EXTENSIONS.contains(&extension).then_some((at, path))
+        })
+        .collect();
+    out.sort();
+    out.into_iter().map(|(_, path)| path.clone()).collect()
+}
+
+/// 문서마다 돌아가며 앞의 조각부터 `MAX_GUIDE_TEXT`까지 고름. 긴 문서가 다른 문서의 자리를
+/// 쓰지 않음. 결과는 문서와 줄의 차례
+fn fitting(pieces: Vec<Snippet>, mask: Mask) -> Vec<Snippet> {
+    let mut documents: Vec<VecDeque<Snippet>> = pieces
+        .chunk_by(|a, b| a.path == b.path)
+        .map(|c| c.to_vec().into())
+        .collect();
+    let mut kept: Vec<Vec<Snippet>> = vec![Vec::new(); documents.len()];
+    let mut size = 0;
+    while documents.iter().any(|d| !d.is_empty()) {
+        for (document, kept) in documents.iter_mut().zip(&mut kept) {
+            let Some(piece) = document.pop_front() else {
+                continue;
+            };
+            let piece = Found::Code(piece);
+            let length = piece.item(MAX_SNIPPETS, mask).to_string().len();
+            if size + length > MAX_GUIDE_TEXT {
+                // 가운데가 빠진 문서가 되지 않게 이 문서는 여기까지
+                document.clear();
+            } else if let Found::Code(piece) = piece {
+                size += length;
+                kept.push(piece);
+            }
+        }
+    }
+    kept.concat()
+}
+
+/// `piece`의 모든 줄이 `guides`에 이미 있는지
+fn covered(piece: &Snippet, guides: &[Snippet]) -> bool {
+    (piece.lines[0]..=piece.lines[1]).all(|line| {
+        guides
+            .iter()
+            .any(|g| g.path == piece.path && (g.lines[0]..=g.lines[1]).contains(&line))
+    })
 }
 
 /// AI가 낸 검색어와 질문의 이름. 너무 짧거나 긴 것, 줄바꿈이 든 것은 뺌
@@ -617,8 +679,8 @@ struct Outcome {
     claims: Vec<Judged>,
     dropped: Dropped,
     found: Vec<Found>,
-    /// 개인 키 머리말이 있어 뺀 파일 수
-    keyed: usize,
+    /// 개인 키 머리말이 있어 뺀 파일
+    keyed: BTreeSet<String>,
     /// 너무 많이 나와 뺀 검색어
     common: Vec<String>,
     /// 답하지 못한 까닭
@@ -761,12 +823,12 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
         let terms: Vec<String> = outcome.common.iter().map(|t| clean(&mask(t))).collect();
         let _ = writeln!(out, "\n  너무 흔해서 뺀 검색어: {}", terms.join(", "));
     }
-    if outcome.keyed > 0 {
+    if !outcome.keyed.is_empty() {
         // 조각이 다 차면 그 뒤의 파일은 보지 않음
         let _ = writeln!(
             out,
             "\n  찾는 동안 개인 키 머리말이 있어 뺀 파일 {}개",
-            outcome.keyed
+            outcome.keyed.len()
         );
     }
     if let Some(r) = &outcome.records {
@@ -949,7 +1011,7 @@ fn think(
         claims: Vec::new(),
         dropped: Dropped::new(),
         found: Vec::new(),
-        keyed: 0,
+        keyed: BTreeSet::new(),
         common: Vec::new(),
         stopped: None,
         records: None,
@@ -986,23 +1048,37 @@ fn think(
     };
 
     // 여기서부터의 실패는 쓴 비용과 함께 「모름」으로 냄
+    let guides = if o.guides {
+        guide_paths(&paths)
+    } else {
+        Vec::new()
+    };
     let searched = judge.repo().and_then(|repo| {
         Ok((
+            repo.whole_files(target, &guides, mask)?,
             repo.find_lines(target, &terms, MAX_SNIPPETS, mask)?,
             repo.find_messages(target, &terms, MAX_MESSAGES, mask)?,
         ))
     });
-    let (snippets, messages) = match searched {
+    let (guides, snippets, messages) = match searched {
         Ok(searched) => searched,
         Err(e) => {
             outcome.stopped = Some(e.to_string());
             return Ok(outcome);
         }
     };
-    outcome.keyed = snippets.keyed;
+    outcome.keyed = guides.keyed;
+    outcome.keyed.extend(snippets.keyed);
     outcome.common = snippets.common;
-    let candidates = snippets
-        .snippets
+    // 상한에 밀려 빠지지 않게 안내 문서를 앞에 둠
+    let mut code = fitting(guides.snippets, mask);
+    let guided = code.len();
+    for piece in snippets.snippets {
+        if !covered(&piece, &code[..guided]) {
+            code.push(piece);
+        }
+    }
+    let candidates = code
         .into_iter()
         .map(Found::Code)
         .chain(messages.into_iter().map(Found::Commit))
@@ -1150,7 +1226,7 @@ impl Asked<'_> {
             claims: Vec::new(),
             dropped: Dropped::new(),
             found,
-            keyed: outcome.keyed,
+            keyed: outcome.keyed.clone(),
             common: outcome.common.clone(),
             stopped: None,
             records: None,

@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 const AROUND: u32 = 3;
 /// 조각 하나의 줄 수
 const MAX_LINES: u32 = 20;
+/// 문서를 통째로 나눌 때 조각 하나의 바이트. 가장 긴 줄(`MAX_LINE`)보다 큼
+const MAX_PIECE: usize = 2048;
 /// 이보다 긴 줄이 든 조각은 사람이 읽는 글이 아닌 것으로 봄
 const MAX_LINE: usize = 500;
 /// 커밋 설명 하나의 글자 수
@@ -31,8 +33,8 @@ pub struct Snippet {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Lines {
     pub snippets: Vec<Snippet>,
-    /// 찾은 곳 가운데 개인 키 머리말이 있어 통째로 뺀 파일의 수
-    pub keyed: usize,
+    /// 읽은 것 가운데 개인 키 머리말이 있어 통째로 뺀 파일
+    pub keyed: BTreeSet<String>,
     /// 검색 출력이 읽기 상한을 넘어 뺀 낱말
     pub common: Vec<String>,
 }
@@ -276,51 +278,74 @@ impl Repo {
         windows.sort_by(|a, b| (b.0, a.1, a.2).cmp(&(a.0, b.1, b.2)));
 
         let mut out = Vec::new();
-        let mut keyed = 0;
+        let mut keyed = BTreeSet::new();
         // 파일마다 원문과 가린 글을 한 번만 만듦. 뺀 파일은 `None`
-        let mut files: BTreeMap<&str, Option<(String, String)>> = BTreeMap::new();
+        let mut files: BTreeMap<&str, Option<Text>> = BTreeMap::new();
         for (_, path, [start, end]) in windows {
             if out.len() == max {
                 break;
             }
             if !files.contains_key(path) {
-                let file = match session.file(at.as_str(), path) {
-                    Ok(Some(blob)) if has_private_key(&blob.content) => {
-                        keyed += 1;
-                        None
-                    }
-                    Ok(blob) => blob.and_then(|b| masked_file(b.content, mask)),
-                    Err(Error::OutputTooLarge) => None,
-                    Err(e) => return Err(e),
-                };
+                let file = read(&session, at, path, mask, &mut keyed)?;
                 files.insert(path, file);
             }
-            let Some((text, shown)) = &files[path] else {
+            let Some(text) = &files[path] else {
                 continue;
             };
-            let all: Vec<&str> = lines(text).collect();
-            let end = end.min(all.len() as u32);
+            let original: Vec<&str> = lines(&text.original).collect();
+            let end = end.min(original.len() as u32);
             if start > end {
                 continue;
             }
-            let range = start as usize - 1..end as usize;
-            let part = &all[range.clone()];
+            let part = &original[start as usize - 1..end as usize];
             if part.iter().any(|l| l.len() > MAX_LINE) {
                 continue;
             }
-            let shown: Vec<&str> = lines(shown).collect();
-            out.push(Snippet {
-                path: path.to_owned(),
-                lines: [start, end],
-                text: part.join("\n"),
-                shown: shown[range].join("\n"),
-            });
+            let shown: Vec<&str> = lines(&text.shown).collect();
+            out.push(cut(path, &original, &shown, [start, end]));
         }
         Ok(Lines {
             snippets: out,
             keyed,
             common,
         })
+    }
+
+    /// `paths`의 파일을 처음부터 조각으로 나눈 것. 파일의 차례를 지킴. 빼는 파일은
+    /// `find_lines`와 같음. 너무 긴 줄은 그 줄만 건너뜀
+    pub fn whole_files(&self, at: &CommitId, paths: &[String], mask: Mask) -> Result<Lines, Error> {
+        let session = self.session();
+        let mut out = Lines::default();
+        for path in paths {
+            let Some(text) = read(&session, at, path, mask, &mut out.keyed)? else {
+                continue;
+            };
+            let original: Vec<&str> = lines(&text.original).collect();
+            let shown: Vec<&str> = lines(&text.shown).collect();
+            let mut open: Option<([u32; 2], usize)> = None;
+            for (number, line) in (1..).zip(&original) {
+                let long = line.len() > MAX_LINE;
+                let size = line.len() + 1;
+                match &mut open {
+                    Some((w, have))
+                        if !long && number < w[0] + MAX_LINES && *have + size <= MAX_PIECE =>
+                    {
+                        w[1] = number;
+                        *have += size;
+                    }
+                    _ => {
+                        let next = (!long).then_some(([number, number], size));
+                        if let Some((w, _)) = std::mem::replace(&mut open, next) {
+                            out.snippets.push(cut(path, &original, &shown, w));
+                        }
+                    }
+                }
+            }
+            if let Some((w, _)) = open {
+                out.snippets.push(cut(path, &original, &shown, w));
+            }
+        }
+        Ok(out)
     }
 
     /// 설명에 `terms`가 든 커밋. 새것부터
@@ -368,11 +393,46 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
     text.strip_suffix('\n').unwrap_or(text).split('\n')
 }
 
-/// 파일 전체의 원문과 가린 글
-fn masked_file(content: Vec<u8>, mask: Mask) -> Option<(String, String)> {
-    let text = String::from_utf8(content).ok()?;
-    let shown = mask(&text);
-    (lines(&shown).count() == lines(&text).count()).then_some((text, shown))
+/// 파일 전체의 원문과 가린 글. 줄 수가 같음
+struct Text {
+    original: String,
+    shown: String,
+}
+
+/// 파일의 줄 가운데 `[start, end]`. 파일 안의 줄이어야 함
+fn cut(path: &str, original: &[&str], shown: &[&str], [start, end]: [u32; 2]) -> Snippet {
+    let range = start as usize - 1..end as usize;
+    Snippet {
+        path: path.to_owned(),
+        lines: [start, end],
+        text: original[range.clone()].join("\n"),
+        shown: shown[range].join("\n"),
+    }
+}
+
+/// 파일을 읽어 가림. 뺄 파일은 `None`이고 개인 키 때문이면 `keyed`에 담음
+fn read(
+    session: &Session,
+    at: &CommitId,
+    path: &str,
+    mask: Mask,
+    keyed: &mut BTreeSet<String>,
+) -> Result<Option<Text>, Error> {
+    let content = match session.file(at.as_str(), path) {
+        Ok(Some(blob)) => blob.content,
+        Ok(None) | Err(Error::OutputTooLarge) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if has_private_key(&content) {
+        keyed.insert(path.to_owned());
+        return Ok(None);
+    }
+    let Ok(original) = String::from_utf8(content) else {
+        return Ok(None);
+    };
+    let shown = mask(&original);
+    let same = lines(&shown).count() == lines(&original).count();
+    Ok(same.then_some(Text { original, shown }))
 }
 
 /// 경로, 줄 번호, 그 줄에 든 낱말의 번호
@@ -873,6 +933,40 @@ mod tests {
             []
         );
         assert_eq!(repo.find_messages(&at, &terms, 10, AS_IS).unwrap(), []);
+    }
+
+    /// 문서를 통째로 나누면 너무 긴 줄 말고는 빠지거나 겹치는 줄이 없음
+    #[test]
+    fn whole_files_are_cut_into_pieces_without_gaps_except_long_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        let wide = format!("{}\n", "x".repeat(400)).repeat(6);
+        let file = format!("{}{}\n{wide}", "short\n".repeat(25), "y".repeat(501));
+        std::fs::write(d.join("a.md"), file).unwrap();
+        std::fs::write(d.join("empty.md"), "").unwrap();
+        std::fs::write(d.join("b.md"), "<v>\n").unwrap();
+        git(d, &["add", "-A"]);
+        git(d, &["commit", "-q", "-m", "c"]);
+        let repo = Repo::open(d).unwrap();
+        let at = head(&repo, d);
+        let paths = ["b.md", "a.md", "gone.md"].map(str::to_owned);
+        let found = repo.whole_files(&at, &paths, &between_angles).unwrap();
+        let got: Vec<(&str, [u32; 2])> = found
+            .snippets
+            .iter()
+            .map(|s| (s.path.as_str(), s.lines))
+            .collect();
+        let expected = [
+            ("b.md", [1, 1]),
+            ("a.md", [1, 20]),
+            ("a.md", [21, 25]),
+            ("a.md", [27, 31]),
+            ("a.md", [32, 32]),
+        ];
+        assert_eq!(got, expected);
+        assert_eq!(found.snippets[0].text, "<v>");
+        assert_eq!(found.snippets[0].shown, "<*>");
     }
 
     /// 조각의 경계에 걸리거나 여러 줄인 값도 파일 전체를 먼저 가려서 놓치지 않음
