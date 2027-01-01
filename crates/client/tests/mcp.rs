@@ -295,6 +295,16 @@ fn broken_lines_get_an_error_and_the_server_goes_on() {
 }
 
 #[test]
+fn a_line_of_exactly_the_limit_is_answered_and_the_next_one_is_kept() {
+    let f = Fixture::new();
+    let mut full = request(1, "ping", &json!({})).to_string();
+    full.push_str(&" ".repeat(1024 * 1024 - full.len()));
+    let replies = f.lines(&[full, request(2, "ping", &json!({})).to_string()]);
+    let ids: Vec<&Value> = replies.iter().map(|r| &r["id"]).collect();
+    assert_eq!(ids, [1, 2]);
+}
+
+#[test]
 fn a_wrong_tool_input_is_told_to_the_caller() {
     let f = Fixture::new();
     for wrong in [

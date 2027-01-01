@@ -107,7 +107,7 @@ fn serve(repo: &PathBuf) -> Result<(), Failure> {
         if read == 0 {
             return Ok(());
         }
-        let reply = if read as u64 > MAX_LINE {
+        let reply = if read as u64 > MAX_LINE && !line.ends_with(b"\n") {
             input.skip_until(b'\n').map_err(failed)?;
             Some(refusal(&Value::Null, INVALID_REQUEST, "요청이 1MiB를 넘음"))
         } else if line.trim_ascii().is_empty() {
