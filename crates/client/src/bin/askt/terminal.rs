@@ -13,12 +13,12 @@ fn is_by_ai() -> bool {
     std::env::var_os(BY_AI).is_some_and(|v| !v.is_empty())
 }
 
-/// 사람의 글로 보내는 명령이 맨 먼저 부름. `instead`는 사람이 확인하고 보내는 길
+/// 사람의 글로 보내거나 사람의 확인을 남기는 명령이 맨 먼저 부름. `instead`는 사람이 하는 길
 pub(super) fn only_by_person(instead: &str) -> Result<(), Failure> {
     if is_by_ai() {
         return Err(Failure {
             code: UNDECIDED,
-            message: format!("AI가 띄운 명령이라 보내지 않음. {instead}"),
+            message: format!("AI가 띄운 명령이라 하지 않음. {instead}"),
         });
     }
     Ok(())

@@ -57,7 +57,7 @@ const USAGE: &str = "사용법: askt <명령>
   cancel <질문 번호>               내가 보낸 질문을 거둠. 확인하지 않은 AI의 질문은 버림
 
 `http://`는 이 컴퓨터의 서버에만 씀. 그 밖은 `https://`
-Claude Code가 띄운 명령이면 ask <사람>, answer, confirm은 보내지 않음
+Claude Code가 띄운 명령이면 ask <사람>, answer, confirm, people --trust는 하지 않음
 비밀 열쇠와 오간 글은 `~/.askt`(또는 ASKT_HOME)에 나만 읽는 파일로 둠
 
 종료 코드: 0 됨, 2 아직 보내지 못했거나 답이 없거나 확인 못 함, 3 명령이나 입력이 잘못됨
@@ -744,6 +744,7 @@ fn people() -> Result<u8, Failure> {
 }
 
 fn trust(fingerprint: &str) -> Result<u8, Failure> {
+    only_by_person("열쇠의 주인에게 지문을 물어 확인한 사람이 터미널에서 직접 침")?;
     let mut s = Session::open()?;
     s.refresh()?;
     let wanted = fingerprint.replace('-', "").to_lowercase();

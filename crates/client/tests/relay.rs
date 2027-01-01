@@ -49,17 +49,18 @@ fn a_question_reaches_a_teammate_who_was_away_and_the_answer_is_shown_once() {
     assert!(a.askt(&["inbox", "--all"]).out.contains(ANSWER));
 }
 
+/// Claude Code가 도구와 훅으로 띄운 프로세스의 환경
+fn by_ai(person: &Person, args: &[&str]) -> Ran {
+    let mut command = person.command(args);
+    command.env("CLAUDE_CODE_CHILD_SESSION", "1");
+    Ran::of(command.output().unwrap())
+}
+
 /// AI가 셸에서 부른 명령. 사람이 보지 않은 글이 사람의 글로 나가면 안 됨
 #[test]
 fn what_an_ai_writes_in_its_shell_is_not_sent_as_the_persons() {
     let relay = Relay::start();
     let (a, b) = (relay.person("민지"), relay.person("준호"));
-    let by_ai = |person: &Person, args: &[&str]| {
-        let mut command = person.command(args);
-        // Claude Code가 도구와 훅으로 띄운 프로세스의 환경
-        command.env("CLAUDE_CODE_CHILD_SESSION", "1");
-        Ran::of(command.output().unwrap())
-    };
     // 저장소를 먼저 보는 길은 답하는 AI를 부르기 전에 멈춤
     let called = relay.dir.path().join("called");
     let claude = relay.dir.path().join("claude");
@@ -413,6 +414,10 @@ fn a_letter_from_a_changed_key_is_held_back_until_trusted() {
     assert!(!inbox.err.contains(QUESTION));
     let print = new.fingerprint();
     assert!(inbox.err.contains(&print), "{}", inbox.err);
+    // 지문을 물어 확인하는 것은 사람의 일
+    let trusted = by_ai(&a, &["people", "--trust", &print]).is(UNDECIDED);
+    assert!(trusted.err.contains("AI가 띄운 명령"), "{}", trusted.err);
+    assert!(!a.askt(&["inbox"]).is(OK).out.contains(QUESTION));
     a.askt(&["people", "--trust", &print]).is(OK);
     assert!(a.askt(&["inbox"]).is(OK).out.contains(QUESTION));
 }
