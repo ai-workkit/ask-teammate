@@ -51,12 +51,13 @@ legend st plan "계획"
 | 대화 기록 읽기(`--records`, `--team-records`) | serde_json. Claude Code와 Codex의 JSON Lines 파일, Entire가 git에 올린 기록 | `crates/agents` |
 | 비밀값 가림 | regex | `crates/redact` |
 | 답하는 AI | Claude Code(`claude -p`), JSON Schema로 답의 모양을 정함 | `crates/client` |
-| 중계 서버와 공유 기록(계획) | Rust, PostgreSQL | `crates/server` |
+| 중계 서버 | Rust, SQLite(rusqlite), httparse | `crates/server` |
+| 봉인과 서명 | HPKE(RFC 9180, mls-rs-crypto-hpke), Ed25519와 X25519(graviola) | `crates/seal` |
 | CI | GitHub Actions, clippy, cargo-deny | `.github/workflows/`, `deny.toml` |
 
 ## 지금 상태
 
-만드는 중이며 쓸 수 있는 명령은 `askt verify`, `askt ask --local`, `askt draft`, `askt mcp`임. `asktd`, `askt-server`는 실행하면 오류로 끝남.
+만드는 중이며 쓸 수 있는 명령은 `askt verify`, `askt ask --local`, `askt draft`, `askt mcp`와 중계 서버 `askt-server`임. 서버에 붙는 `askt`의 명령은 아직 없음. `asktd`는 실행하면 오류로 끝남.
 
 ## askt verify
 
@@ -239,6 +240,27 @@ codex mcp add shop-evidence -- askt mcp --repo "$(cd ../shop && pwd)"
 - 도구의 답은 부르는 AI가 읽으므로 그 AI의 계정으로 나감
 
 입력, 상한, 한계는 [기술 설계](docs/05-기술-설계.md#askt-mcp)에 있음.
+
+## askt-server
+
+질문과 답을 받는 기기가 가져갈 때까지 맡아 두는 중계 서버. 2~5명 팀 크기의 첫 판으로, 서버 한 대와 파일 하나(SQLite)로 돎.
+
+```bash
+cargo install --locked --path crates/server
+askt-server init --data <폴더>
+askt-server serve --data <폴더> --listen 127.0.0.1:<포트>
+askt-server invite --data <폴더> 민지
+askt-server member list --data <폴더>
+askt-server member remove --data <폴더> 민지
+```
+
+- 글은 받는 기기마다 봉해져 와서 서버가 읽지 못함. 누가 누구에게 언제 보냈는지는 앎
+- 초대 코드는 한 번만 쓰고 24시간 뒤 못 씀. 내보낸 사람의 기기는 바로 거절됨
+- 받은 기기가 확인하면 본문을 지우고, 확인하지 않아도 30일 뒤 지움
+- TLS를 하지 않고 기본은 이 컴퓨터 안에서만 들음. 다른 컴퓨터에서 붙게 하려면 앞에 TLS 프록시를 둠
+- **바깥의 보안 검토를 받지 않음.** 암호 부품은 공개 구현을 썼지만 그것을 잇고 글을 묶은 방법은 이 저장소가 만듦. 고른 것과 남는 위험은 [D-015](docs/decisions.md)와 [보안 문서](docs/06-보안과-개인-정보.md)에 있음
+
+띄우기, 백업, 필요한 CPU는 [운영 문서](docs/07-운영.md#첫-판의-서버)에 있음.
 
 ## 문서
 

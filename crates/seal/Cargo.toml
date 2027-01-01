@@ -1,0 +1,21 @@
+[package]
+name = "askt-seal"
+description = "기기 열쇠, 편지의 봉인과 서명, 부탁의 서명"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+askt-proto = { path = "../proto" }
+base64 = "0.23.1"
+graviola = "0.4.6"
+mls-rs-core = "0.27"
+mls-rs-crypto-hpke = "0.22.1"
+mls-rs-crypto-traits = "0.22.1"
+serde_json = "1"

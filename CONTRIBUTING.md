@@ -30,6 +30,7 @@ cargo test --workspace --locked
 | `crates/redact` | 비밀값 가림 |
 | `crates/agents` | Claude Code와 Codex 연결. 도구마다 파일 하나 |
 | `crates/client` | `askt`, `asktd` |
+| `crates/seal` | 기기 열쇠, 편지의 봉인과 서명 |
 | `crates/server` | `askt-server` |
 | `scripts` | 측정 스크립트. 진짜 모델을 부르는 것은 상한을 받아야 돎 |
 
