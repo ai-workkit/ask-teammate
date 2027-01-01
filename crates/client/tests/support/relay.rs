@@ -8,12 +8,13 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const OK: i32 = 0;
 pub const UNDECIDED: i32 = 2;
 pub const INVALID: i32 = 3;
+const TERMINAL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/terminal.py");
 
 /// 이 크레이트의 시험만 돌릴 때도 진짜 서버를 쓰도록 여기서 빌드함
 pub fn server_program() -> &'static Path {
@@ -234,5 +235,141 @@ impl Person<'_> {
                 .unwrap();
         }
         String::from_utf8_lossy(&all).into_owned()
+    }
+}
+
+/// 떠 있는 `asktd`와 그 기록
+pub struct Running {
+    pub child: Child,
+    log: Arc<Mutex<String>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Running {
+    /// `command`의 표준 오류를 모음
+    pub fn start(mut command: Command) -> Self {
+        let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+        let log = Arc::new(Mutex::new(String::new()));
+        let lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let kept = Arc::clone(&log);
+        std::thread::spawn(move || {
+            for line in lines.map_while(Result::ok) {
+                let mut log = kept.lock().unwrap();
+                log.push_str(&line);
+                log.push('\n');
+            }
+        });
+        Self { child, log }
+    }
+
+    pub fn log(&self) -> String {
+        self.log.lock().unwrap().clone()
+    }
+
+    pub fn until_logged(&self, text: &str) {
+        until(|| self.log().contains(text), || self.log());
+    }
+}
+
+/// `like`와 같은 폴더와 환경 변수로 띄우는 `asktd`
+pub fn daemon(like: &Command, claude: &Path) -> Command {
+    let mut asktd = Command::new(env!("CARGO_BIN_EXE_asktd"));
+    asktd
+        .current_dir(like.get_current_dir().unwrap())
+        .env_clear()
+        .envs(like.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .arg("--claude")
+        .arg(claude)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    asktd
+}
+
+#[track_caller]
+pub fn until(done: impl Fn() -> bool, state: impl Fn() -> String) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(180), "{}", state());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `command`를 새 터미널에서 띄움. 화면에 나온 것이 `out`
+pub fn at_terminal(command: &Command, answers: &str) -> Ran {
+    let mut python = Command::new("python3");
+    python
+        .current_dir(command.get_current_dir().unwrap())
+        .env_clear()
+        .envs(command.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .args([TERMINAL, answers])
+        .arg(command.get_program())
+        .args(command.get_args())
+        .stdin(Stdio::null());
+    Ran::of(python.output().unwrap())
+}
+
+/// 터미널이 없는 곳에서 띄우고 표준 입력으로 `input`을 줌
+pub fn without_terminal(command: &Command, input: &str) -> Ran {
+    let mut child = Command::new("python3")
+        .current_dir(command.get_current_dir().unwrap())
+        .env_clear()
+        .envs(command.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .args([
+            "-c",
+            "import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])",
+        ])
+        .arg(command.get_program())
+        .args(command.get_args())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    Ran::of(child.wait_with_output().unwrap())
+}
+
+/// 표준 입력으로 도구의 결과를 받아 기다리는 훅
+pub struct Hook(Child);
+
+pub fn hook(command: &Command, input: &Value) -> Hook {
+    let mut child = Command::new(command.get_program())
+        .current_dir(command.get_current_dir().unwrap())
+        .env_clear()
+        .envs(command.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .args(command.get_args())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = input.to_string();
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    Hook(child)
+}
+
+impl Hook {
+    pub fn is_waiting(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+
+    /// 끝나기를 기다림. 끝나지 않으면 실패
+    #[track_caller]
+    pub fn finish(mut self) -> Ran {
+        let start = Instant::now();
+        while self.is_waiting() {
+            if start.elapsed() > Duration::from_secs(120) {
+                let _ = self.0.kill();
+                panic!("훅이 끝나지 않음");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ran::of(self.0.wait_with_output().unwrap())
     }
 }

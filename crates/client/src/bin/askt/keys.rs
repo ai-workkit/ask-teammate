@@ -36,6 +36,9 @@ pub(super) struct State {
     pub(super) outbox: Vec<Waiting>,
     /// 받아 적은 글의 번호와 쓴 때
     pub(super) seen: BTreeMap<String, u64>,
+    /// 내 AI가 물으려는 것. 사람이 확인하기 전이라 나가지 않음
+    #[serde(default)]
+    pub(super) proposed: Vec<Proposed>,
 }
 
 impl Default for State {
@@ -46,6 +49,7 @@ impl Default for State {
             questions: Vec::new(),
             outbox: Vec::new(),
             seen: BTreeMap::new(),
+            proposed: Vec::new(),
         }
     }
 }
@@ -98,12 +102,26 @@ pub(super) struct Written {
     pub(super) doubts: Vec<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+pub(super) struct Proposed {
+    /// 나갈 때도 이 번호를 씀
+    pub(super) id: String,
+    pub(super) to: String,
+    /// 가린 글
+    pub(super) text: String,
+    pub(super) repo: Option<String>,
+    pub(super) at: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Answer {
     pub(super) text: String,
     pub(super) by: WrittenBy,
     pub(super) at: u64,
     pub(super) shown: bool,
+    /// 물은 세션에 왔다고 알렸음
+    #[serde(default)]
+    pub(super) told: bool,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -3,8 +3,8 @@
 //! 보낼 글은 먼저 내 컴퓨터에 적고, 서버가 저장했다고 답한 뒤에만 「보냄」이라고 함.
 //! 받은 글은 서명과 봉투를 확인하고 내 컴퓨터에 적은 뒤에 서버에 알림
 
-use crate::ask::{self, Options, Standing, masker};
-use crate::keys::{Answer, Drafted, Home, Question, State, Team, Waiting, Written};
+use crate::ask::{self, Options, Standing, asked, masker};
+use crate::keys::{Answer, Drafted, Home, Proposed, Question, State, Team, Waiting, Written};
 use crate::link::{Link, Trouble, address, now};
 use crate::terminal::Terminal;
 use crate::verify::{Failure, UNDECIDED, clean_whole, invalid};
@@ -36,6 +36,9 @@ const MAX_PAGES: usize = 100;
 /// 번호는 그보다 길게 기억해 같은 글을 두 번 보이지 않음
 const OLDEST: u64 = 2 * KEEP_SECONDS + 2 * CLOCK_SECONDS;
 const REMEMBER: u64 = OLDEST + 24 * 60 * 60;
+/// 확인하지 않은 AI의 질문을 두는 기간과 수(시작값)
+const KEEP_PROPOSED: u64 = 7 * 24 * 60 * 60;
+const MAX_PROPOSED: usize = 20;
 const SHOWN_NAMES: usize = 5;
 /// 이미 낸 알림을 기억하는 수
 const MAX_SAID: usize = 1000;
@@ -50,7 +53,8 @@ const USAGE: &str = "사용법: askt <명령>
   answer <질문 번호> \"<답>\"        받은 질문에 답함
   answer <질문 번호> --draft       `asktd`가 둔 AI 초안을 보고 그대로 보냄. 터미널에서 확인함
   answer <질문 번호> --edit        초안을 EDITOR로 고쳐 내 답으로 보냄. 터미널에서 확인함
-  cancel <질문 번호>               내가 보낸 질문을 거둠
+  confirm <질문 번호>              내 AI가 남긴 질문을 보고 보냄. 터미널에서 확인함
+  cancel <질문 번호>               내가 보낸 질문을 거둠. 확인하지 않은 AI의 질문은 버림
 
 `http://`는 이 컴퓨터의 서버에만 씀. 그 밖은 `https://`
 비밀 열쇠와 오간 글은 `~/.askt`(또는 ASKT_HOME)에 나만 읽는 파일로 둠
@@ -97,6 +101,7 @@ pub fn run(command: &str, args: &[OsString]) -> ExitCode {
         ("answer", Some([id, "--edit"])) => answer_draft(id, true),
         ("answer", Some([id, text])) => answer(id, text),
         ("cancel", Some([id])) => cancel(id),
+        ("confirm", Some([id])) => confirm(id),
         _ => Err(invalid(format!(
             "askt {command}의 인자가 틀림. `askt {command} --help`"
         ))),
@@ -264,6 +269,8 @@ impl Session {
         let old = now().saturating_sub(REMEMBER);
         state.seen.retain(|_, at| *at >= old);
         state.questions.retain(|q| q.at >= old);
+        let old = now().saturating_sub(KEEP_PROPOSED);
+        state.proposed.retain(|p| p.at >= old);
         Ok(Self {
             link: Link::new(team.server.clone()),
             home,
@@ -354,7 +361,7 @@ impl Session {
         names.sort_by_key(|n| distance(n, name));
         let mut why = format!("{name}이라는 팀원이 없어 보내지 않음");
         if self.directory.is_none() {
-            why.push_str("(서버에 닿지 못해 기억한 이름만 봄)");
+            why.push_str("(기억한 이름만 봄)");
         }
         if !names.is_empty() {
             let near: Vec<&str> = names.iter().take(SHOWN_NAMES).map(|n| n.as_str()).collect();
@@ -569,6 +576,7 @@ impl Session {
                 by: head.by.clone(),
                 at: head.at,
                 shown: false,
+                told: false,
             }),
             (Kind::Cancel, Some(q)) if !q.mine && q.with == head.from => {
                 q.closed = true;
@@ -641,7 +649,7 @@ fn changed(name: &str, known: &[Public], strange: &[Public]) -> String {
 }
 
 /// `q-`와 16진수 10자리. 화면에 그대로 나가고 사람이 명령에 옮겨 적는 값임
-fn is_question(id: &str) -> bool {
+pub(super) fn is_question(id: &str) -> bool {
     id.strip_prefix("q-").is_some_and(|hex| {
         hex.len() == 10
             && hex
@@ -790,32 +798,16 @@ pub(super) fn ask(o: &Options, to: &To) -> Result<u8, Failure> {
     let text = leaving(&o.question)?;
     let repo = to.repo.as_deref().and_then(first_commit);
 
-    let (mut s, devices) = addressed(&to.name)?;
-    let id = format!(
-        "q-{}",
-        hex(&random::<5>().map_err(|e| undecided(e.to_string()))?)
-    );
-    let leaves = Text {
-        text: &text,
-        by: WrittenBy::Person,
-        repo: repo.clone(),
-    };
-    s.write(Kind::Question, &id, &to.name, &devices, leaves)?;
-    s.state.questions.push(Question {
+    let id = new_question()?;
+    let question = Proposed {
         id: id.clone(),
-        with: to.name.clone(),
-        mine: true,
+        to: to.name.clone(),
         text,
-        by: WrittenBy::Person,
         repo,
         at: now(),
-        closed: false,
-        answered: false,
-        answers: Vec::new(),
-        draft: None,
-    });
-    s.save()?;
-    if !sent(&mut s, &id, &Kind::Question, &to.name)? {
+    };
+    let (mut s, devices) = addressed(&to.name)?;
+    if !s.send_question(question, &devices, WrittenBy::Person)? {
         return Ok(UNDECIDED);
     }
     drop(s);
@@ -844,6 +836,135 @@ pub(super) fn ask(o: &Options, to: &To) -> Result<u8, Failure> {
         "아직 답이 없음. 답은 `askt inbox`, 거두려면 `askt cancel {id}`\n"
     ));
     Ok(UNDECIDED)
+}
+
+fn new_question() -> Result<String, Failure> {
+    let random = random::<5>().map_err(|e| undecided(e.to_string()))?;
+    Ok(format!("q-{}", hex(&random)))
+}
+
+impl Session {
+    /// 적고 보냄. 아직 나가지 않았으면 거짓
+    fn send_question(
+        &mut self,
+        question: Proposed,
+        devices: &[Public],
+        by: WrittenBy,
+    ) -> Result<bool, Failure> {
+        let Proposed {
+            id, to, text, repo, ..
+        } = question;
+        let leaves = Text {
+            text: &text,
+            by: by.clone(),
+            repo: repo.clone(),
+        };
+        self.write(Kind::Question, &id, &to, devices, leaves)?;
+        self.state.proposed.retain(|p| p.id != id);
+        self.state.questions.push(Question {
+            id: id.clone(),
+            with: to.clone(),
+            mine: true,
+            text,
+            by,
+            repo,
+            at: now(),
+            closed: false,
+            answered: false,
+            answers: Vec::new(),
+            draft: None,
+        });
+        self.save()?;
+        sent(self, &id, &Kind::Question, &to)
+    }
+
+    fn proposed(&self, id: &str) -> Option<Proposed> {
+        self.state.proposed.iter().find(|p| p.id == id).cloned()
+    }
+
+    /// 물은 번호들에 온 답. 알린 것으로 적으므로 같은 답을 두 번 알리지 않음
+    pub(super) fn arrived(&mut self, asked: &BTreeSet<String>) -> Result<Arrival, Failure> {
+        let mut came = Vec::new();
+        let mut waiting = self.state.proposed.iter().any(|p| asked.contains(&p.id));
+        let mine = self.state.questions.iter_mut();
+        for q in mine.filter(|q| q.mine && asked.contains(&q.id)) {
+            waiting |= !q.closed && q.answers.is_empty();
+            let mut fresh = false;
+            for answer in q.answers.iter_mut().filter(|a| !a.shown && !a.told) {
+                answer.told = true;
+                fresh = true;
+            }
+            if fresh {
+                came.push((q.with.clone(), q.id.clone()));
+            }
+        }
+        if !came.is_empty() {
+            self.save()?;
+            return Ok(Arrival::Came(came));
+        }
+        Ok(if waiting {
+            Arrival::Waiting
+        } else {
+            Arrival::Nothing
+        })
+    }
+}
+
+/// 훅이 기다리는 질문들의 지금
+pub(super) enum Arrival {
+    /// 답한 사람과 질문 번호
+    Came(Vec<(String, String)>),
+    Waiting,
+    /// 내가 물은 것이 아니거나, 거뒀거나, 이미 알렸거나 읽음
+    Nothing,
+}
+
+/// AI가 물으려는 글을 적어 둠. 보내지 않고 서버와 말하지도 않음
+pub(super) fn propose(to: &str, question: String, repo: &Path) -> Result<Proposed, Failure> {
+    let text = masked(&asked(Some(question))?)?;
+    let repo = first_commit(repo);
+    let mut s = Session::open()?;
+    s.recipients(to)?;
+    if s.state.proposed.len() >= MAX_PROPOSED {
+        return Err(undecided(format!(
+            "확인을 기다리는 질문이 이미 {MAX_PROPOSED}개라 남기지 않음"
+        )));
+    }
+    let left = Proposed {
+        id: new_question()?,
+        to: to.to_owned(),
+        text,
+        repo,
+        at: now(),
+    };
+    s.state.proposed.push(left.clone());
+    s.save()?;
+    Ok(left)
+}
+
+/// AI가 남긴 질문을 사람이 보고 보냄
+fn confirm(id: &str) -> Result<u8, Failure> {
+    let mut terminal = Terminal::open()?;
+    let missing = || invalid("내 AI가 남긴 질문 가운데 그 번호가 없음. `askt inbox`");
+    let question = Session::open()?.proposed(id).ok_or_else(missing)?;
+    let mut shown = format!(
+        "{}에게 나갈 글. AI가 쓴 것으로 적혀 나감\n",
+        clean_whole(&question.to)
+    );
+    quoted(&mut shown, &question.text);
+    if !terminal.agrees(&shown, "이대로 보낼까요?")? {
+        return Err(undecided(format!(
+            "보내지 않음. 버리려면 `askt cancel {id}`"
+        )));
+    }
+    let (mut s, devices) = addressed(&question.to)?;
+    // 묻는 사이에 다른 터미널에서 보냈거나 버렸을 수 있음
+    let question = s.proposed(id).ok_or_else(missing)?;
+    Ok(if s.send_question(question, &devices, WrittenBy::Ai)? {
+        OK
+    } else {
+        UNDECIDED
+    })
 }
 
 /// 질문에 함께 적는, 어느 저장소의 것인지. 상대도 그 저장소를 가졌을 때만 알아봄. 저장소가 아니거나
@@ -948,9 +1069,13 @@ fn inbox(all: bool) -> Result<u8, Failure> {
                 (_, true) => " 답함",
                 _ => "",
             };
+            let by = match q.by {
+                WrittenBy::Person => "",
+                _ => "의 AI가 쓴 질문",
+            };
             let _ = writeln!(
                 out,
-                "  {} {}, {}{mark}",
+                "  {} {}{by}, {}{mark}",
                 q.id,
                 clean_whole(&q.with),
                 utc(q.at)
@@ -982,6 +1107,14 @@ fn inbox(all: bool) -> Result<u8, Failure> {
                 "답을 기다림"
             };
             let _ = writeln!(out, "{} {}에게 물음, {waiting}", q.id, clean_whole(&q.with));
+        }
+    }
+    if !s.state.proposed.is_empty() {
+        let _ = writeln!(out, "내 AI가 물으려는 것. 확인하기 전에는 나가지 않음");
+        for p in &s.state.proposed {
+            let _ = writeln!(out, "  {} {}에게, {}", p.id, clean_whole(&p.to), utc(p.at));
+            quoted(&mut out, &p.text);
+            let _ = writeln!(out, "    보고 보내기: askt confirm {}", p.id);
         }
     }
     if out.is_empty() {
@@ -1022,7 +1155,6 @@ fn answer_draft(id: &str, edit: bool) -> Result<u8, Failure> {
             note(&f.message);
         }
         let folder = s.home.dir().join(format!("edit-{}", std::process::id()));
-        s.save()?;
         let q = s.answerable(id)?;
         if q.answered {
             return Err(invalid("이미 답한 질문임"));
@@ -1126,6 +1258,12 @@ fn deliver(id: &str, text: &str, by: WrittenBy) -> Result<u8, Failure> {
 
 fn cancel(id: &str) -> Result<u8, Failure> {
     let mut s = Session::open()?;
+    if s.proposed(id).is_some() {
+        s.state.proposed.retain(|p| p.id != id);
+        s.save()?;
+        say(&format!("{id}를 버림. 나간 적 없음\n"));
+        return Ok(OK);
+    }
     if let Err(f) = s.refresh() {
         note(&f.message);
     }

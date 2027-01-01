@@ -3,12 +3,12 @@
 
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use support::{INVALID, OK, Ran, Relay, UNDECIDED};
+use std::process::Command;
+use std::time::Duration;
+use support::{
+    INVALID, OK, Ran, Relay, Running, UNDECIDED, at_terminal, daemon, until, without_terminal,
+};
 
 #[path = "support/ai.rs"]
 mod made_up;
@@ -17,43 +17,10 @@ mod support;
 
 const QUESTION: &str = "MAX_RETRY 값은 몇이야?";
 const SESSION: &str = "11111111-aaaa-4bbb-8ccc-000000000001";
-const TERMINAL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/terminal.py");
 
 /// 묻는 민지와 답하는 준호. 민지의 저장소는 준호의 것을 clone한 것
 struct Two {
     relay: Relay,
-}
-
-/// 떠 있는 `asktd`와 그 기록
-struct Running {
-    child: Child,
-    log: Arc<Mutex<String>>,
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Running {
-    fn log(&self) -> String {
-        self.log.lock().unwrap().clone()
-    }
-
-    fn until_logged(&self, text: &str) {
-        until(|| self.log().contains(text), || self.log());
-    }
-}
-
-#[track_caller]
-fn until(done: impl Fn() -> bool, state: impl Fn() -> String) {
-    let start = Instant::now();
-    while !done() {
-        assert!(start.elapsed() < Duration::from_secs(180), "{}", state());
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 impl Two {
@@ -170,34 +137,11 @@ impl Two {
     }
 
     fn daemon(&self) -> Command {
-        let mut command = self.owner_command(&[]);
-        let mut asktd = Command::new(env!("CARGO_BIN_EXE_asktd"));
-        asktd
-            .current_dir(self.relay.dir.path())
-            .env_clear()
-            .envs(command.get_envs().filter_map(|(k, v)| Some((k, v?))))
-            .arg("--claude")
-            .arg(self.path("claude"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        command = asktd;
-        command
+        daemon(&self.owner_command(&[]), &self.path("claude"))
     }
 
     fn asktd(&self) -> Running {
-        let mut child = self.daemon().spawn().unwrap();
-        let log = Arc::new(Mutex::new(String::new()));
-        let lines = BufReader::new(child.stderr.take().unwrap()).lines();
-        let kept = Arc::clone(&log);
-        std::thread::spawn(move || {
-            for line in lines.map_while(Result::ok) {
-                let mut log = kept.lock().unwrap();
-                log.push_str(&line);
-                log.push('\n');
-            }
-        });
-        Running { child, log }
+        Running::start(self.daemon())
     }
 
     fn inbox(&self) -> String {
@@ -214,41 +158,6 @@ impl Two {
         let text = fs::read(self.path(who).join("state.json")).unwrap();
         serde_json::from_slice(&text).unwrap()
     }
-}
-
-/// `command`를 새 터미널에서 띄움. 화면에 나온 것이 `out`
-fn at_terminal(command: &Command, answers: &str) -> Ran {
-    let mut python = Command::new("python3");
-    python
-        .current_dir(command.get_current_dir().unwrap())
-        .env_clear()
-        .envs(command.get_envs().filter_map(|(k, v)| Some((k, v?))))
-        .args([TERMINAL, answers])
-        .arg(command.get_program())
-        .args(command.get_args())
-        .stdin(Stdio::null());
-    Ran::of(python.output().unwrap())
-}
-
-/// 터미널이 없는 곳에서 띄우고 표준 입력으로 `input`을 줌
-fn without_terminal(command: &Command, input: &str) -> Ran {
-    let mut child = Command::new("python3")
-        .current_dir(command.get_current_dir().unwrap())
-        .env_clear()
-        .envs(command.get_envs().filter_map(|(k, v)| Some((k, v?))))
-        .args([
-            "-c",
-            "import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])",
-        ])
-        .arg(command.get_program())
-        .args(command.get_args())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
-    Ran::of(child.wait_with_output().unwrap())
 }
 
 /// 근거가 있는 문장과 대화에만 있는 문장
@@ -269,6 +178,13 @@ fn a_question_is_drafted_and_leaves_only_after_its_owner_says_so() {
     two.ai(&[made_up::right()]);
     let asktd = two.asktd();
     let id = two.ask(QUESTION);
+    // 물은 민지의 세션에 걸린 훅과 민지의 `asktd`
+    let asker = two.relay.at("민지");
+    let _asker_asktd = Running::start(daemon(&asker.command(&[]), &two.path("claude")));
+    let session = support::hook(
+        &asker.command(&["hook"]),
+        &json!({"tool_response": {"stdout": format!("준호에게 보냄 ({id})")}}),
+    );
     let inbox = two.inbox_until("AI 초안");
     assert!(inbox.contains("보내지 않음"), "{inbox}");
     assert!(inbox.contains("MAX_RETRY 값은 3이에요."), "{inbox}");
@@ -297,6 +213,8 @@ fn a_question_is_drafted_and_leaves_only_after_its_owner_says_so() {
     );
     assert!(!two.inbox().contains(QUESTION));
 
+    let woken = session.finish().is(UNDECIDED);
+    assert!(woken.err.contains(&id), "{}", woken.err);
     let got = two.asker(&["inbox"]).is(OK).out;
     assert!(got.contains("준호의 AI가 쓴 답"), "{got}");
     assert!(got.contains("| MAX_RETRY 값은 3이에요."), "{got}");
