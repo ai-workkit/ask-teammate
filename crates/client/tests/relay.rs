@@ -7,11 +7,12 @@ use askt_seal::{Keys, seal};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const OK: i32 = 0;
@@ -355,6 +356,80 @@ fn a_letter_delivered_again_is_not_shown_again() {
     assert_eq!(all.matches(ANSWER).count(), 1, "{all}");
     let waiting = relay.count("SELECT count(*) FROM letter WHERE envelope IS NOT NULL");
     assert_eq!(waiting, 0, "다시 받은 것도 확인해 지움");
+}
+
+/// 첫 쪽을 본 뒤에 들어온 사람의 글이 둘째 쪽에 옴. 앞의 목록에 없다고 버리면 글이 사라짐
+#[test]
+fn a_letter_from_someone_who_joined_while_reading_is_kept() {
+    let relay = Relay::start();
+    let (a, b) = (relay.person("민지"), relay.person("준호"));
+    b.ask("민지", "준호의 질문").is(UNDECIDED);
+
+    let between = TcpListener::bind("127.0.0.1:0").unwrap();
+    let team = a.home.join("team.json");
+    let addr = between.local_addr().unwrap().to_string();
+    let changed = fs::read_to_string(&team).unwrap();
+    fs::write(&team, changed.replace(&relay.addr.to_string(), &addr)).unwrap();
+    between.set_nonblocking(true).unwrap();
+    let done = AtomicBool::new(false);
+    let inbox = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut fetches = 0;
+            while !done.load(Ordering::SeqCst) {
+                let Ok((mut client, _)) = between.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                client.set_nonblocking(false).unwrap();
+                let request = read_request(&mut client);
+                if request.starts_with(b"POST /v1/fetch ") {
+                    fetches += 1;
+                    if fetches == 2 {
+                        relay.person("서연").ask("민지", "서연의 질문");
+                    }
+                }
+                let mut server = TcpStream::connect(relay.addr).unwrap();
+                server.write_all(&request).unwrap();
+                let mut reply = Vec::new();
+                server.read_to_end(&mut reply).unwrap();
+                client.write_all(&reply).unwrap();
+            }
+        });
+        let inbox = a.command(&["inbox"]).output();
+        done.store(true, Ordering::SeqCst);
+        Ran::of(inbox.unwrap())
+    });
+    let inbox = inbox.is(OK);
+    assert!(inbox.out.contains("준호의 질문"), "{}", inbox.out);
+    assert!(
+        inbox.out.contains("서연의 질문"),
+        "{}\n{}",
+        inbox.out,
+        inbox.err
+    );
+    assert!(!inbox.err.contains("버림"), "{}", inbox.err);
+}
+
+/// 머리와 `Content-Length`만큼의 본문
+fn read_request(stream: &mut TcpStream) -> Vec<u8> {
+    let mut lines = BufReader::new(stream);
+    let (mut all, mut length) = (Vec::new(), 0);
+    loop {
+        let mut line = String::new();
+        assert_ne!(lines.read_line(&mut line).unwrap(), 0);
+        all.extend(line.as_bytes());
+        let (name, value) = line.trim().split_once(':').unwrap_or_default();
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse().unwrap();
+        }
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let mut body = vec![0; length];
+    lines.read_exact(&mut body).unwrap();
+    all.extend(body);
+    all
 }
 
 #[test]

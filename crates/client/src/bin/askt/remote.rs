@@ -434,6 +434,8 @@ impl Session {
                 break;
             };
             after = last.seq;
+            // 앞에 받은 목록에는 그 뒤에 들어온 사람이 없어, 그 글을 모르는 기기의 것으로 버리게 됨
+            self.directory = None;
             self.refresh()?;
             let mut ids = Vec::new();
             for stored in &got.letters {
