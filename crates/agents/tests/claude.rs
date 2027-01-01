@@ -981,3 +981,28 @@ fn a_call_without_its_field_or_result_is_unknown() {
     assert_eq!(whats(&record), [What::Person("q".into())]);
     assert_eq!(record.skipped.get("bad-call-unknown"), Some(&2));
 }
+
+#[test]
+fn the_size_of_the_conversation_is_that_of_the_last_answer() {
+    let answer = |usage: Value| {
+        let mut r = ai(json!({"type": "text", "text": "네"}));
+        r["message"]["usage"] = usage;
+        r
+    };
+    let usage = |input: u64, output: u64| {
+        json!({"input_tokens": input, "output_tokens": output,
+               "cache_creation_input_tokens": 100, "cache_read_input_tokens": 1000})
+    };
+    let size = |rows: &[Value]| read(rows).unwrap().context_tokens;
+    assert_eq!(size(&[says("a")]), None);
+    assert_eq!(
+        size(&[answer(usage(9, 9)), answer(usage(5, 20))]),
+        Some(1125)
+    );
+    // 도구가 적은 안내의 0과 모르는 모양은 앞의 값을 지우지 않음
+    let zero = json!({"input_tokens": 0, "output_tokens": 0,
+        "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0});
+    for odd in [zero, json!({"input_tokens": 3}), json!(null)] {
+        assert_eq!(size(&[answer(usage(5, 20)), answer(odd)]), Some(1125));
+    }
+}

@@ -2,7 +2,7 @@
 //!
 //! 키 파일처럼 보이는 경로는 후보와 파일 목록에서 뺌
 
-use crate::git::Session;
+use crate::git::{Session, is_repo_path};
 use crate::{CommitId, Error, Repo};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -309,6 +309,33 @@ impl Repo {
             keyed,
             common,
         })
+    }
+
+    /// `path`의 정한 줄. 빼는 파일은 `find_lines`와 같고, 없는 줄과 조각의 상한을 넘는 줄도 `None`
+    pub fn lines_at(
+        &self,
+        at: &CommitId,
+        path: &str,
+        [start, end]: [u32; 2],
+        mask: Mask,
+    ) -> Result<Option<Snippet>, Error> {
+        if !is_repo_path(path)
+            || is_hidden_path(path)
+            || start == 0
+            || end < start
+            || end - start >= MAX_LINES
+        {
+            return Ok(None);
+        }
+        let Some(text) = read(&self.session(), at, path, mask, &mut BTreeSet::new())? else {
+            return Ok(None);
+        };
+        let original: Vec<&str> = lines(&text.original).collect();
+        let shown: Vec<&str> = lines(&text.shown).collect();
+        let fits = original
+            .get(start as usize - 1..end as usize)
+            .is_some_and(|cited| cited.iter().all(|l| l.len() <= MAX_LINE));
+        Ok(fits.then(|| cut(path, &original, &shown, [start, end])))
     }
 
     /// `paths`의 파일을 처음부터 조각으로 나눈 것. 파일의 차례를 지킴. 빼는 파일은
@@ -967,6 +994,42 @@ mod tests {
         assert_eq!(got, expected);
         assert_eq!(found.snippets[0].text, "<v>");
         assert_eq!(found.snippets[0].shown, "<*>");
+    }
+
+    /// 줄을 정해 꺼낼 때도 파일 전체를 먼저 가리고, 내지 않는 파일과 줄은 내지 않음
+    #[test]
+    fn cited_lines_are_masked_as_a_whole_file_and_hidden_ones_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        let repo = Repo::open(d).unwrap();
+        assert_eq!(repo.head().unwrap(), None);
+        let file = format!("<a\nb>\nc\n{}\n{}", "y".repeat(501), "z\n".repeat(30));
+        std::fs::write(d.join("a.txt"), file).unwrap();
+        std::fs::write(d.join("server.key"), "c\n").unwrap();
+        git(d, &["add", "-A"]);
+        git(d, &["commit", "-q", "-m", "c"]);
+        std::fs::write(d.join("later.txt"), "c\n").unwrap();
+        let at = repo.head().unwrap().unwrap();
+        assert_eq!(at, head(&repo, d));
+        let cited = |path: &str, lines| repo.lines_at(&at, path, lines, &between_angles).unwrap();
+        let found = cited("a.txt", [2, 3]).unwrap();
+        assert_eq!((found.lines, found.text.as_str()), ([2, 3], "b>\nc"));
+        assert!(!found.shown.contains('b'), "{found:?}");
+        assert!(cited("a.txt", [5, 24]).is_some());
+        for (path, lines) in [
+            ("a.txt", [0, 1]),
+            ("a.txt", [3, 2]),
+            ("a.txt", [3, 4]),
+            ("a.txt", [5, 25]),
+            ("a.txt", [34, 35]),
+            ("server.key", [1, 1]),
+            ("later.txt", [1, 1]),
+            ("../a.txt", [1, 1]),
+            ("-a", [1, 1]),
+        ] {
+            assert_eq!(cited(path, lines), None, "{path} {lines:?}");
+        }
     }
 
     /// 조각의 경계에 걸리거나 여러 줄인 값도 파일 전체를 먼저 가려서 놓치지 않음

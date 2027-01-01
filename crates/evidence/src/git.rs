@@ -250,8 +250,8 @@ impl Repo {
         })
     }
 
-    /// 연 저장소의 신원. 작업 폴더가 없는 bare 저장소는 그 폴더
-    fn identity(&self) -> Option<PathBuf> {
+    /// 연 저장소의 신원. 연결된 작업 폴더에서 열어도 같음. 작업 폴더가 없는 bare 저장소는 그 폴더
+    pub fn identity(&self) -> Option<PathBuf> {
         let dir = self.roots.first()?;
         if dir.join(".git").symlink_metadata().is_ok() {
             return Some(identity(dir));
@@ -352,6 +352,11 @@ impl Repo {
     /// 해시 모양의 값을 커밋으로 바꿈. 모양이 다르거나 없으면 `None`
     pub fn resolve_commit(&self, hash: &str) -> Result<Option<CommitId>, Error> {
         self.session().resolve_commit(hash)
+    }
+
+    /// 연 작업 폴더가 지금 선 커밋. 아직 커밋이 없으면 `None`
+    pub fn head(&self) -> Result<Option<CommitId>, Error> {
+        self.session().verify_commit("HEAD")
     }
 
     /// 마지막으로 받은 원격 기본 브랜치의 이름과 커밋. 받는 일은 부르는 쪽이 함

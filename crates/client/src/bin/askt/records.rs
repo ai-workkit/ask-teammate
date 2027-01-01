@@ -205,6 +205,22 @@ fn claude_files(root: &Path, repo: &Repo, shut: &mut usize) -> Vec<File> {
         .collect()
 }
 
+/// 이 저장소에서 시작한 Claude Code 세션의 파일과, 그 세션을 시작한 작업 폴더의 맨 위. 새로 고친
+/// 것부터. 아래 폴더에서 시작한 것은 맨 위에서 이을 수 없어 뺌
+pub fn sessions(root: &Path, repo: &Repo) -> Vec<(PathBuf, PathBuf)> {
+    let mut found: Vec<(File, PathBuf)> = repo
+        .work_dirs()
+        .into_iter()
+        .flat_map(|work| {
+            let folder = root.join(project_name(&work));
+            let files = entries(&folder, &mut 0).into_iter();
+            files.filter_map(move |path| Some((file(Tool::ClaudeCode, path)?, work.clone())))
+        })
+        .collect();
+    found.sort_by(|(a, _), (b, _)| b.changed.cmp(&a.changed).then_with(|| a.path.cmp(&b.path)));
+    found.into_iter().map(|(f, work)| (f.path, work)).collect()
+}
+
 /// Codex의 파일 이름 `rollout-<때>-<세션>[_<새 번호>].jsonl[.zst]`. 되감으면(`thread/revert`)
 /// 세션 번호는 그대로 두고 새 번호를 붙인 파일을 만듦. 되감지 않은 파일의 번호는 세션 번호
 struct Name {

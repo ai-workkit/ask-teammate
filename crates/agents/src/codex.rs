@@ -219,6 +219,7 @@ fn read_cut(
         // 다른 저장소의 일이 섞였으면 시작 때의 커밋을 붙이지 않음
         commit: session.commit.filter(|_| !session.moved),
         forked_from: session.forked_from,
+        context_tokens: None,
         events: reader.events,
         unknown: reader.unknown,
         skipped: reader.skipped,

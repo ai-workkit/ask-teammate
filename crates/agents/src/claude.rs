@@ -287,6 +287,18 @@ fn outcome_of(row: &Value, block: &Value, failed: bool) -> Outcome {
     }
 }
 
+/// 답 하나에 들어가고 나온 토큰. 캐시에서 읽은 것도 문맥에 듦. 하나라도 모르면 없음
+fn context_tokens(usage: &Value) -> Option<u64> {
+    [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "output_tokens",
+    ]
+    .iter()
+    .try_fold(0u64, |sum, name| sum.checked_add(usage[name].as_u64()?))
+}
+
 /// 줄 사이의 이음. 되감으면 같은 부모에서 새 갈래가 생김
 #[derive(Default)]
 struct Tree {
@@ -406,6 +418,7 @@ struct Reader {
     /// 말과 일이 담긴 줄에 나온 세션 번호
     sessions: BTreeSet<String>,
     derived: bool,
+    context_tokens: Option<u64>,
     /// `events`의 각 자리가 나온 줄의 `uuid`
     sources: Vec<Option<String>>,
     row_uuid: Option<String>,
@@ -431,6 +444,7 @@ pub fn read_from(rows: impl BufRead, name: &str, limits: Limits) -> Result<Recor
         at: Cursor::new(Tool::ClaudeCode),
         sessions: BTreeSet::new(),
         derived: false,
+        context_tokens: None,
         sources: Vec::new(),
         row_uuid: None,
         tree: Tree::default(),
@@ -480,6 +494,7 @@ pub fn read_from(rows: impl BufRead, name: &str, limits: Limits) -> Result<Recor
         session_id,
         commit: None,
         forked_from: None,
+        context_tokens: reader.context_tokens,
         events: reader.events.into_iter().flatten().collect(),
         unknown: reader.unknown,
         skipped: reader.skipped,
@@ -604,6 +619,10 @@ impl Reader {
 
     fn assistant(&mut self, row: &Value, meta: Event) -> Result<(), Error> {
         let message = self.at.object(row, "message")?;
+        // 도구가 스스로 적은 안내(0)는 모델의 답이 아님
+        if let Some(tokens) = context_tokens(&message["usage"]).filter(|n| *n > 0) {
+            self.context_tokens = Some(tokens);
+        }
         for block in self.at.array(message, "message.content")? {
             match self.at.str(block, "message.content.type")? {
                 "thinking" | "redacted_thinking" => {}
