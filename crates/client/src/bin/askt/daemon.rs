@@ -83,9 +83,12 @@ fn turn(on: &mut Option<Vec<PathBuf>>, claude: Option<&Path>) -> Result<bool, Fa
     let reached = s.sync();
     if on.as_ref() != Some(&now_on) {
         s.forget_unplaced();
-        s.save()?;
     }
     let next = s.undrafted();
+    if next.is_some() {
+        // 초안을 적지 못할 상태면 여기서 멈춰 AI를 되풀이해 부르지 않음
+        s.save()?;
+    }
     // AI가 도는 동안 다른 `askt`가 쓸 수 있게 잠금을 놓음
     drop(s);
     let on = on.insert(now_on);

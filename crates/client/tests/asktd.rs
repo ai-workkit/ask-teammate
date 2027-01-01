@@ -274,6 +274,43 @@ fn a_draft_with_a_mark_is_confirmed_once_more() {
     assert!(!got.contains("BACKOFF"), "{got}");
 }
 
+/// 복사하기에는 큰 대화라 기록에서 찾아 쓴 초안
+#[test]
+fn a_draft_from_records_does_not_carry_when_or_what_was_said() {
+    let two = Two::new();
+    let work = two.work("repo");
+    let big = made_up::talk(SESSION, &work, 200_000);
+    made_up::record(&two.path("user"), SESSION, &work, &big);
+    two.ai(&[
+        json!({"terms": ["BACKOFF"]}),
+        json!({"claims": [{"text": "BACKOFF는 지수예요.", "evidence": [1]}]}),
+    ]);
+    for n in [1, 2] {
+        let reply = two.path(&format!("log/reply-{n}"));
+        let text = fs::read_to_string(&reply).unwrap();
+        let mut lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // 이 길의 AI는 읽는 도구도 원래 세션의 비용도 없이 뜸
+        lines[0]["tools"] = json!(["StructuredOutput"]);
+        lines[1]["total_cost_usd"] = json!(0.01);
+        fs::write(reply, format!("{}\n{}\n", lines[0], lines[1])).unwrap();
+    }
+    let _asktd = two.asktd();
+    let id = two.ask("BACKOFF는 무슨 방식이야?");
+    let inbox = two.inbox_until("AI 초안");
+    assert!(inbox.contains("2026-12-01"), "{inbox}");
+    let args = ["answer", &id, "--draft"];
+    two.owner_at_terminal("yy", &args).is(OK);
+    let got = two.asker(&["inbox"]).is(OK).out;
+    assert!(got.contains("| BACKOFF는 지수예요."), "{got}");
+    assert!(got.contains("[1] 쓴 쪽의 대화 기록"), "{got}");
+    for kept in ["2026-12-01", "지수로 하자", "지수로 했어요", "Claude"] {
+        assert!(!got.contains(kept), "{kept}\n{got}");
+    }
+}
+
 #[test]
 fn an_edited_draft_is_the_owners_own_answer() {
     let two = Two::new();
@@ -357,9 +394,12 @@ fn a_question_that_fits_no_or_many_repositories_is_not_drafted() {
     let two = Two::new();
     two.ai(&[made_up::right()]);
     let _asktd = two.asktd();
-    // 저장소를 적지 않음
+    // 저장소 안에서 불러도 `--direct`면 `--repo` 없이는 적지 않음
     let args = ["ask", "준호", "--direct", "--wait", "0", QUESTION];
-    let id = two.asker(&args).is(UNDECIDED).question();
+    let mut inside = two.relay.at("민지").command(&args);
+    inside.current_dir(two.path("asker"));
+    let asked = Ran::of(inside.output().unwrap()).is(UNDECIDED);
+    let id = asked.question();
     let inbox = two.inbox_until("초안 없음");
     assert!(inbox.contains("적혀 있지 않"), "{inbox}");
     two.owner(&["answer", &id, "응"]).is(OK);
@@ -465,8 +505,9 @@ fn only_one_asktd_runs_for_one_person() {
     let two = Two::new();
     let asktd = two.asktd();
     asktd.until_logged("떠 있음");
-    let second = Ran::of(two.daemon().output().unwrap()).is(INVALID);
-    assert!(second.err.contains("이미"), "{}", second.err);
+    let mut second = two.asktd();
+    second.until_logged("이미");
+    assert_eq!(second.child.wait().unwrap().code(), Some(INVALID));
     drop(asktd);
     let again = two.asktd();
     again.until_logged("떠 있음");
@@ -528,9 +569,26 @@ fn set_private(path: &Path) {
 }
 
 #[test]
+fn the_ai_is_not_called_when_the_draft_could_not_be_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let two = Two::new();
+    two.ai(&[made_up::right()]);
+    two.ask(QUESTION);
+    two.inbox();
+    let home = two.path("준호");
+    fs::write(home.join("asktd.lock"), "").unwrap();
+    let set = |mode| fs::set_permissions(&home, fs::Permissions::from_mode(mode)).unwrap();
+    set(0o500);
+    let asktd = two.asktd();
+    asktd.until_logged("state.json");
+    set(0o700);
+    assert_eq!(two.calls(), 0);
+}
+
+#[test]
 fn stopping_asktd_stops_the_ai_it_started() {
     let two = Two::new();
-    two.ai_script("echo $$ > \"$log/pid\"; exec sleep 60");
+    two.ai_script("echo $$ > \"$log/pid\"; exec sleep 300");
     let asktd = two.asktd();
     two.ask(QUESTION);
     let pid = || fs::read_to_string(two.path("log/pid")).unwrap_or_default();
