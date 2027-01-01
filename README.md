@@ -2,6 +2,58 @@
 
 동료에게 묻기 전에 내 저장소에서 먼저 찾고, 모자라면 동료의 AI에게 물어 근거가 붙은 답을 받는 도구. 명령 이름은 `askt`.
 
+## 구조와 기술
+
+<!-- archdeck:figure -->
+<a href="README-diagrams/ask-teammate-tech.svg#gh-light-mode-only"><img alt="ask-teammate의 구조와 기술" src="README-diagrams/ask-teammate-tech.svg"></a><a href="README-diagrams/ask-teammate-tech.dark.svg#gh-dark-mode-only" style="display:none"><img alt="ask-teammate의 구조와 기술" src="README-diagrams/ask-teammate-tech.dark.svg"></a>
+
+<details><summary>dg</summary>
+
+```dg
+fig ask-teammate-tech "ask-teammate의 구조와 기술" box=row
+zone mine "내 컴퓨터" kind=ours : askt evidence records redact repo logs claude asktd
+zone later "중계 서버" kind=later : server pg
+node askt "askt 명령" "Rust" icon=screen
+node evidence "근거 찾기와 낡음 판정" "Rust" icon=quality
+node records "대화 기록 읽기" "Rust, serde_json" icon=clean
+node repo "내 저장소" "git" icon=storage
+node logs "내 대화 기록" "Claude Code, Codex" icon=file
+node redact "비밀값 가림" "Rust, regex" icon=key
+node claude "답하는 AI" "Claude Code" icon=model
+node asktd "asktd" "Rust" icon=server st=plan
+node server "askt-server" "Rust" icon=server st=plan
+node pg "공유 기록" "PostgreSQL" icon=storage st=plan
+askt -> evidence k=sync
+askt -> records k=sync
+evidence -> repo "git 명령" k=rule
+records -> logs "JSONL" k=rule
+evidence -> redact "조각"
+records -> redact "조각"
+redact -> claude "표준 입력"
+askt -> asktd k=ctrl
+asktd -> server k=ctrl
+server -> pg "SQL" k=ctrl
+legend line sync "호출"
+legend line rule "읽기"
+legend line data "자료"
+legend line ctrl "계획한 연결"
+legend st plan "계획"
+```
+
+</details>
+<!-- /archdeck:figure -->
+
+| 무엇 | 기술 | 쓰는 곳 |
+|---|---|---|
+| 명령 | Rust, signal-hook | `crates/client` |
+| 근거 찾기와 낡음 판정 | Rust 표준 라이브러리, `git` 명령 | `crates/evidence` |
+| 답과 근거의 모양 | serde, JSON | `crates/proto` |
+| 대화 기록 읽기(`--records`) | serde_json. Claude Code와 Codex의 JSON Lines 파일 | `crates/agents` |
+| 비밀값 가림 | regex | `crates/redact` |
+| 답하는 AI | Claude Code(`claude -p`), JSON Schema로 답의 모양을 정함 | `crates/client` |
+| 중계 서버와 공유 기록(계획) | Rust, PostgreSQL | `crates/server` |
+| CI | GitHub Actions, clippy, cargo-deny | `.github/workflows/`, `deny.toml` |
+
 ## 지금 상태
 
 만드는 중이며 쓸 수 있는 명령은 `askt verify`와 `askt ask --local`임. `asktd`, `askt-server`는 실행하면 오류로 끝남.
