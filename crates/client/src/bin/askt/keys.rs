@@ -7,7 +7,7 @@ use askt_proto::relay::{Device, Kind, Letter};
 use askt_seal::Keys;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{DirBuilder, File};
+use std::fs::{DirBuilder, File, TryLockError};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ const KEY: &str = "device.key";
 const TEAM: &str = "team.json";
 const STATE: &str = "state.json";
 const LOCK: &str = "lock";
+const DAEMON_LOCK: &str = "asktd.lock";
 const STATE_VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
@@ -56,6 +57,11 @@ pub(super) struct Question {
     pub(super) with: String,
     pub(super) mine: bool,
     pub(super) text: String,
+    #[serde(default = "person")]
+    pub(super) by: WrittenBy,
+    /// 물은 쪽이 적은, 질문한 저장소의 첫 커밋
+    #[serde(default)]
+    pub(super) repo: Option<String>,
     pub(super) at: u64,
     /// 취소했거나 취소된 것
     pub(super) closed: bool,
@@ -63,6 +69,33 @@ pub(super) struct Question {
     pub(super) answered: bool,
     /// 내 질문에 온 답
     pub(super) answers: Vec<Answer>,
+    /// 내가 받은 질문에 내 AI가 쓴 초안. 아직 만들지 않았으면 없음
+    #[serde(default)]
+    pub(super) draft: Option<Drafted>,
+}
+
+fn person() -> WrittenBy {
+    WrittenBy::Person
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Drafted {
+    Written(Written),
+    /// 켠 저장소 가운데 이 질문의 것을 하나로 정하지 못함. 켠 저장소가 바뀌면 다시 봄
+    Unplaced(String),
+    /// 만들지 못한 까닭. 다시 하지 않음
+    Failed(String),
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub(super) struct Written {
+    /// 그대로 보낼 때 나가는 글
+    pub(super) text: String,
+    /// 주인에게 보이는 글. 근거 줄의 내용이 있음
+    pub(super) screen: String,
+    /// 그대로 보내기 전에 한 번 더 물을 까닭
+    pub(super) doubts: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -118,6 +151,18 @@ fn private(path: &Path, dir: bool) -> Result<(), Failure> {
     Ok(())
 }
 
+fn lock_file(dir: &Path, name: &str) -> Result<(PathBuf, File), Failure> {
+    let path = dir.join(name);
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| failed(&path, e))?;
+    Ok((path, file))
+}
+
 impl Home {
     pub(super) fn open() -> Result<Self, Failure> {
         let dir = place()?;
@@ -127,16 +172,19 @@ impl Home {
             Err(e) => return Err(failed(&dir, e)),
         }
         private(&dir, true)?;
-        let path = dir.join(LOCK);
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| failed(&path, e))?;
+        let (path, lock) = lock_file(&dir, LOCK)?;
         lock.lock().map_err(|e| failed(&path, e))?;
         Ok(Self { dir, _lock: lock })
+    }
+
+    /// 이 폴더의 `asktd`를 하나로 지키는 잠금. 이미 떠 있으면 없음. 돌려준 것을 버리면 풀림
+    pub(super) fn only_daemon(&self) -> Result<Option<File>, Failure> {
+        let (path, lock) = lock_file(&self.dir, DAEMON_LOCK)?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(lock)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(failed(&path, e)),
+        }
     }
 
     pub(super) fn dir(&self) -> &Path {

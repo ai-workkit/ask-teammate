@@ -63,6 +63,9 @@ const USAGE: &str = "사용법: askt ask --local [<옵션>] \"<질문>\"
   --direct           저장소를 보지 않고 바로 보냄
   --wait <초>        답을 기다리는 시간. 기본 20, 최대 600. 지나면 질문 번호를 남기고 끝남
 
+질문에 어느 저장소의 것인지를 그 저장소의 첫 커밋 해시로 함께 적음. 이름이나 주소는 적지 않음.
+--direct면 --repo를 적었을 때만 적음. 동료의 asktd가 초안을 쓸 저장소를 찾는 데 씀
+
 그 밖의 옵션은 저장소에서 찾을 때 씀
 
   --repo <폴더>      저장소의 맨 위 폴더. 기본은 현재 폴더
@@ -166,7 +169,7 @@ fn options(args: &[OsString]) -> Result<(Options, Option<To>), Failure> {
         claude: None,
         received: false,
     };
-    let (mut local, mut direct, mut wait) = (false, false, None);
+    let (mut local, mut direct, mut named, mut wait) = (false, false, false, None);
     let mut words = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -183,7 +186,10 @@ fn options(args: &[OsString]) -> Result<(Options, Option<To>), Failure> {
             Some("--team-records") => o.team_records = true,
             Some("--guides") => o.guides = true,
             Some("--full") => o.full = true,
-            Some("--repo") => o.repo = value("--repo")?.into(),
+            Some("--repo") => {
+                o.repo = value("--repo")?.into();
+                named = true;
+            }
             Some("--claude") => o.claude = Some(value("--claude")?.into()),
             Some("--model") => o.model = model(value("--model")?)?,
             Some("--max-cost") => o.cost = cost(value("--max-cost")?)?,
@@ -205,6 +211,8 @@ fn options(args: &[OsString]) -> Result<(Options, Option<To>), Failure> {
         name: words.remove(0),
         direct,
         wait: wait.unwrap_or(To::WAIT),
+        // 저장소를 보지 않는 질문은 저장소를 골라 적었을 때만
+        repo: (!direct || named).then(|| o.repo.clone()),
     });
     if words.len() > 1 {
         return Err(invalid("질문은 따옴표로 묶어 하나만 받음"));

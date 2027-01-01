@@ -3,6 +3,7 @@
 mod ai;
 mod ask;
 mod copy;
+mod daemon;
 mod draft;
 mod keys;
 mod limits;
@@ -11,6 +12,7 @@ mod mcp;
 mod records;
 mod remote;
 mod team;
+mod terminal;
 mod verify;
 
 use std::io::Write;
@@ -30,6 +32,8 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.first().and_then(|a| a.to_str()) {
         Some("ask") => ask::run(&args[1..]),
+        // `asktd`가 부름
+        Some("daemon") => daemon::run(&args[1..]),
         Some("draft") => draft::run(&args[1..]),
         Some("mcp") => mcp::run(&args[1..]),
         Some(command @ ("join" | "people" | "inbox" | "answer" | "cancel")) => {

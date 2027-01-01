@@ -11,13 +11,16 @@ use crate::ask::{
 use crate::copy::{self, Copied, pick};
 use crate::limits::{DAILY_COST, Limits, Mode};
 use crate::records::Folders;
-use crate::verify::{Failure, UNDECIDED, clean, git_failure, invalid, is_unsafe, short};
+use crate::verify::{
+    Failure, UNDECIDED, clean, clean_whole, git_failure, invalid, is_unsafe, short,
+};
 use askt_evidence::{CommitId, Mask, Repo};
 use askt_proto::Status;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -53,6 +56,29 @@ pub struct Request {
     pub options: Options,
     /// 복사하는 대화의 크기 상한(토큰)
     pub max_context: u64,
+}
+
+impl Request {
+    /// 받은 질문 하나에 쓰는 기본값
+    pub fn received(repo: PathBuf, question: String, claude: Option<PathBuf>) -> Self {
+        Self {
+            options: Options {
+                repo,
+                question,
+                fetched: false,
+                records: true,
+                team_records: false,
+                guides: false,
+                full: false,
+                cost: DEFAULT_COST,
+                time: Duration::from_secs(DEFAULT_SECONDS),
+                model: "sonnet".into(),
+                claude,
+                received: true,
+            },
+            max_context: DEFAULT_CONTEXT,
+        }
+    }
 }
 
 /// 답의 초안. 글은 모두 가린 것
@@ -144,21 +170,10 @@ enum Asked {
 }
 
 fn command(args: &[OsString]) -> Result<Asked, Failure> {
-    let mut o = Options {
-        repo: ".".into(),
-        question: String::new(),
-        fetched: false,
-        records: true,
-        team_records: false,
-        guides: false,
-        full: false,
-        cost: DEFAULT_COST,
-        time: Duration::from_secs(DEFAULT_SECONDS),
-        model: "sonnet".into(),
-        claude: None,
-        received: true,
-    };
-    let mut max_context = DEFAULT_CONTEXT;
+    let Request {
+        options: mut o,
+        mut max_context,
+    } = Request::received(".".into(), String::new(), None);
     let mut mode = None;
     let mut question = None;
     let mut args = args.iter();
@@ -504,7 +519,62 @@ impl Draft {
         }
     }
 
-    fn screen(&self, o: &Options) -> String {
+    /// 그대로 보낼 때 나가는 글. 문장이 없으면 없음. 근거는 자리만 적고, 대화 기록은 때와 도구도
+    /// 적지 않음
+    pub fn letter(&self) -> Option<String> {
+        if self.sentences.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        for s in &self.sentences {
+            let text = clean_whole(&one_blank(&s.text)).replace(TOOL_MARK, "*");
+            let numbers: String = s.numbers.iter().map(|n| format!("[{n}]")).collect();
+            let note = match mark(&s.apart_from_fetch) {
+                Some(m) if s.numbers.is_empty() => format!("({m}: 쓴 쪽의 대화에만 있음)"),
+                Some(m) => format!("{numbers} ({m})"),
+                None => numbers,
+            };
+            let _ = writeln!(out, "{text}\n  {TOOL_MARK} {note}");
+        }
+        out.push('\n');
+        for basis in &self.basis {
+            let place = match &basis.place {
+                Place::Record { .. } => "쓴 쪽의 대화 기록".to_owned(),
+                place => place.to_string(),
+            };
+            let _ = writeln!(out, "[{}] {place}", basis.number);
+        }
+        let _ = writeln!(
+            out,
+            "{} 기준. 이 커밋이 지금도 최신인지는 확인하지 않음",
+            clean(&self.checked_at)
+        );
+        Some(out)
+    }
+
+    /// 그대로 보내기 전에 주인에게 한 번 더 물을 까닭
+    pub fn doubts(&self) -> Vec<String> {
+        let mut why = Vec::new();
+        if !self.for_person.is_empty() {
+            why.push(format!("사람이 정할 질문: {}", self.for_person.join(", ")));
+        }
+        let (talk, rest): (Vec<&Sentence>, Vec<&Sentence>) =
+            self.sentences.iter().partition(|s| s.numbers.is_empty());
+        if !talk.is_empty() {
+            why.push(format!(
+                "세션의 대화에만 있는 문장 {}개. 저장소 밖의 내용일 수 있음",
+                talk.len()
+            ));
+        }
+        let weak = rest.iter().filter(|s| mark(&s.apart_from_fetch).is_some());
+        let weak = weak.count();
+        if weak > 0 {
+            why.push(format!("근거가 바뀌었거나 확인하지 못한 문장 {weak}개"));
+        }
+        why
+    }
+
+    pub fn screen(&self, o: &Options) -> String {
         let mut out = String::from("답의 초안. 아무에게도 보내지 않음\n");
         if let Some(why) = &self.not_copied {
             let _ = writeln!(out, "{why}. 저장소와 내 대화 기록에서 찾음");

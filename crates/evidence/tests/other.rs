@@ -390,3 +390,45 @@ fn reverting_a_merge_keeps_the_side_the_message_names() {
     );
     assert_eq!(commit_state(&f, &on_main).0, EvidenceState::Same);
 }
+
+#[test]
+fn the_first_commit_is_shared_by_clones_and_unknown_in_a_shallow_one() {
+    let (f, _) = setup();
+    let first = f.git(&["rev-list", "--max-parents=0", "HEAD"]);
+    // 다른 뿌리를 합쳐도 처음 만든 쪽의 것 하나
+    f.git(&["checkout", "-q", "--orphan", "other"]);
+    f.commit("다른 뿌리");
+    f.git(&["checkout", "-q", "main"]);
+    f.git(&[
+        "merge",
+        "-q",
+        "--allow-unrelated-histories",
+        "-X",
+        "ours",
+        "-m",
+        "합침",
+        "other",
+    ]);
+    assert_eq!(
+        f.git(&["rev-list", "--max-parents=0", "HEAD"])
+            .lines()
+            .count(),
+        2
+    );
+
+    let clone = |args: &[&str]| {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("clone");
+        let from = format!("file://{}", f.path().display());
+        let mut all = vec!["clone", "-q"];
+        all.extend(args);
+        all.extend([from.as_str(), to.to_str().unwrap()]);
+        f.git(&all);
+        let first = Repo::open(&to).unwrap().first_commit().unwrap();
+        first.map(|c| c.as_str().to_owned())
+    };
+    assert_eq!(clone(&[]), Some(first));
+    assert_eq!(clone(&["--depth", "1"]), None);
+    // 원격 기본 브랜치가 없음
+    assert!(Repo::open(&f.path()).unwrap().first_commit().is_err());
+}

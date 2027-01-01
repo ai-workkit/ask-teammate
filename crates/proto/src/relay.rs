@@ -72,6 +72,9 @@ pub struct Letter {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Body {
     pub text: String,
+    /// 질문이 어느 저장소의 것인지. 그 저장소의 첫 커밋 해시이며 이름이나 주소는 적지 않음
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
