@@ -32,6 +32,9 @@ pub struct Record {
     pub commit: Option<String>,
     /// 이 세션이 갈라져 나온 세션. Codex의 복사 세션은 앞 이력을 담지 않음
     pub forked_from: Option<String>,
+    /// 마지막 답을 낼 때 모델에 들어가고 나온 토큰. 압축한 뒤 아직 답이 없으면 압축하기 전의 값.
+    /// 도구가 적지 않았거나 Codex의 기록이면 없음
+    pub context_tokens: Option<u64>,
     pub events: Vec<Event>,
     /// 처음 보지만 뽑는 내용과 무관해 지나간 종류와 그 수. 부르는 쪽이 알림
     pub unknown: BTreeMap<String, usize>,

@@ -56,7 +56,7 @@ legend st plan "계획"
 
 ## 지금 상태
 
-만드는 중이며 쓸 수 있는 명령은 `askt verify`, `askt ask --local`, `askt mcp`임. `asktd`, `askt-server`는 실행하면 오류로 끝남.
+만드는 중이며 쓸 수 있는 명령은 `askt verify`, `askt ask --local`, `askt draft`, `askt mcp`임. `asktd`, `askt-server`는 실행하면 오류로 끝남.
 
 ## askt verify
 
@@ -172,6 +172,49 @@ askt ask --local --repo ../shop --team-records "재시도 간격을 왜 지수�
 - 로그인하지 않았으면 `claude`를 띄워 `/login`, 옛 판이면 `claude update`
 - 확인한 Claude Code는 2.1.358. 다른 판은 확인하지 않았고, 옵션이나 시작할 때 알리는 목록이 다르면 답을 내지 않음
 - `CLAUDE_CODE_OAUTH_TOKEN`, 소문자 `https_proxy`, `NODE_EXTRA_CA_CERTS`는 AI에 넘기지 않음. 이것이 있어야 로그인하거나 접속하는 환경에서는 지금 쓰지 못함
+
+## askt draft
+
+남이 보낸 질문에, 이 저장소에서 한 내 최근 Claude Code 세션을 복사한 AI가 답의 초안을 하나 씀. 화면에만 내고 아무에게도 보내지 않음. git 2.45 이상과 로그인한 Claude Code가 필요함.
+
+저장소마다 켜야 함. 기본은 `off`이며 답하지 않음
+
+```bash
+askt draft --repo ../shop --mode ask
+git -C ../shop fetch origin && askt draft --repo ../shop --fetched "결제 재시도는 몇 번까지야?"
+```
+
+출력의 모양. 지어낸 저장소, 지어낸 세션, 지어낸 AI 답으로 냄
+
+```console
+답의 초안. 아무에게도 보내지 않음
+
+  결제 재시도는 3번까지예요(MAX_RETRY).
+    ◆ [1]
+  간격을 늘리는 것은 아직 이야기만 했어요.
+    ◆ (확인 못 함: 세션의 대화에만 있음)
+
+  문장 바로 아래 ◆ 줄만 도구가 붙인 것. 번호는 근거 줄을 가리키며 문장이 맞는지는 확인하지 않음
+
+ [1] src/pay/retry.ts:1-1 (6d1e9ffc7d65)
+      | export const MAX_RETRY = 3;
+
+origin/main 6d1e9ffc7d65 기준
+AI가 쓴 답이며 사람이 확인하지 않음
+비용 $0.0213 (상한 $0.50), 오늘 $0.0213 (상한 $2.00)
+```
+
+- 가장 최근 세션 하나를 고름. 저장소 맨 위 폴더에서 시작했고 이 저장소에서만 일한 것. 복사본은 `Read`, `Grep`, `Glob`만 받고 그 저장소에서 돎. 원래 세션의 기록이 도는 사이에 바뀌면 답을 버림
+- 대화가 10만 토큰(`--max-context`)을 넘거나 복사할 세션이 없으면 `askt ask --local --records`와 같은 길로 답하고 까닭을 적음
+- AI가 든 줄을 커밋에서 다시 읽어 확인함. 대화에만 있는 말은 「확인 못 함」으로 냄
+- 결정, 허락, 약속이나 일정, 사람 평가, 접근 권한을 묻는 질문에는 「사람이 정할 질문」을 붙임. 낱말 규칙과 AI 가운데 하나라도 사실만 묻는 질문으로 보지 않으면 붙임
+- 초안 하나에 $0.50(`--max-cost`)과 90초(`--time-limit`), 하루(UTC)에 30개와 $2까지
+- 방식과 하루에 쓴 돈은 `$XDG_CONFIG_HOME/askt`(없으면 `~/.config/askt`)에 나만 읽는 파일로 둠
+- 종료 코드: 0 사실만 묻는 질문이고 모든 문장에 근거 줄이 있음, 2 모름, 확인 못 함, 사람이 정할 질문, `off`, 하루 상한, 3 명령이나 설정이 잘못됨
+- **복사한 대화에는 저장소 밖의 내용도 들어 있을 수 있음.** 가림은 모양이 있는 비밀값만 잡으므로 남에게 보내기 전에 읽음. 질문은 믿지 못할 글이며, 공격을 「읽고 답하기」까지로 가두지만 완전히 막지는 못함
+- 지어낸 CLI로만 시험함. 진짜 Claude Code로 세션을 복사해 이 명령을 돌려 보지는 않음
+
+조건과 한계는 [기술 설계](docs/05-기술-설계.md#askt-draft)에 있음.
 
 ## askt mcp
 
