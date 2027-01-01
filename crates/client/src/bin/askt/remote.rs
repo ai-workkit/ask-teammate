@@ -6,7 +6,7 @@
 use crate::ask::{self, Options, Standing, asked, masker};
 use crate::keys::{Answer, Drafted, Home, Proposed, Question, State, Team, Waiting, Written};
 use crate::link::{Link, Trouble, address, now};
-use crate::terminal::Terminal;
+use crate::terminal::{Terminal, only_by_person};
 use crate::verify::{Failure, UNDECIDED, clean_whole, invalid};
 use askt_evidence::{Error, Repo};
 use askt_proto::relay::{
@@ -57,6 +57,7 @@ const USAGE: &str = "사용법: askt <명령>
   cancel <질문 번호>               내가 보낸 질문을 거둠. 확인하지 않은 AI의 질문은 버림
 
 `http://`는 이 컴퓨터의 서버에만 씀. 그 밖은 `https://`
+Claude Code가 띄운 명령이면 ask <사람>, answer, confirm, people --trust는 하지 않음
 비밀 열쇠와 오간 글은 `~/.askt`(또는 ASKT_HOME)에 나만 읽는 파일로 둠
 
 종료 코드: 0 됨, 2 아직 보내지 못했거나 답이 없거나 확인 못 함, 3 명령이나 입력이 잘못됨
@@ -743,6 +744,7 @@ fn people() -> Result<u8, Failure> {
 }
 
 fn trust(fingerprint: &str) -> Result<u8, Failure> {
+    only_by_person("열쇠의 주인에게 지문을 물어 확인한 사람이 터미널에서 직접 침")?;
     let mut s = Session::open()?;
     s.refresh()?;
     let wanted = fingerprint.replace('-', "").to_lowercase();
@@ -770,6 +772,10 @@ fn trust(fingerprint: &str) -> Result<u8, Failure> {
 
 /// `askt ask <사람> "<질문>"`
 pub(super) fn ask(o: &Options, to: &To) -> Result<u8, Failure> {
+    only_by_person(
+        "사람이 터미널에서 직접 치거나, MCP 도구 `ask_person`으로 남긴 글을 사람이 \
+         `askt confirm`으로 보냄. 저장소에서만 찾으려면 `askt ask --local`",
+    )?;
     // 이름이 틀렸거나 열쇠가 바뀌었으면 AI를 부르기 전에 그만둠
     addressed(&to.name)?;
     if !to.direct {
@@ -1213,6 +1219,10 @@ fn edited(terminal: &Terminal, folder: &Path, text: &str) -> Result<String, Fail
 }
 
 fn answer(id: &str, text: &str) -> Result<u8, Failure> {
+    only_by_person(
+        "사람이 터미널에서 직접 치거나, `asktd`가 둔 초안을 `askt answer <질문 번호> --draft`로 \
+         보고 보냄",
+    )?;
     // 묻는 동안 잠그지 않게 가림 확인을 먼저 함
     deliver(id, &leaving(text)?, WrittenBy::Person)
 }

@@ -258,7 +258,7 @@ askt cancel <질문 번호>
 ```
 
 - 질문에 어느 저장소의 것인지를 첫 커밋의 해시로 함께 적음. 이름, 주소, 경로는 적지 않음. `--direct`면 `--repo`를 적었을 때만 적음
-
+- Claude Code가 띄운 명령이면 `ask <사람>`과 `answer`는 보내지 않고 2로 끝남. AI가 쓴 글은 사람이 [`askt confirm`](#내-ai가-물을-글-남기기)이나 [`--draft`](#asktd)로 보고 보냄. 다른 AI 도구가 띄운 것은 알아보지 못함
 - 저장소의 근거로 답이 나오면 보내지 않음. 저장소를 다 보지 못했을 때도 보내지 않고 알림
 - 나가는 글은 [가림](docs/10-가림.md)을 거침. 가린 곳이 있으면 나갈 글을 보이고 물음. 가림이 못 잡는 비밀값은 그대로 나감
 - 서버에 닿지 못하면 내 컴퓨터에 남겨 두고 다음 `askt` 명령 때 보냄. 그때까지 「보냄」이라고 하지 않음
@@ -314,17 +314,13 @@ askt answer <질문 번호> --edit                      # EDITOR로 고쳐 보�
 
 ### 물은 세션에 알리기
 
-`asktd`를 띄워 두고 Claude Code의 설정에 훅을 붙이면, 답이 왔을 때 물은 세션이 깨어남. 붙이지 않아도 답은 `askt inbox`에 있음
+`asktd`를 띄워 두고 Claude Code의 설정에 훅을 붙이면, [`ask_person`](#내-ai가-물을-글-남기기)으로 물은 세션이 답이 왔을 때 깨어남. 붙이지 않아도 답은 `askt inbox`에 있음
 
 ```json
 {
   "hooks": {
     "PostToolUse": [
-      {"matcher": "Bash", "hooks": [{"type": "command", "command": "askt hook", "if": "Bash(askt *)", "asyncRewake": true, "timeout": 43200}]},
       {"matcher": "mcp__.*__ask_person", "hooks": [{"type": "command", "command": "askt hook", "asyncRewake": true, "timeout": 43200}]}
-    ],
-    "PostToolUseFailure": [
-      {"matcher": "Bash", "hooks": [{"type": "command", "command": "askt hook", "if": "Bash(askt *)", "asyncRewake": true, "timeout": 43200}]}
     ]
   }
 }
