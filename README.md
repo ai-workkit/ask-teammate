@@ -11,8 +11,8 @@
 
 ```dg
 fig ask-teammate-tech "ask-teammate의 구조와 기술" box=row
-zone mine "내 컴퓨터" kind=ours : askt evidence records redact repo logs claude asktd
-zone later "중계 서버" kind=later : server pg
+zone mine "내 컴퓨터" kind=ours : askt evidence records redact repo logs claude seal asktd
+zone relay "중계 서버" : server db
 node askt "askt 명령" "Rust" icon=screen
 node evidence "근거 찾기와 낡음 판정" "Rust" icon=quality
 node records "대화 기록 읽기" "Rust, serde_json" icon=clean
@@ -21,8 +21,9 @@ node logs "내 대화 기록" "Claude Code, Codex" icon=file
 node redact "비밀값 가림" "Rust, regex" icon=key
 node claude "답하는 AI" "Claude Code" icon=model
 node asktd "asktd" "Rust" icon=server st=plan
-node server "askt-server" "Rust" icon=server st=plan
-node pg "공유 기록" "PostgreSQL" icon=storage st=plan
+node seal "봉인과 서명" "HPKE, Ed25519" icon=key
+node server "askt-server" "Rust" icon=server
+node db "봉한 글과 기기" "SQLite" icon=storage
 askt -> evidence k=sync
 askt -> records k=sync
 evidence -> repo "git 명령" k=rule
@@ -30,11 +31,12 @@ records -> logs "JSONL" k=rule
 evidence -> redact "조각"
 records -> redact "조각"
 redact -> claude "표준 입력"
-askt -> asktd k=ctrl
+askt -> seal k=sync
+seal -> server "봉한 글, HTTPS"
+server -> db "SQL" k=rule
 asktd -> server k=ctrl
-server -> pg "SQL" k=ctrl
 legend line sync "호출"
-legend line rule "읽기"
+legend line rule "읽기와 쓰기"
 legend line data "자료"
 legend line ctrl "계획한 연결"
 legend st plan "계획"
@@ -51,12 +53,14 @@ legend st plan "계획"
 | 대화 기록 읽기(`--records`, `--team-records`) | serde_json. Claude Code와 Codex의 JSON Lines 파일, Entire가 git에 올린 기록 | `crates/agents` |
 | 비밀값 가림 | regex | `crates/redact` |
 | 답하는 AI | Claude Code(`claude -p`), JSON Schema로 답의 모양을 정함 | `crates/client` |
-| 중계 서버와 공유 기록(계획) | Rust, PostgreSQL | `crates/server` |
+| 동료에게 묻기 | ureq, native-tls(운영체제의 TLS) | `crates/client` |
+| 중계 서버 | Rust, SQLite(rusqlite), httparse | `crates/server` |
+| 봉인과 서명 | HPKE(RFC 9180, mls-rs-crypto-hpke), Ed25519와 X25519(graviola) | `crates/seal` |
 | CI | GitHub Actions, clippy, cargo-deny | `.github/workflows/`, `deny.toml` |
 
 ## 지금 상태
 
-만드는 중이며 쓸 수 있는 명령은 `askt verify`, `askt ask --local`, `askt draft`, `askt mcp`임. `asktd`, `askt-server`는 실행하면 오류로 끝남.
+만드는 중이며 쓸 수 있는 명령은 `askt verify`, `askt ask`, `askt draft`, `askt mcp`와 동료에게 묻는 `askt join`, `people`, `inbox`, `answer`, `cancel`, 중계 서버 `askt-server`임. 동료에게 가는 답은 아직 사람이 쓰고, `askt draft`의 초안은 보내지 않음. `asktd`는 실행하면 오류로 끝남.
 
 ## askt verify
 
@@ -239,6 +243,57 @@ codex mcp add shop-evidence -- askt mcp --repo "$(cd ../shop && pwd)"
 - 도구의 답은 부르는 AI가 읽으므로 그 AI의 계정으로 나감
 
 입력, 상한, 한계는 [기술 설계](docs/05-기술-설계.md#askt-mcp)에 있음.
+
+## 동료에게 묻기
+
+내 저장소에서 먼저 찾고, 모자라면 질문을 봉해 [중계 서버](#askt-server)로 보냄. 동료의 컴퓨터가 꺼져 있어도 남아 있다가 켜지면 전달됨. 지금은 동료가 직접 답을 씀.
+
+```bash
+askt join https://ask.example.com --code <초대 코드>   # 한 번
+askt people                                          # 팀원과 열쇠 지문
+askt ask 준호 "결제 재시도는 왜 3번이야?"              # 저장소에서 먼저 찾음
+askt ask 준호 --direct "이 API 지워도 돼?"             # 바로 보냄
+askt inbox                                           # 받은 질문과 온 답
+askt answer <질문 번호> "<답>"
+askt cancel <질문 번호>
+```
+
+- 저장소의 근거로 답이 나오면 보내지 않음. 저장소를 다 보지 못했을 때도 보내지 않고 알림
+- 나가는 글은 [가림](docs/10-가림.md)을 거침. 가린 곳이 있으면 나갈 글을 보이고 물음. 가림이 못 잡는 비밀값은 그대로 나감
+- 서버에 닿지 못하면 내 컴퓨터에 남겨 두고 다음 `askt` 명령 때 보냄. 그때까지 「보냄」이라고 하지 않음
+- 처음 본 동료의 열쇠를 기억함. 바뀌면 보내지 않고 지문을 보임. **처음 보는 지문은 본인에게 다른 길로 견줘야 함.** 서버가 거짓 기기를 끼워 넣으면 그 기기가 질문을 읽을 수 있음
+- 내 컴퓨터가 아닌 서버에는 `https://`로만 붙음
+- 비밀 열쇠와 오간 글은 `~/.askt`에 나만 읽는 파일로 두며 글은 암호화하지 않음
+- 바깥의 보안 검토를 받지 않음
+
+| 종료 코드 | 뜻 |
+|---|---|
+| 0 | 됨. `ask`는 저장소에 답이 있거나 동료의 답을 받음 |
+| 2 | 답이 아직 없음, 나가지 않음, 받는 사람의 열쇠가 바뀜, 확인 못 함 |
+| 3 | 명령이나 입력이 잘못됨. 이름이 틀린 것도 포함 |
+
+자세한 차례와 한계는 [기술 설계](docs/05-기술-설계.md#동료에게-묻는-명령)에 있음. Linux에서 빌드하려면 OpenSSL 개발용 패키지(`libssl-dev`, `pkg-config`)가 필요함.
+
+## askt-server
+
+질문과 답을 받는 기기가 가져갈 때까지 맡아 두는 중계 서버. 2~5명 팀 크기의 첫 판으로, 서버 한 대와 파일 하나(SQLite)로 돎.
+
+```bash
+cargo install --locked --path crates/server
+askt-server init --data <폴더>
+askt-server serve --data <폴더> --listen 127.0.0.1:<포트>
+askt-server invite --data <폴더> 민지
+askt-server member list --data <폴더>
+askt-server member remove --data <폴더> 민지
+```
+
+- 글은 받는 기기마다 봉해져 와서 서버가 읽지 못함. 누가 누구에게 언제 보냈는지는 앎
+- 초대 코드는 한 번만 쓰고 24시간 뒤 못 씀. 내보낸 사람의 기기는 바로 거절됨
+- 받은 기기가 확인하면 본문을 지우고, 확인하지 않아도 30일 뒤 지움
+- TLS를 하지 않고 기본은 이 컴퓨터 안에서만 들음. 다른 컴퓨터에서 붙게 하려면 앞에 TLS 프록시를 둠
+- **바깥의 보안 검토를 받지 않음.** 암호 부품은 공개 구현을 썼지만 그것을 잇고 글을 묶은 방법은 이 저장소가 만듦. 고른 것과 남는 위험은 [D-015](docs/decisions.md)와 [보안 문서](docs/06-보안과-개인-정보.md)에 있음
+
+띄우기, 백업, 필요한 CPU는 [운영 문서](docs/07-운영.md#첫-판의-서버)에 있음.
 
 ## 문서
 

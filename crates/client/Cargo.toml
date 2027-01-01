@@ -16,9 +16,13 @@ askt-agents = { path = "../agents" }
 askt-evidence = { path = "../evidence" }
 askt-proto = { path = "../proto" }
 askt-redact = { path = "../redact" }
+askt-seal = { path = "../seal" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 signal-hook = "0.4.7"
+# 답마다 압축을 풀거나 쿠키를 둘 일이 없어 TLS만 켬. TLS는 운영체제의 것을 씀
+ureq = { version = "3.6.1", default-features = false, features = ["native-tls-no-default"] }
 
 [dev-dependencies]
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 tempfile = "3"

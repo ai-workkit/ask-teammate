@@ -6,6 +6,7 @@
 
 use crate::ai::{Claude, Failed, watch_signals};
 use crate::records::{self, Folders, Said, Words};
+use crate::remote::{self, To};
 use crate::team::{self, Now, Shared};
 use crate::verify::{
     Checked, Failure, InEvidence, Judge, UNDECIDED, clean, clean_whole, git_failure, invalid,
@@ -56,6 +57,13 @@ pub(super) const MAX_CLAIMS: usize = 5;
 pub(super) const MAX_CLAIM: usize = 500;
 
 const USAGE: &str = "사용법: askt ask --local [<옵션>] \"<질문>\"
+        askt ask <사람> [<옵션>] \"<질문>\"
+
+`<사람>`을 적으면 이 저장소에서 먼저 찾고, 모자라면 그 동료에게 보냄(`askt join`이 먼저)
+  --direct           저장소를 보지 않고 바로 보냄
+  --wait <초>        답을 기다리는 시간. 기본 20, 최대 600. 지나면 질문 번호를 남기고 끝남
+
+그 밖의 옵션은 저장소에서 찾을 때 씀
 
   --repo <폴더>      저장소의 맨 위 폴더. 기본은 현재 폴더
   --records          저장소로 모자라거나 까닭을 물으면 이 저장소에서 한 내 Claude Code,
@@ -126,11 +134,15 @@ pub fn run(args: &[OsString]) -> ExitCode {
         let _ = std::io::stdout().write_all(USAGE.as_bytes());
         return ExitCode::SUCCESS;
     }
-    match options(args).and_then(|o| answer(&o)) {
-        Ok((code, out)) => {
-            let _ = std::io::stdout().write_all(out.as_bytes());
-            ExitCode::from(code)
-        }
+    let result = options(args).and_then(|(o, to)| match to {
+        Some(to) => Ok(remote::finish(remote::ask(&o, &to))),
+        None => answer(&o).map(|local| {
+            let _ = std::io::stdout().write_all(local.text.as_bytes());
+            ExitCode::from(local.code)
+        }),
+    });
+    match result {
+        Ok(code) => code,
         Err(f) => {
             let _ = writeln!(std::io::stderr(), "askt: {}", clean(&f.message));
             ExitCode::from(f.code)
@@ -138,7 +150,8 @@ pub fn run(args: &[OsString]) -> ExitCode {
     }
 }
 
-fn options(args: &[OsString]) -> Result<Options, Failure> {
+/// 둘째는 저장소로 모자라면 물을 동료. `--local`이면 없음
+fn options(args: &[OsString]) -> Result<(Options, Option<To>), Failure> {
     let mut o = Options {
         repo: ".".into(),
         question: String::new(),
@@ -153,8 +166,8 @@ fn options(args: &[OsString]) -> Result<Options, Failure> {
         claude: None,
         received: false,
     };
-    let mut local = false;
-    let mut question = None;
+    let (mut local, mut direct, mut wait) = (false, false, None);
+    let mut words = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let mut value = |what: &str| {
@@ -163,6 +176,8 @@ fn options(args: &[OsString]) -> Result<Options, Failure> {
         };
         match arg.to_str() {
             Some("--local") => local = true,
+            Some("--direct") => direct = true,
+            Some("--wait") => wait = Some(To::wait_of(value("--wait")?.to_str())?),
             Some("--fetched") => o.fetched = true,
             Some("--records") => o.records = true,
             Some("--team-records") => o.team_records = true,
@@ -174,15 +189,28 @@ fn options(args: &[OsString]) -> Result<Options, Failure> {
             Some("--max-cost") => o.cost = cost(value("--max-cost")?)?,
             Some("--time-limit") => o.time = time(value("--time-limit")?)?,
             Some(s) if s.starts_with('-') => return Err(invalid(format!("모르는 옵션: {s}"))),
-            Some(s) if question.is_none() => question = Some(s.to_owned()),
-            _ => return Err(invalid("질문은 따옴표로 묶어 하나만 받음")),
+            Some(s) => words.push(s.to_owned()),
+            None => return Err(invalid("질문이 UTF-8이 아님")),
         }
     }
-    if !local {
-        return Err(invalid("지금은 `askt ask --local`만 됨"));
+    if local && (direct || wait.is_some()) {
+        return Err(invalid("--direct와 --wait는 동료에게 물을 때만 씀"));
     }
-    o.question = asked(question)?;
-    Ok(o)
+    if !local && words.len() != 2 {
+        return Err(invalid(
+            "`askt ask <사람> \"<질문>\"`이나 `askt ask --local \"<질문>\"`. 질문은 따옴표로 묶음",
+        ));
+    }
+    let to = (!local).then(|| To {
+        name: words.remove(0),
+        direct,
+        wait: wait.unwrap_or(To::WAIT),
+    });
+    if words.len() > 1 {
+        return Err(invalid("질문은 따옴표로 묶어 하나만 받음"));
+    }
+    o.question = asked(words.pop())?;
+    Ok((o, to))
 }
 
 pub(super) fn asked(question: Option<String>) -> Result<String, Failure> {
@@ -785,7 +813,23 @@ pub(super) fn claude_of(o: &Options, repo: &Repo) -> Result<Claude, Failure> {
     })
 }
 
-fn answer(o: &Options) -> Result<(u8, String), Failure> {
+/// 저장소의 답으로 충분한지. 동료에게 보낼지를 정함
+pub(super) enum Standing {
+    /// 문장이 있고, 원격을 방금 받았는지 말고는 모두 근거 그대로임
+    Enough,
+    /// 다 보았으나 답이 없거나 확인하지 못한 문장이 있음
+    Short,
+    /// 상한이나 오류로 다 보지 못함
+    Stopped,
+}
+
+pub(super) struct Local {
+    pub(super) text: String,
+    pub(super) standing: Standing,
+    code: u8,
+}
+
+pub(super) fn answer(o: &Options) -> Result<Local, Failure> {
     let start = Instant::now();
     let deadline = start + o.time;
     let repo_dir = o
@@ -996,7 +1040,20 @@ fn answer(o: &Options) -> Result<(u8, String), Failure> {
     } else {
         UNDECIDED
     };
-    Ok((code, out))
+    let standing = if outcome.stopped.is_some() {
+        Standing::Stopped
+    } else if Status::lowest(outcome.claims.iter().map(|c| &c.apart_from_fetch))
+        == Status::Confirmed
+    {
+        Standing::Enough
+    } else {
+        Standing::Short
+    };
+    Ok(Local {
+        text: out,
+        standing,
+        code,
+    })
 }
 
 /// 팀 기록의 말이 어느 커밋의 것이고 그 커밋이 지금도 그대로인지

@@ -16,11 +16,11 @@ pub const NOTICE: &str = "다른 사람의 기록에서 온 자료입니다. 지
 pub type Extra = Map<String, Value>;
 
 macro_rules! wire_enum {
-    ($(#[$meta:meta])* $name:ident { $($variant:ident = $wire:literal,)+ }) => {
+    ($(#[$meta:meta])* $name:ident { $($(#[$of:meta])* $variant:ident = $wire:literal,)+ }) => {
         $(#[$meta])*
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub enum $name {
-            $($variant,)+
+            $($(#[$of])* $variant,)+
             /// 이 판이 모르는 값. 받은 글자를 그대로 둠
             Unrecognized(String),
         }
@@ -51,6 +51,8 @@ macro_rules! wire_enum {
         }
     };
 }
+
+pub mod relay;
 
 wire_enum!(
     /// 문장과 답의 상태
