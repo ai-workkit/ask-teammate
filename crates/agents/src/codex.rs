@@ -6,10 +6,11 @@
 //! 대화와 도구 결과는 `event_msg`의 `item_completed`에서 읽음. 같은 내용이 담긴
 //! `response_item`에는 프로그램이 넣은 글이 섞여 있어 읽지 않음
 
-use crate::record::{Cursor, count_key, count_unknown, each_line, kind_name, may_carry};
+use crate::record::{Cursor, count_key, count_unknown, each_line, kind_name, may_carry, open};
 use crate::{Error, Event, HistoryBase, Limits, Outcome, Record, Tool, What};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::io::BufRead;
 use std::path::Path;
 
 /// 내용을 읽지 않는 줄
@@ -129,7 +130,12 @@ struct Reader {
 
 /// `root`(`~/.codex/sessions`) 안의 기록 파일 하나를 읽음
 pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
-    read_cut(root, path, limits, None)
+    read_from(open(root, path)?, limits)
+}
+
+/// 파일로 두지 않은 기록
+pub fn read_from(rows: impl BufRead, limits: Limits) -> Result<Record, Error> {
+    read_cut(rows, limits, None)
 }
 
 /// 뒤의 파일이 이어 받은 자리까지만 읽음. 그 뒤는 되감아 버린 말일 수 있음.
@@ -140,7 +146,7 @@ pub fn read_before(
     limits: Limits,
     base: &HistoryBase,
 ) -> Result<Record, Error> {
-    read_cut(root, path, limits, Some(base))
+    read_cut(open(root, path)?, limits, Some(base))
 }
 
 /// 첫 줄에서 아는, 내용을 읽기 전의 것
@@ -155,7 +161,7 @@ pub struct Head {
 /// 파일의 첫 줄만 읽음
 pub fn head(root: &Path, path: &Path, limits: Limits) -> Result<Head, Error> {
     let mut found = None;
-    let first = each_line(root, path, limits, u64::MAX, |_, row| {
+    let first = each_line(open(root, path)?, limits, u64::MAX, |_, row| {
         let mut reader = Reader::new();
         reader.row(&row)?;
         found = reader.session.map(|s| Head {
@@ -174,8 +180,7 @@ pub fn head(root: &Path, path: &Path, limits: Limits) -> Result<Head, Error> {
 }
 
 fn read_cut(
-    root: &Path,
-    path: &Path,
+    rows: impl BufRead,
     limits: Limits,
     cut: Option<&HistoryBase>,
 ) -> Result<Record, Error> {
@@ -187,7 +192,7 @@ fn read_cut(
         None => u64::MAX,
     };
     let mut reader = Reader::new();
-    let cut_tail = each_line(root, path, limits, until_byte, |line, row| {
+    let cut_tail = each_line(rows, limits, until_byte, |line, row| {
         reader.at.line = line;
         // 자리를 모르는 줄은 앞의 것인지 알 수 없어 뺌
         if until_ordinal

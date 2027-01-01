@@ -4,6 +4,7 @@ mod ai;
 mod ask;
 mod mcp;
 mod records;
+mod team;
 mod verify;
 
 use std::io::Write;

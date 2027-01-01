@@ -3,10 +3,11 @@
 //! 뽑는 내용과 무관한 종류가 새로 생기면 세고 지나감. 누가 한 말인지, 성공 여부,
 //! 경로, 명령을 정하는 자리의 모르는 값과 글을 담은 모르는 줄에서는 멈춤
 
-use crate::record::{Cursor, count_unknown, each_line, kind_name, may_carry_within};
+use crate::record::{Cursor, count_unknown, each_line, kind_name, may_carry_within, open};
 use crate::{Error, Event, Limits, Outcome, Record, Tool, What};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::BufRead;
 use std::path::Path;
 
 /// 내용을 읽지 않는 줄. 사람과 AI의 말, 도구 호출은 여기에 없음
@@ -420,6 +421,12 @@ struct Reader {
 
 /// `root`(`~/.claude/projects`) 안의 기록 파일 하나를 읽음
 pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
+    let stem = path.file_stem().and_then(|s| s.to_str());
+    read_from(open(root, path)?, stem.unwrap_or_default(), limits)
+}
+
+/// 파일로 두지 않은 기록. `name`은 그 기록의 세션 번호
+pub fn read_from(rows: impl BufRead, name: &str, limits: Limits) -> Result<Record, Error> {
     let mut reader = Reader {
         at: Cursor::new(Tool::ClaudeCode),
         sessions: BTreeSet::new(),
@@ -433,7 +440,7 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
         unknown: BTreeMap::new(),
         skipped: BTreeMap::new(),
     };
-    let cut_tail = each_line(root, path, limits, u64::MAX, |line, row| {
+    let cut_tail = each_line(rows, limits, u64::MAX, |line, row| {
         reader.at.line = line;
         reader.row(&row)?;
         if reader.held + reader.tree.held > limits.result_bytes {
@@ -460,16 +467,12 @@ pub fn read(root: &Path, path: &Path, limits: Limits) -> Result<Record, Error> {
     if reader.sessions.is_empty() {
         return Err(reader.at.shape("sessionId", "없음"));
     }
-    // 번호가 섞였거나 복사 표시가 있으면 파일 이름과 맞는 것만 믿음
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
+    // 번호가 섞였거나 복사 표시가 있으면 기록의 이름과 맞는 것만 믿음
     let session_id = match reader.sessions.first() {
-        Some(only) if reader.sessions.len() == 1 && (!reader.derived || only == stem) => {
+        Some(only) if reader.sessions.len() == 1 && (!reader.derived || only == name) => {
             Some(only.clone())
         }
-        _ => reader.sessions.get(stem).cloned(),
+        _ => reader.sessions.get(name).cloned(),
     };
     Ok(Record {
         tool: Tool::ClaudeCode,
