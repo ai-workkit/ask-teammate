@@ -3,6 +3,7 @@
 //! 사람과 AI의 글만 씀. 압축 요약, 붙여 넣은 자료, 누구의 것인지 모르는 글, 도구가 읽고
 //! 부른 것은 보지 않음. 내는 글은 말 전체를 가린 뒤에 자른 것
 
+use crate::team::Shared;
 use askt_agents::{Error, Event, HistoryBase, Limits, Record, Tool, What, claude, codex};
 use askt_evidence::{Mask, Repo, has_private_key};
 use std::collections::{HashMap, HashSet};
@@ -11,9 +12,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 /// 한 번에 여는 파일, 그 바이트의 합, 파일 하나의 상한(시작값)
-const MAX_FILES: usize = 200;
-const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_FILES: usize = 200;
+pub(super) const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+pub(super) const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// 조각 하나의 줄과 바이트의 상한
 const EXCERPT_LINES: usize = 8;
 const EXCERPT_BYTES: usize = 600;
@@ -27,11 +28,80 @@ pub struct Said {
     pub tool: &'static str,
     /// 가린 글에서 자른 것
     pub text: String,
+    /// 팀이 git에 올린 기록이면 그 자리. 내 컴퓨터의 기록이면 없음
+    pub shared: Option<Shared>,
+}
+
+/// 낱말이 든 말을 모음. 내 기록과 팀 기록이 함께 씀
+pub struct Words {
+    terms: Vec<String>,
+    seen: HashSet<(String, String)>,
+    found: Vec<(usize, Said)>,
+    /// 개인 키 머리말이 있어 뺀 말의 수
+    pub keyed: usize,
+}
+
+impl Words {
+    pub fn new(terms: &[String]) -> Self {
+        Self {
+            terms: terms.iter().map(|t| t.to_lowercase()).collect(),
+            seen: HashSet::new(),
+            found: Vec::new(),
+            keyed: 0,
+        }
+    }
+
+    fn score(&self, text: &str) -> usize {
+        let lower = text.to_lowercase();
+        let hit = |t: &&String| lower.contains(t.as_str());
+        self.terms.iter().filter(hit).count()
+    }
+
+    /// 사람이나 AI의 말이고 낱말이 들었으면 가려서 담음
+    pub fn add(
+        &mut self,
+        event: &Event,
+        tool: Tool,
+        mask: Mask,
+        shared: impl FnOnce() -> Option<Shared>,
+    ) {
+        let Some((who, text)) = words_of(event) else {
+            return;
+        };
+        // 복사한 세션은 같은 말을 다시 담음
+        if self.score(text) == 0 || !self.seen.insert((event.at.clone(), text.to_owned())) {
+            return;
+        }
+        if has_private_key(text.as_bytes()) {
+            self.keyed += 1;
+            return;
+        }
+        let shown = mask(text);
+        let hits = self.score(&shown);
+        if hits == 0 {
+            return;
+        }
+        let said = Said {
+            at: event.at.clone(),
+            who,
+            tool: tool.name(),
+            text: excerpt(&shown, &self.terms),
+            shared: shared(),
+        };
+        self.found.push((hits, said));
+    }
+
+    /// 낱말을 많이 든 것, 새 것의 차례로 `limit`개
+    pub fn best(mut self, limit: usize) -> Vec<Said> {
+        self.found
+            .sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.at.cmp(&a.1.at)));
+        let found = self.found.into_iter().take(limit);
+        found.map(|(_, said)| said).collect()
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Search {
-    pub said: Vec<Said>,
     /// 읽은 파일 수
     pub read: usize,
     /// 모르는 모양, 상한, 마감으로 읽지 못한 파일 수
@@ -42,8 +112,6 @@ pub struct Search {
     pub packed: usize,
     /// 있는데 열지 못한 폴더 수
     pub shut: usize,
-    /// 개인 키 머리말이 있어 뺀 말의 수
-    pub keyed: usize,
 }
 
 /// 기록을 두는 폴더
@@ -307,12 +375,11 @@ fn read(folders: &Folders, file: &File) -> Option<Result<Record, Error>> {
     })
 }
 
-/// 낱말이 든 말을 많이 든 것, 새 것의 차례로 `limit`개
+/// 낱말이 든 말을 `words`에 더함
 pub fn search(
     repo: &Repo,
     folders: &Folders,
-    terms: &[String],
-    limit: usize,
+    words: &mut Words,
     mask: Mask,
     deadline: Instant,
 ) -> Search {
@@ -325,14 +392,7 @@ pub fn search(
         files.extend(codex_files(root, repo, deadline, &mut search));
     }
     files.sort_by(|a, b| b.changed.cmp(&a.changed).then_with(|| a.path.cmp(&b.path)));
-    let terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
-    let score = |text: &str| {
-        let lower = text.to_lowercase();
-        terms.iter().filter(|t| lower.contains(t.as_str())).count()
-    };
     let mut owned: HashMap<String, bool> = HashMap::new();
-    let mut seen = HashSet::new();
-    let mut found: Vec<(usize, Said)> = Vec::new();
     let mut bytes = 0;
     for (i, f) in files.iter().enumerate() {
         bytes += f.bytes;
@@ -352,54 +412,19 @@ pub fn search(
         if record.agent_session {
             continue;
         }
-        for event in record.events {
+        for event in &record.events {
             if Instant::now() >= deadline {
                 break;
             }
-            let Some((who, text)) = words_of(&event) else {
-                continue;
-            };
             let Some(cwd) = &event.cwd else { continue };
-            if !*owned
+            let mine = *owned
                 .entry(cwd.clone())
-                .or_insert_with(|| repo.owns(Path::new(cwd)))
-                || score(text) == 0
-            {
-                continue;
+                .or_insert_with(|| repo.owns(Path::new(cwd)));
+            if mine {
+                words.add(event, record.tool, mask, || None);
             }
-            // 복사한 세션은 같은 말을 다시 담음
-            if !seen.insert((event.at.clone(), text.to_owned())) {
-                continue;
-            }
-            if has_private_key(text.as_bytes()) {
-                search.keyed += 1;
-                continue;
-            }
-            let shown = mask(text);
-            let hits = score(&shown);
-            if hits == 0 {
-                continue;
-            }
-            found.push((
-                hits,
-                Said {
-                    at: event.at,
-                    who,
-                    tool: match record.tool {
-                        Tool::ClaudeCode => "Claude Code",
-                        Tool::Codex => "Codex",
-                    },
-                    text: excerpt(&shown, &terms),
-                },
-            ));
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.at.cmp(&a.1.at)));
-    search.said = found
-        .into_iter()
-        .take(limit)
-        .map(|(_, said)| said)
-        .collect();
     search
 }
 

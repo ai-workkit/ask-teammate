@@ -73,9 +73,9 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// 저장소에서 확인한 커밋의 전체 해시. `Repo`만 만듦
+/// 저장소에서 확인한 커밋의 전체 해시. 이 크레이트만 만듦
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommitId(String);
+pub struct CommitId(pub(crate) String);
 
 impl CommitId {
     pub fn as_str(&self) -> &str {
@@ -527,7 +527,7 @@ impl Session<'_> {
         self.run_with(args, None)
     }
 
-    fn run_with(&self, args: &[&str], input: Option<String>) -> Result<Vec<u8>, Error> {
+    pub(crate) fn run_with(&self, args: &[&str], input: Option<String>) -> Result<Vec<u8>, Error> {
         let out = self.output_with(args, input)?;
         if out.status.success() {
             Ok(out.stdout)

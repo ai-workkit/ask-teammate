@@ -48,7 +48,7 @@ legend st plan "계획"
 | 명령 | Rust, signal-hook | `crates/client` |
 | 근거 찾기와 낡음 판정 | Rust 표준 라이브러리, `git` 명령 | `crates/evidence` |
 | 답과 근거의 모양 | serde, JSON | `crates/proto` |
-| 대화 기록 읽기(`--records`) | serde_json. Claude Code와 Codex의 JSON Lines 파일 | `crates/agents` |
+| 대화 기록 읽기(`--records`, `--team-records`) | serde_json. Claude Code와 Codex의 JSON Lines 파일, Entire가 git에 올린 기록 | `crates/agents` |
 | 비밀값 가림 | regex | `crates/redact` |
 | 답하는 AI | Claude Code(`claude -p`), JSON Schema로 답의 모양을 정함 | `crates/client` |
 | 중계 서버와 공유 기록(계획) | Rust, PostgreSQL | `crates/server` |
@@ -56,7 +56,7 @@ legend st plan "계획"
 
 ## 지금 상태
 
-만드는 중이며 쓸 수 있는 명령은 `askt verify`와 `askt ask --local`임. `asktd`, `askt-server`는 실행하면 오류로 끝남.
+만드는 중이며 쓸 수 있는 명령은 `askt verify`, `askt ask --local`, `askt mcp`임. `asktd`, `askt-server`는 실행하면 오류로 끝남.
 
 ## askt verify
 
@@ -115,7 +115,7 @@ git -C ../shop fetch origin && askt verify --repo ../shop --fetched list.json
 
 ## askt ask --local
 
-질문에 이 저장소의 근거로 답함. git 2.45 이상과 로그인한 Claude Code가 필요함. 동료의 기록은 아직 보지 않음. 내 대화 기록은 `--records`를 줄 때만 봄.
+질문에 이 저장소의 근거로 답함. git 2.45 이상과 로그인한 Claude Code가 필요함. 내 대화 기록은 `--records`를, 팀이 git에 올린 기록은 `--team-records`를 줄 때만 봄.
 
 ```bash
 git -C ../shop fetch origin && askt ask --local --repo ../shop --fetched "결제 재시도는 몇 번까지야?"
@@ -143,6 +143,19 @@ AI가 쓴 답이며 사람이 확인하지 않음
 
 `--records`를 주면 저장소로 답하지 못하거나 까닭을 물을 때, 이 저장소에서 한 내 Claude Code와 Codex 대화도 찾음. 사람과 AI의 글을 가린 뒤 조각만 AI에게 보냄. 기록에서 온 문장은 언제 한 말인지 적고 「확인 못 함」으로 냄. 읽는 범위와 한계는 [기술 설계](docs/05-기술-설계.md#내-기록-잇기--records)에 있음
 
+팀이 [Entire](https://github.com/entireio/cli)로 대화 기록을 git에 올리고 있으면 `--team-records`로 그 기록도 찾음. 이미 받아 둔 것만 읽으므로 먼저 받음
+
+```bash
+git -C ../shop fetch origin 'refs/entire/checkpoints/*:refs/entire/checkpoints/*'
+askt ask --local --repo ../shop --team-records "재시도 간격을 왜 지수로 늘려?"
+```
+
+- 저장소로 답하지 못하거나 까닭을 물을 때만 엶. 열기 전에 몇 개를 읽어 어디로 보내는지 알림
+- 근거에 말한 때와 커밋을 적고, 그 커밋이 되돌려졌으면 「근거 바뀜」, 아니면 「확인 못 함」으로 냄
+- 비밀값, 전자우편, 커밋을 쓴 사람의 이름을 가림. 별명과 성을 뺀 이름은 남을 수 있음
+- 기록을 올리거나 받지 않고 Entire를 실행하지 않음. Entire가 약속한 형식이 아니라서 모르는 모양은 읽지 않고 수와 까닭을 알림
+- 읽는 범위와 한계는 [기술 설계](docs/05-기술-설계.md#팀-기록-잇기--team-records)에 있음
+
 - `--guides`를 주면 맨 위 폴더의 `AGENTS`, `CONTRIBUTING`, `README`(확장자 없음, `.md`, `.rst`, `.txt`)를 검색어와 상관없이 앞에서부터 합쳐 8KiB까지 근거 후보에 넣음. 답이 나아지는지는 아직 재지 않아 기본은 끔
 - 확인 결과는 문장 바로 아래 `◆` 줄에만 있음. AI가 문장에 쓴 `◆`는 `*`로 바꾸고 이어진 빈칸은 하나로 줄임. 문장 안의 「(근거 그대로)」 같은 글은 확인 결과가 아님
 - 근거 조각은 문장마다 낱말과 수가 맞는 줄 둘레 3줄만 보임. 맞는 줄이 없으면 다 보임. `--full`은 늘 다 보이고 커밋 본문도 보이며 긴 줄도 자르지 않음(제어 문자는 글자로 냄). 기본 화면은 한 줄을 200자까지 보임. 500바이트를 넘는 줄이 든 조각은 근거로 쓰지 않음
@@ -159,6 +172,30 @@ AI가 쓴 답이며 사람이 확인하지 않음
 - 로그인하지 않았으면 `claude`를 띄워 `/login`, 옛 판이면 `claude update`
 - 확인한 Claude Code는 2.1.358. 다른 판은 확인하지 않았고, 옵션이나 시작할 때 알리는 목록이 다르면 답을 내지 않음
 - `CLAUDE_CODE_OAUTH_TOKEN`, 소문자 `https_proxy`, `NODE_EXTRA_CA_CERTS`는 AI에 넘기지 않음. 이것이 있어야 로그인하거나 접속하는 환경에서는 지금 쓰지 못함
+
+## askt mcp
+
+이미 일하는 Claude Code나 Codex가 근거 찾기와 판정을 도구로 부르게 하는 MCP 서버. 표준 입출력으로 말하고, 네트워크와 AI를 쓰지 않음. git 2.45 이상이 필요함.
+
+`askt`를 깐 뒤 저장소 하나에 서버 하나를 붙임. 경로는 절대 경로로 적음
+
+```bash
+claude mcp add shop-evidence -- askt mcp --repo "$(cd ../shop && pwd)"
+codex mcp add shop-evidence -- askt mcp --repo "$(cd ../shop && pwd)"
+```
+
+| 도구 | 입력 | 답 |
+|---|---|---|
+| `find_evidence` | 낱말 1~16개 | 원격 기본 브랜치의 코드 조각과 커밋 설명. 번호, 경로, 줄, 커밋이 붙음 |
+| `verify_claims` | 문장과 근거 | `askt verify --json`과 같은 판정 |
+
+- 저장소는 서버를 띄울 때 정하며 도구로 바꾸지 못함
+- `git fetch`를 하지 않음. 부르는 AI가 방금 받았다고 `just_fetched`로 알리지 않으면 「근거 그대로」를 내지 않음. 그 말이 맞는지는 확인하지 못함
+- 키 파일처럼 보이는 것은 빼고 조각은 [가림](docs/10-가림.md)을 거침. 가림이 못 잡는 비밀값은 그대로 나감
+- 내 대화 기록은 열지 않음
+- 도구의 답은 부르는 AI가 읽으므로 그 AI의 계정으로 나감
+
+입력, 상한, 한계는 [기술 설계](docs/05-기술-설계.md#askt-mcp)에 있음.
 
 ## 문서
 

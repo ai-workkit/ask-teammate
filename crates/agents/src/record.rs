@@ -13,6 +13,15 @@ pub enum Tool {
     Codex,
 }
 
+impl Tool {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     pub tool: Tool,
@@ -174,10 +183,7 @@ impl fmt::Display for Error {
                 at,
                 found,
             } => {
-                let tool = match tool {
-                    Tool::ClaudeCode => "Claude Code",
-                    Tool::Codex => "Codex",
-                };
+                let tool = tool.name();
                 write!(
                     f,
                     "모르는 기록 모양: {tool} {version}, {line}번째 줄, {at} = {found}"
@@ -321,15 +327,8 @@ impl Cursor {
     }
 }
 
-/// `root` 안의 일반 파일을 줄마다 넘김. 마지막 줄이 잘렸으면 `true`
-pub(crate) fn each_line(
-    root: &Path,
-    path: &Path,
-    limits: Limits,
-    // 이 바이트 안에서 끝나는 줄까지만 읽음
-    until: u64,
-    mut row: impl FnMut(usize, Value) -> Result<(), Error>,
-) -> Result<bool, Error> {
+/// `root` 안의 일반 파일을 엶
+pub(crate) fn open(root: &Path, path: &Path) -> Result<BufReader<File>, Error> {
     let io = |e: std::io::Error| Error::Io(e.kind());
     let root = root.canonicalize().map_err(io)?;
     let path = path.canonicalize().map_err(io)?;
@@ -340,7 +339,18 @@ pub(crate) fn each_line(
     if !path.metadata().map_err(io)?.is_file() {
         return Err(Error::NotAFile);
     }
-    let mut reader = BufReader::new(File::open(&path).map_err(io)?);
+    Ok(BufReader::new(File::open(&path).map_err(io)?))
+}
+
+/// 기록을 줄마다 넘김. 마지막 줄이 잘렸으면 `true`
+pub(crate) fn each_line(
+    mut reader: impl BufRead,
+    limits: Limits,
+    // 이 바이트 안에서 끝나는 줄까지만 읽음
+    until: u64,
+    mut row: impl FnMut(usize, Value) -> Result<(), Error>,
+) -> Result<bool, Error> {
+    let io = |e: std::io::Error| Error::Io(e.kind());
     let mut buf = Vec::new();
     let mut total = 0;
     for line in 1.. {

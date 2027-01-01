@@ -59,18 +59,18 @@ const USAGE: &str =
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
-    v: Option<u32>,
-    claims: Option<Vec<InClaim>>,
-    evidence: Vec<InEvidence>,
+pub(super) struct Input {
+    pub(super) v: Option<u32>,
+    pub(super) claims: Option<Vec<InClaim>>,
+    pub(super) evidence: Vec<InEvidence>,
     /// 이미 읽은 관련 변경. 커밋의 전체 해시이거나, 두 커밋의 차이면 `해시..해시`
     #[serde(default)]
-    read: Vec<String>,
+    pub(super) read: Vec<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InClaim {
+pub(super) struct InClaim {
     #[serde(default)]
     text: String,
     evidence: Vec<String>,
@@ -444,22 +444,74 @@ fn caveat_name(c: &Caveat) -> &'static str {
 }
 
 fn verify(o: &Options) -> Result<(u8, String), Failure> {
-    let mut input = read_input(o.file.as_deref())?;
+    let verdict = judge(
+        read_input(o.file.as_deref())?,
+        &o.repo,
+        o.fetched,
+        o.time_limit,
+    )?;
+    let out = if o.json {
+        let pretty =
+            serde_json::to_string_pretty(&verdict.json()).map_err(|e| invalid(e.to_string()))?;
+        escape_json(&pretty)
+    } else {
+        text(
+            &verdict.checked_at,
+            o.fetched,
+            &verdict.claims,
+            &verdict.evidence,
+        )
+    };
+    Ok((verdict.code, out + "\n"))
+}
+
+/// 근거 목록 하나를 판정한 결과
+pub(super) struct Verdict {
+    /// 종료 코드
+    code: u8,
+    status: Status,
+    checked_at: CheckedAt,
+    claims: Vec<Claim>,
+    evidence: Vec<Evidence>,
+}
+
+impl Verdict {
+    /// `--json`의 모양
+    pub(super) fn json(&self) -> Value {
+        json!({
+            "v": 1,
+            "status": self.status,
+            "exit_code": self.code,
+            "meaning": MEANING,
+            "checked_at": self.checked_at,
+            "claims": self.claims,
+            "evidence": self.evidence,
+        })
+    }
+}
+
+/// `fetched`는 부르는 쪽이 원격을 방금 받았다는 말
+pub(super) fn judge(
+    mut input: Input,
+    repo: &Path,
+    fetched: bool,
+    time_limit: Duration,
+) -> Result<Verdict, Failure> {
     let claims = claims_of(&mut input)?;
     // 견줄 대상을 정하는 일은 전체 시간에 묶지 않음. 호출 하나의 상한만 둠
-    let (reference, target) = Repo::open(&o.repo)
+    let (reference, target) = Repo::open(repo)
         .and_then(|r| r.default_branch())
         .map_err(git_failure)?;
     let judge = Judge {
-        dir: o.repo.clone(),
-        deadline: Instant::now() + o.time_limit,
+        dir: repo.to_owned(),
+        deadline: Instant::now() + time_limit,
     };
 
     let mut checked = HashMap::new();
     let mut evidence = Vec::new();
     let mut wrong = false;
     // squash한 근거의 자리를 찾는 일이 다른 근거를 판정할 시간을 다 쓰지 않게 따로 묶음
-    let mut anchors = Anchors::new(o.time_limit / 4);
+    let mut anchors = Anchors::new(time_limit / 4);
     for e in &input.evidence {
         let c = judge.check_with(&target, e, &mut anchors)?;
         let (out, is_wrong) = report(e, &c);
@@ -503,7 +555,7 @@ fn verify(o: &Options) -> Result<(u8, String), Failure> {
                 .unwrap_or_default()
         };
         let supports: Vec<Support> = mine.iter().map(|c| c.support()).collect();
-        let (status, caveats) = claim_status(&supports, &search, &read, o.fetched);
+        let (status, caveats) = claim_status(&supports, &search, &read, fetched);
 
         let related: Vec<Value> = search
             .related
@@ -536,24 +588,15 @@ fn verify(o: &Options) -> Result<(u8, String), Failure> {
         reference,
         commit: target.as_str().to_owned(),
         fetched: None,
-        extra: Extra::from_iter([("just_fetched".to_owned(), o.fetched.into())]),
+        extra: Extra::from_iter([("just_fetched".to_owned(), fetched.into())]),
     };
-    let out = if o.json {
-        let value = json!({
-            "v": 1,
-            "status": status,
-            "exit_code": code,
-            "meaning": MEANING,
-            "checked_at": checked_at,
-            "claims": judged,
-            "evidence": evidence,
-        });
-        let pretty = serde_json::to_string_pretty(&value).map_err(|e| invalid(e.to_string()))?;
-        escape_json(&pretty)
-    } else {
-        text(&checked_at, o.fetched, &judged, &evidence)
-    };
-    Ok((code, out + "\n"))
+    Ok(Verdict {
+        code,
+        status,
+        checked_at,
+        claims: judged,
+        evidence,
+    })
 }
 
 /// 터미널을 움직이거나 글의 차례를 속이거나 보이지 않는 글자
@@ -593,7 +636,7 @@ fn escaped(s: &str, shown: usize) -> String {
 
 /// JSON의 문자열 안에 그대로 남는 글자(DEL, C1, 방향 바꿈)를 `\uXXXX`로 바꿈. 값은 같음.
 /// 줄바꿈은 JSON의 모양이며 문자열 안의 것은 이미 바뀌어 있음
-fn escape_json(json: &str) -> String {
+pub(super) fn escape_json(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
     for c in json.chars() {
         if c != '\n' && is_unsafe(c) {

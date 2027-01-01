@@ -8,6 +8,7 @@ mod history;
 mod matcher;
 mod other;
 mod related;
+mod stored;
 mod verdict;
 
 #[cfg(test)]
@@ -19,4 +20,5 @@ pub use find::{Lines, Mask, Message, Snippet, has_private_key, is_secret_path};
 pub use git::{CommitId, Error, Limits, Repo};
 pub use other::{CommitCheck, TestCheck, check_commit, check_test};
 pub use related::{History, Related, Search, names_in, related_to_claim};
+pub use stored::{Stored, StoredRef};
 pub use verdict::{Caveat, Support, claim_status};
