@@ -56,7 +56,7 @@ legend st plan "계획"
 
 ## 지금 상태
 
-만드는 중이며 쓸 수 있는 명령은 `askt verify`와 `askt ask --local`임. `asktd`, `askt-server`는 실행하면 오류로 끝남.
+만드는 중이며 쓸 수 있는 명령은 `askt verify`, `askt ask --local`, `askt mcp`임. `asktd`, `askt-server`는 실행하면 오류로 끝남.
 
 ## askt verify
 
@@ -159,6 +159,30 @@ AI가 쓴 답이며 사람이 확인하지 않음
 - 로그인하지 않았으면 `claude`를 띄워 `/login`, 옛 판이면 `claude update`
 - 확인한 Claude Code는 2.1.358. 다른 판은 확인하지 않았고, 옵션이나 시작할 때 알리는 목록이 다르면 답을 내지 않음
 - `CLAUDE_CODE_OAUTH_TOKEN`, 소문자 `https_proxy`, `NODE_EXTRA_CA_CERTS`는 AI에 넘기지 않음. 이것이 있어야 로그인하거나 접속하는 환경에서는 지금 쓰지 못함
+
+## askt mcp
+
+이미 일하는 Claude Code나 Codex가 근거 찾기와 판정을 도구로 부르게 하는 MCP 서버. 표준 입출력으로 말하고, 네트워크와 AI를 쓰지 않음. git 2.45 이상이 필요함.
+
+`askt`를 깐 뒤 저장소 하나에 서버 하나를 붙임. 경로는 절대 경로로 적음
+
+```bash
+claude mcp add shop-evidence -- askt mcp --repo "$(cd ../shop && pwd)"
+codex mcp add shop-evidence -- askt mcp --repo "$(cd ../shop && pwd)"
+```
+
+| 도구 | 입력 | 답 |
+|---|---|---|
+| `find_evidence` | 낱말 1~16개 | 원격 기본 브랜치의 코드 조각과 커밋 설명. 번호, 경로, 줄, 커밋이 붙음 |
+| `verify_claims` | 문장과 근거 | `askt verify --json`과 같은 판정 |
+
+- 저장소는 서버를 띄울 때 정하며 도구로 바꾸지 못함
+- `git fetch`를 하지 않음. 부르는 AI가 방금 받았다고 `just_fetched`로 알리지 않으면 「근거 그대로」를 내지 않음. 그 말이 맞는지는 확인하지 못함
+- 키 파일처럼 보이는 것은 빼고 조각은 [가림](docs/10-가림.md)을 거침. 가림이 못 잡는 비밀값은 그대로 나감
+- 내 대화 기록은 열지 않음
+- 도구의 답은 부르는 AI가 읽으므로 그 AI의 계정으로 나감
+
+입력, 상한, 한계는 [기술 설계](docs/05-기술-설계.md#askt-mcp)에 있음.
 
 ## 문서
 

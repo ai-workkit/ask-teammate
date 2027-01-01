@@ -35,10 +35,10 @@ const MAX_SECONDS: u64 = 300;
 const MAX_QUESTION: usize = 2000;
 /// AI에게 주는 파일 목록, 검색어, 근거, 문장의 상한(시작값)
 const MAX_FILE_LIST: usize = 16 * 1024;
-const MAX_TERMS: usize = 16;
-const MAX_TERM: usize = 64;
-const MAX_SNIPPETS: usize = 30;
-const MAX_MESSAGES: usize = 8;
+pub(super) const MAX_TERMS: usize = 16;
+pub(super) const MAX_TERM: usize = 64;
+pub(super) const MAX_SNIPPETS: usize = 30;
+pub(super) const MAX_MESSAGES: usize = 8;
 const MAX_EVIDENCE_TEXT: usize = 24 * 1024;
 /// 그 가운데 안내 문서의 몫. 나머지는 찾은 조각에 남김
 const MAX_GUIDE_TEXT: usize = 8 * 1024;
@@ -340,7 +340,12 @@ fn covered(piece: &Snippet, guides: &[Snippet]) -> bool {
     })
 }
 
-/// AI가 낸 검색어와 질문의 이름. 너무 짧거나 긴 것, 줄바꿈이 든 것은 뺌
+/// 검색할 수 있는 낱말. 너무 짧거나 긴 것, 줄바꿈이 든 것은 아님
+pub(super) fn is_term(term: &str) -> bool {
+    (2..=MAX_TERM).contains(&term.chars().count()) && !term.contains(char::is_control)
+}
+
+/// AI가 낸 검색어와 질문의 이름
 fn terms_of(question: &str, suggested: &Value) -> Vec<String> {
     let suggested = suggested.as_array().into_iter().flatten();
     let mut out: Vec<String> = Vec::new();
@@ -350,11 +355,7 @@ fn terms_of(question: &str, suggested: &Value) -> Vec<String> {
         .chain(names_in(question))
     {
         let term = term.trim().to_owned();
-        let length = term.chars().count();
-        if (2..=MAX_TERM).contains(&length)
-            && !term.contains(char::is_control)
-            && !out.contains(&term)
-        {
+        if is_term(&term) && !out.contains(&term) {
             out.push(term);
         }
         if out.len() == MAX_TERMS {
@@ -409,7 +410,7 @@ fn is_secret_name(name: &str) -> bool {
 
 /// 저장소의 글과 질문이 AI와 화면으로 나가기 전에 거치는 가림. 줄 수를 지킴.
 /// 이 프로세스의 환경에 있는 비밀값과 모양으로 찾은 값을 가림
-fn masker() -> impl Fn(&str) -> String {
+pub(super) fn masker() -> impl Fn(&str) -> String {
     let known = std::env::vars_os().filter_map(|(name, value)| {
         is_secret_name(name.to_str()?).then(|| value.into_string().ok())?
     });
@@ -419,7 +420,7 @@ fn masker() -> impl Fn(&str) -> String {
 
 /// AI에게 번호를 붙여 보여 주는 근거. 안의 글은 원문이며 근거 판정에만 그대로 씀
 #[derive(Clone)]
-enum Found {
+pub(super) enum Found {
     Code(Snippet),
     Commit(Message),
     /// 내 대화 기록의 말. 지금의 코드로 판정할 수 없음
@@ -1130,7 +1131,7 @@ fn think(
 }
 
 /// 번호를 붙이고 상한까지만 담음
-fn numbered(candidates: Vec<Found>, mask: Mask) -> (Vec<Found>, Vec<Value>) {
+pub(super) fn numbered(candidates: Vec<Found>, mask: Mask) -> (Vec<Found>, Vec<Value>) {
     let mut kept = Vec::new();
     let mut items = Vec::new();
     let mut size = 0;

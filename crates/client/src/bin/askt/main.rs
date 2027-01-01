@@ -2,6 +2,7 @@
 
 mod ai;
 mod ask;
+mod mcp;
 mod records;
 mod verify;
 
@@ -12,12 +13,14 @@ const USAGE: &str = "사용법: askt <명령>
 
   verify   근거 목록이 지금 코드에서도 맞는지 판정함. `askt verify --help`
   ask      질문에 이 저장소의 근거로 답함. `askt ask --help`
+  mcp      다른 AI가 근거 찾기와 판정을 부르는 MCP 서버. `askt mcp --help`
 ";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.first().and_then(|a| a.to_str()) {
         Some("ask") => ask::run(&args[1..]),
+        Some("mcp") => mcp::run(&args[1..]),
         Some("verify") => verify::run(&args[1..]),
         Some("-h" | "--help") => say(USAGE),
         Some("-V" | "--version") => say(concat!("askt ", env!("CARGO_PKG_VERSION"), "\n")),
