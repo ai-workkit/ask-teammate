@@ -49,6 +49,55 @@ fn a_question_reaches_a_teammate_who_was_away_and_the_answer_is_shown_once() {
     assert!(a.askt(&["inbox", "--all"]).out.contains(ANSWER));
 }
 
+/// AI가 셸에서 부른 명령. 사람이 보지 않은 글이 사람의 글로 나가면 안 됨
+#[test]
+fn what_an_ai_writes_in_its_shell_is_not_sent_as_the_persons() {
+    let relay = Relay::start();
+    let (a, b) = (relay.person("민지"), relay.person("준호"));
+    let by_ai = |person: &Person, args: &[&str]| {
+        let mut command = person.command(args);
+        // Claude Code가 도구와 훅으로 띄운 프로세스의 환경
+        command.env("CLAUDE_CODE_CHILD_SESSION", "1");
+        Ran::of(command.output().unwrap())
+    };
+    // 저장소를 먼저 보는 길은 답하는 AI를 부르기 전에 멈춤
+    let called = relay.dir.path().join("called");
+    let claude = relay.dir.path().join("claude");
+    fs::write(&claude, format!("#!/bin/sh\n: > '{}'\n", called.display())).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let claude = claude.to_str().unwrap();
+    for args in [
+        &["ask", "준호", "--direct", "--wait", "0", QUESTION][..],
+        &["ask", "준호", "--claude", claude, QUESTION],
+    ] {
+        let asked = by_ai(&a, args).is(UNDECIDED);
+        assert!(asked.err.contains("AI가 띄운 명령"), "{}", asked.err);
+        assert!(asked.err.contains("ask_person"), "{}", asked.err);
+        assert!(!asked.out.contains("보냄"), "{}", asked.out);
+    }
+    assert!(!called.exists());
+    // 남겨 두었다가 다음 명령이 보내지도 않음
+    a.askt(&["inbox"]).is(OK);
+    assert_eq!(relay.letters(), 0);
+    assert!(!a.files().contains(QUESTION));
+
+    let id = a.ask("준호", QUESTION).is(UNDECIDED).question();
+    b.askt(&["inbox"]).is(OK);
+    let answered = by_ai(&b, &["answer", &id, ANSWER]).is(UNDECIDED);
+    assert!(answered.err.contains("AI가 띄운 명령"), "{}", answered.err);
+    assert!(answered.err.contains("--draft"), "{}", answered.err);
+    b.askt(&["inbox"]).is(OK);
+    assert_eq!(relay.letters(), 1);
+    assert!(!b.files().contains(ANSWER));
+
+    // 읽는 것은 AI도 함
+    assert!(by_ai(&b, &["inbox"]).is(OK).out.contains(QUESTION));
+    by_ai(&b, &["people"]).is(OK);
+    // 사람은 그대로 답함
+    b.askt(&["answer", &id, ANSWER]).is(OK);
+    assert!(by_ai(&a, &["inbox"]).is(OK).out.contains(ANSWER));
+}
+
 #[test]
 fn ask_waits_for_the_answer() {
     let relay = Relay::start();
