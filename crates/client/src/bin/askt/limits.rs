@@ -89,18 +89,36 @@ fn stuck(what: &str, e: &std::io::Error) -> Failure {
     }
 }
 
+/// 설정을 두는 폴더
+fn place() -> Result<PathBuf, Failure> {
+    let absolute = |name: &str| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let dir = absolute("XDG_CONFIG_HOME")
+        .or_else(|| Some(absolute("HOME")?.join(".config")))
+        .ok_or_else(|| invalid("설정을 둘 곳을 모름. HOME이 절대 경로여야 함"))?
+        .join("askt");
+    Ok(dir)
+}
+
+/// `ask`로 켠 저장소들의 신원. 설정 폴더가 저장소와 떨어져 있는지는 `Limits::of`가 봄
+pub fn turned_on() -> Result<Vec<PathBuf>, Failure> {
+    let settings = Limits {
+        dir: place()?,
+        repo: String::new(),
+    };
+    let modes: Option<Modes> = settings.read(MODES)?;
+    let all = modes.into_iter().flat_map(|m| m.repos);
+    let on = all.filter(|(_, mode)| mode == Mode::Ask.name());
+    Ok(on.map(|(repo, _)| repo.into()).collect())
+}
+
 impl Limits {
     pub fn of(repo: &Repo) -> Result<Self, Failure> {
-        let absolute = |name: &str| {
-            std::env::var_os(name)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-        };
-        let dir = absolute("XDG_CONFIG_HOME")
-            .or_else(|| Some(absolute("HOME")?.join(".config")))
-            .ok_or_else(|| invalid("설정을 둘 곳을 모름. HOME이 절대 경로여야 함"))?
-            .join("askt");
+        let dir = place()?;
         // 아직 없는 폴더는 있는 데까지 올라가서 봄
         let there = dir.ancestors().find(|d| d.symlink_metadata().is_ok());
         if !there.is_some_and(|d| repo.is_apart(d)) {

@@ -373,6 +373,25 @@ impl Repo {
             .ok_or(Error::NoDefaultBranch)?;
         Ok((name.to_owned(), commit))
     }
+
+    /// 원격 기본 브랜치의 첫 커밋. clone끼리 같아 어느 저장소인지 견주는 데 씀. 앞부분만 받은
+    /// 저장소(shallow)에서는 알 수 없어 `None`
+    pub fn first_commit(&self) -> Result<Option<CommitId>, Error> {
+        let (_, tip) = self.default_branch()?;
+        let session = self.session();
+        let shallow = session.run(&["rev-parse", "--is-shallow-repository"])?;
+        if shallow.trim_ascii() != b"false" {
+            return Ok(None);
+        }
+        let first = [
+            "rev-list",
+            "--first-parent",
+            "--max-parents=0",
+            tip.as_str(),
+        ];
+        let first = session.run(&first)?;
+        session.resolve_commit(String::from_utf8_lossy(&first).trim())
+    }
 }
 
 pub(crate) struct Session<'a> {
