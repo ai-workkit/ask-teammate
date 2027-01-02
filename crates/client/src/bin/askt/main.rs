@@ -10,6 +10,7 @@ mod limits;
 mod link;
 mod mcp;
 mod notify;
+mod past;
 mod records;
 mod remote;
 mod team;
@@ -23,6 +24,7 @@ const USAGE: &str = "사용법: askt <명령>
 
   verify   근거 목록이 지금 코드에서도 맞는지 판정함. `askt verify --help`
   ask      질문에 이 저장소의 근거로 답함. `askt ask --help`
+  past     `ask --local --keep`으로 남긴 답을 찾아 근거를 다시 봄. `askt past --help`
   draft    받은 질문에 세션을 복사한 읽기 전용 AI가 답의 초안을 씀. `askt draft --help`
   join, people, inbox, answer, cancel, confirm
            동료에게 묻고 답함. `askt join --help`
@@ -42,6 +44,7 @@ fn main() -> ExitCode {
         Some(command @ ("join" | "people" | "inbox" | "answer" | "cancel" | "confirm")) => {
             remote::run(command, &args[1..])
         }
+        Some("past") => past::run(&args[1..]),
         Some("verify") => verify::run(&args[1..]),
         Some("-h" | "--help") => say(USAGE),
         Some("-V" | "--version") => say(concat!("askt ", env!("CARGO_PKG_VERSION"), "\n")),

@@ -5,6 +5,7 @@
 //! 규칙으로 다시 판정하고, 문장의 숫자와 이름이 근거에 없으면 문장을 뺌
 
 use crate::ai::{Claude, Failed, watch_signals};
+use crate::past::{Sentence, Shelf};
 use crate::records::{self, Folders, Said, Words};
 use crate::remote::{self, To};
 use crate::team::{self, Now, Shared};
@@ -80,6 +81,8 @@ Claude Code가 띄운 명령이면 보내지 않음. AI는 MCP 도구 `ask_perso
   --fetched          원격을 방금 받았음. 없으면 지금도 맞는지는 확인 못 함으로 냄
   --full             근거 조각을 줄이지 않고 다 보이고 커밋은 본문도 보임. 기본은 문장마다
                      낱말과 수가 맞는 줄 둘레 3줄, 맞는 줄이 없으면 조각을 다 보임
+  --keep             답을 이 컴퓨터에 남김(`--local`만). `askt past`로 찾아 근거를 다시 봄.
+                     가린 질문과 문장, 근거의 커밋과 경로와 줄만 적고 코드는 적지 않음
   --max-cost <달러>  질문 하나의 비용 상한. 기본 0.20, 최대 1
   --time-limit <초>  질문 하나의 시간 상한. 기본 90, 최대 300
   --model <이름>     답하는 모델. 기본 sonnet
@@ -126,6 +129,8 @@ pub(super) struct Options {
     pub(super) team_records: bool,
     pub(super) guides: bool,
     pub(super) full: bool,
+    /// 답을 이 컴퓨터에 남김
+    pub(super) keep: bool,
     pub(super) cost: f64,
     pub(super) time: Duration,
     pub(super) model: String,
@@ -165,6 +170,7 @@ fn options(args: &[OsString]) -> Result<(Options, Option<To>), Failure> {
         team_records: false,
         guides: false,
         full: false,
+        keep: false,
         cost: DEFAULT_COST,
         time: Duration::from_secs(DEFAULT_SECONDS),
         model: "sonnet".into(),
@@ -188,6 +194,7 @@ fn options(args: &[OsString]) -> Result<(Options, Option<To>), Failure> {
             Some("--team-records") => o.team_records = true,
             Some("--guides") => o.guides = true,
             Some("--full") => o.full = true,
+            Some("--keep") => o.keep = true,
             Some("--repo") => {
                 o.repo = value("--repo")?.into();
                 named = true;
@@ -203,6 +210,9 @@ fn options(args: &[OsString]) -> Result<(Options, Option<To>), Failure> {
     }
     if local && (direct || wait.is_some()) {
         return Err(invalid("--direct와 --wait는 동료에게 물을 때만 씀"));
+    }
+    if !local && o.keep {
+        return Err(invalid("--keep은 --local과 함께 씀"));
     }
     if !local && words.len() != 2 {
         return Err(invalid(
@@ -562,20 +572,7 @@ impl Found {
 
     /// `askt verify`와 같은 규칙으로 판정할 근거. 기록의 말은 판정할 것이 없음
     fn evidence(&self, number: usize, at: &str) -> Option<InEvidence> {
-        let mut e = InEvidence {
-            id: number.to_string(),
-            kind: EvidenceKind::Commit,
-            commit: None,
-            path: None,
-            lines: None,
-            text: None,
-            command: None,
-            exit_code: None,
-            _state: None,
-            _moved_to: None,
-            _changed_by: None,
-            _merged_at: None,
-        };
+        let mut e = InEvidence::new(number.to_string(), EvidenceKind::Commit);
         match self {
             Self::Code(s) => {
                 e.kind = EvidenceKind::Code;
@@ -848,6 +845,7 @@ pub(super) fn answer(o: &Options) -> Result<Local, Failure> {
         .map_err(|_| invalid("저장소 폴더가 없음"))?;
     let repo = Repo::open(&repo_dir).map_err(git_failure)?;
     let (reference, target) = repo.default_branch().map_err(git_failure)?;
+    let shelf = o.keep.then(|| Shelf::open(&repo)).transpose()?;
     let claude = claude_of(o, &repo)?;
     watch_signals().map_err(|e| Failure {
         code: UNDECIDED,
@@ -1045,6 +1043,9 @@ pub(super) fn answer(o: &Options) -> Result<Local, Failure> {
         cost_line(&spent, o.cost),
         start.elapsed().as_secs_f64()
     );
+    if let Some(shelf) = shelf {
+        out.push_str(&kept(&shelf, o, &outcome, target.as_str(), mask));
+    }
     let code = if status == Status::Confirmed {
         0
     } else {
@@ -1064,6 +1065,36 @@ pub(super) fn answer(o: &Options) -> Result<Local, Failure> {
         standing,
         code,
     })
+}
+
+/// 답을 남기고 화면에 적을 한 줄. 이미 돈을 쓴 답이라 남기지 못해도 답은 보임
+fn kept(shelf: &Shelf, o: &Options, outcome: &Outcome, at: &str, mask: Mask) -> String {
+    if outcome.claims.is_empty() {
+        return "답이 없어 남기지 않음\n".to_owned();
+    }
+    let claims = outcome.claims.iter().map(|c| Sentence {
+        text: c.text.clone(),
+        evidence: c.numbers.iter().map(usize::to_string).collect(),
+        was: c.apart_from_fetch.clone(),
+    });
+    let cited: BTreeSet<usize> = outcome
+        .claims
+        .iter()
+        .flat_map(|c| &c.numbers)
+        .copied()
+        .collect();
+    let evidence = cited.into_iter().map(|n| {
+        // 대화에서 온 것은 가리킬 커밋이 없어 종류만 적음
+        outcome.found[n - 1]
+            .evidence(n, at)
+            .unwrap_or_else(|| InEvidence::new(n.to_string(), EvidenceKind::Record))
+    });
+    match shelf.keep(&o.question, at, claims.collect(), evidence.collect(), mask) {
+        Ok(id) => format!(
+            "남김: {id}. 다시 보기는 `askt past <낱말>`, 지우기는 `askt past --forget {id}`\n"
+        ),
+        Err(f) => format!("답을 남기지 못함: {}\n", clean(&f.message)),
+    }
 }
 
 /// 팀 기록의 말이 어느 커밋의 것이고 그 커밋이 지금도 그대로인지
@@ -1134,7 +1165,7 @@ pub(super) fn one_blank(text: &str) -> String {
 }
 
 /// 조각의 줄과 문장을 견주는 낱말. 영문 낱말, 수와 단위, 조사를 뗀 한글 낱말
-fn line_terms(text: &str) -> BTreeSet<String> {
+pub(super) fn line_terms(text: &str) -> BTreeSet<String> {
     let mut terms = words(text);
     add_quantities(text, &mut terms);
     terms.extend(names_in(text).into_iter().map(|n| n.to_ascii_lowercase()));

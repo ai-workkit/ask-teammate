@@ -21,9 +21,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 /// 모든 문장의 근거가 그대로임
-const FRESH: u8 = 0;
+pub(super) const FRESH: u8 = 0;
 /// 낡았거나 틀린 근거가 있음
-const STALE: u8 = 1;
+pub(super) const STALE: u8 = 1;
 /// 판단하지 못한 것이 있음
 pub(super) const UNDECIDED: u8 = 2;
 /// 명령이나 입력이 잘못됨
@@ -36,7 +36,7 @@ const MAX_EVIDENCE: usize = 100;
 const MAX_READ: usize = 1000;
 const MAX_ID: usize = 64;
 /// 판정 전체의 시간. 근거와 문장마다의 상한(30초)이 여럿 겹쳐 길어지지 않게 함
-const TOTAL_SECONDS: u64 = 120;
+pub(super) const TOTAL_SECONDS: u64 = 120;
 /// 화면에 내는 글 한 조각과 관련 커밋의 수
 const SHOWN_CHARS: usize = 200;
 const SHOWN_RELATED: usize = 5;
@@ -72,11 +72,11 @@ pub(super) struct Input {
 #[serde(deny_unknown_fields)]
 pub(super) struct InClaim {
     #[serde(default)]
-    text: String,
-    evidence: Vec<String>,
+    pub(super) text: String,
+    pub(super) evidence: Vec<String>,
     /// 답의 글을 그대로 넣을 수 있게 받고 버림
     #[serde(default, rename = "status")]
-    _status: Option<IgnoredAny>,
+    pub(super) _status: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +99,25 @@ pub(super) struct InEvidence {
     pub(super) _changed_by: Option<IgnoredAny>,
     #[serde(default, rename = "merged_at")]
     pub(super) _merged_at: Option<IgnoredAny>,
+}
+
+impl InEvidence {
+    pub(super) fn new(id: String, kind: EvidenceKind) -> Self {
+        Self {
+            id,
+            kind,
+            commit: None,
+            path: None,
+            lines: None,
+            text: None,
+            command: None,
+            exit_code: None,
+            _state: None,
+            _moved_to: None,
+            _changed_by: None,
+            _merged_at: None,
+        }
+    }
 }
 
 struct Options {
@@ -468,11 +487,11 @@ fn verify(o: &Options) -> Result<(u8, String), Failure> {
 /// 근거 목록 하나를 판정한 결과
 pub(super) struct Verdict {
     /// 종료 코드
-    code: u8,
+    pub(super) code: u8,
     status: Status,
-    checked_at: CheckedAt,
-    claims: Vec<Claim>,
-    evidence: Vec<Evidence>,
+    pub(super) checked_at: CheckedAt,
+    pub(super) claims: Vec<Claim>,
+    pub(super) evidence: Vec<Evidence>,
 }
 
 impl Verdict {
@@ -736,8 +755,9 @@ fn evidence_line(e: &Evidence) -> String {
     out
 }
 
-fn text(at: &CheckedAt, fetched: bool, claims: &[Claim], evidence: &[Evidence]) -> String {
-    let mut out = format!(
+/// 무엇과 견주었는지
+pub(super) fn head(at: &CheckedAt, fetched: bool) -> String {
+    format!(
         "견준 것: {} {}{}\n",
         clean(&at.reference),
         short(&at.commit),
@@ -746,7 +766,64 @@ fn text(at: &CheckedAt, fetched: bool, claims: &[Claim], evidence: &[Evidence]) 
         } else {
             " (방금 받았는지 모름. 받았으면 --fetched)"
         }
-    );
+    )
+}
+
+/// 문장 하나의 근거마다의 판정, 관련 변경, 주의
+pub(super) fn write_details(out: &mut String, claim: &Claim, evidence: &[Evidence]) {
+    for id in &claim.evidence {
+        if let Some(e) = evidence.iter().find(|e| e.id == *id) {
+            let _ = writeln!(out, "{}", evidence_line(e));
+        }
+    }
+    if claim.evidence.is_empty() {
+        out.push_str("  근거 없음\n");
+    }
+    let related = claim.extra["related"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let unread: Vec<&Value> = related.iter().filter(|r| r["read"] == false).collect();
+    if !unread.is_empty() {
+        let _ = writeln!(out, "  읽지 않은 관련 변경 {}개", unread.len());
+        for r in unread.iter().take(SHOWN_RELATED) {
+            let matched: Vec<&str> = r["matched"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let _ = writeln!(
+                out,
+                "    {}  {}",
+                change_name(r["commit"].as_str().unwrap_or("")),
+                clean(&matched.join(", "))
+            );
+        }
+        if unread.len() > SHOWN_RELATED {
+            let _ = writeln!(out, "    그 밖에 {}개", unread.len() - SHOWN_RELATED);
+        }
+    }
+    if related.len() > unread.len() {
+        let _ = writeln!(
+            out,
+            "  읽었다고 한 관련 변경 {}개",
+            related.len() - unread.len()
+        );
+    }
+    let caveats = claim.extra["caveats"].as_array().into_iter().flatten();
+    for caveat in caveats.filter_map(Value::as_str) {
+        out.push_str(match caveat {
+            "search_incomplete" => "  근거 커밋 뒤의 이력을 다 살피지 못함\n",
+            "not_on_target" => "  근거 커밋이 기본 브랜치에 없음\n",
+            "stale_target" => "  원격을 방금 받았는지 알 수 없음\n",
+            // 읽지 않은 관련 변경은 위에 적음
+            _ => "",
+        });
+    }
+}
+
+fn text(at: &CheckedAt, fetched: bool, claims: &[Claim], evidence: &[Evidence]) -> String {
+    let mut out = head(at, fetched);
     for claim in claims {
         let title = if claim.text.is_empty() {
             format!("근거 {}", claim.evidence.join(", "))
@@ -754,55 +831,7 @@ fn text(at: &CheckedAt, fetched: bool, claims: &[Claim], evidence: &[Evidence]) 
             claim.text.clone()
         };
         let _ = writeln!(out, "\n[{}] {}", label(&claim.status), clean(&title));
-        for id in &claim.evidence {
-            if let Some(e) = evidence.iter().find(|e| e.id == *id) {
-                let _ = writeln!(out, "{}", evidence_line(e));
-            }
-        }
-        if claim.evidence.is_empty() {
-            out.push_str("  근거 없음\n");
-        }
-        let related = claim.extra["related"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice);
-        let unread: Vec<&Value> = related.iter().filter(|r| r["read"] == false).collect();
-        if !unread.is_empty() {
-            let _ = writeln!(out, "  읽지 않은 관련 변경 {}개", unread.len());
-            for r in unread.iter().take(SHOWN_RELATED) {
-                let matched: Vec<&str> = r["matched"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect();
-                let _ = writeln!(
-                    out,
-                    "    {}  {}",
-                    change_name(r["commit"].as_str().unwrap_or("")),
-                    clean(&matched.join(", "))
-                );
-            }
-            if unread.len() > SHOWN_RELATED {
-                out.push_str("    나머지는 --json에 있음\n");
-            }
-        }
-        if related.len() > unread.len() {
-            let _ = writeln!(
-                out,
-                "  읽었다고 한 관련 변경 {}개",
-                related.len() - unread.len()
-            );
-        }
-        let caveats = claim.extra["caveats"].as_array().into_iter().flatten();
-        for caveat in caveats.filter_map(Value::as_str) {
-            out.push_str(match caveat {
-                "search_incomplete" => "  근거 커밋 뒤의 이력을 다 살피지 못함\n",
-                "not_on_target" => "  근거 커밋이 기본 브랜치에 없음\n",
-                "stale_target" => "  원격을 방금 받았는지 알 수 없음\n",
-                // 읽지 않은 관련 변경은 위에 적음
-                _ => "",
-            });
-        }
+        write_details(&mut out, claim, evidence);
     }
     let count = |s: Status| claims.iter().filter(|c| c.status == s).count();
     let _ = write!(

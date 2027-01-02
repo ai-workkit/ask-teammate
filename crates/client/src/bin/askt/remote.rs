@@ -175,7 +175,7 @@ fn quoted(out: &mut String, text: &str) {
 }
 
 /// `2027-01-02 10:11 UTC`. 날짜 셈은 그레고리력의 400년 주기(146097일)를 씀
-fn utc(seconds: u64) -> String {
+pub(super) fn utc(seconds: u64) -> String {
     let (days, rest) = (seconds / 86400, seconds % 86400);
     let z = days + 719_468;
     let (era, doe) = (z / 146_097, z % 146_097);
