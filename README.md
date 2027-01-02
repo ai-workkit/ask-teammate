@@ -58,7 +58,7 @@ legend line data "자료"
 
 ## 지금 상태
 
-만드는 중이며 쓸 수 있는 명령은 `askt verify`, `askt ask`, `askt draft`, `askt mcp`와 동료에게 묻는 `askt join`, `people`, `inbox`, `answer`, `cancel`, `confirm`, 받은 질문의 초안을 만드는 `asktd`, 답을 알리는 `askt hook`, 중계 서버 `askt-server`임. 사람이 보고 확인하기 전에는 AI가 쓴 글이 나가지 않음. AI가 도는 부분은 지어낸 CLI로만 시험함.
+만드는 중이며 쓸 수 있는 명령은 `askt verify`, `askt ask`, `askt past`, `askt draft`, `askt mcp`와 동료에게 묻는 `askt join`, `people`, `inbox`, `answer`, `cancel`, `confirm`, 받은 질문의 초안을 만드는 `asktd`, 답을 알리는 `askt hook`, 중계 서버 `askt-server`임. 사람이 보고 확인하기 전에는 AI가 쓴 글이 나가지 않음. AI가 도는 부분은 지어낸 CLI로만 시험함.
 
 ## askt verify
 
@@ -174,6 +174,45 @@ askt ask --local --repo ../shop --team-records "재시도 간격을 왜 지수�
 - 로그인하지 않았으면 `claude`를 띄워 `/login`, 옛 판이면 `claude update`
 - 확인한 Claude Code는 2.1.358. 다른 판은 확인하지 않았고, 옵션이나 시작할 때 알리는 목록이 다르면 답을 내지 않음
 - `CLAUDE_CODE_OAUTH_TOKEN`, 소문자 `https_proxy`, `NODE_EXTRA_CA_CERTS`는 AI에 넘기지 않음. 이것이 있어야 로그인하거나 접속하는 환경에서는 지금 쓰지 못함
+
+## askt past
+
+남겨 둔 답을 낱말로 찾아, 근거가 지금 기본 브랜치에서도 그대로인지 다시 봄. 네트워크와 AI를 쓰지 않음. 답은 `--keep`을 준 질문만 남김
+
+```bash
+askt ask --local --repo ../shop --fetched --keep "결제 재시도는 몇 번까지야?"
+git -C ../shop fetch origin && askt past --repo ../shop --fetched 재시도
+```
+
+지어낸 저장소와 지어낸 AI 답으로, 답을 남긴 뒤 코드를 하나 바꾸고 돌린 출력
+
+```console
+견준 것: origin/main 98001c78443b (방금 받았다고 함)
+
+a-1  2027-01-02 08:34 UTC  결제 재시도는 몇 번까지야?
+  357a3ecb8c9b 기준으로 답함
+
+  결제 재시도는 3번까지예요(MAX_RETRY).
+    ◆ 1 code src/retry.ts:1  그대로
+
+  시간 제한 TIMEOUT 값은 30이에요.
+    ◆ (근거 바뀜)
+    ◆ 2 code src/timeout.ts:1  바뀜 (바꾼 커밋 98001c78443b)
+    ◆ 읽지 않은 관련 변경 1개
+    ◆   98001c78443b  TIMEOUT, src/timeout.ts
+
+낡은 답은 다시 물음: `askt ask --local --fetched --keep "<질문>"`
+
+◆ 줄만 도구가 붙인 것. 「그대로」는 근거 줄이 낡지 않았다는 뜻이며 문장이 맞는지는 보지 않음
+AI가 쓴 답이며 사람이 확인하지 않음
+```
+
+- 낱말의 절반 이상이 맞는 답을 많이 맞는 차례로 3개까지 보임. 뜻이 비슷한 말은 찾지 못함. 낱말 없이 `askt past`만 치면 최근 질문의 목록
+- 지우기는 `askt past --forget a-1`, 이 저장소의 것을 모두 지우려면 `--forget all`
+- `$XDG_CONFIG_HOME/askt/answers.json`(없으면 `~/.config/askt`)에 나만 읽는 파일로 둠. [가린](docs/10-가림.md) 질문과 문장, 근거의 커밋과 경로와 줄만 적고 코드는 적지 않음. 모든 저장소를 합쳐 200개와 1MiB까지이며 넘으면 오래된 것부터 지움
+- 종료 코드: 0 보인 답의 근거가 모두 그대로임(목록과 지우기도 0), 1 낡았거나 틀린 근거가 있음, 2 맞는 답이 없거나 확인 못 함, 3 명령이나 파일이 잘못됨
+
+조건과 한계는 [기술 설계](docs/05-기술-설계.md#남긴-답-다시-보기askt-past)에 있음.
 
 ## askt draft
 

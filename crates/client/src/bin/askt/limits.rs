@@ -72,7 +72,7 @@ struct Spent {
 pub struct Limits {
     dir: PathBuf,
     /// 이 저장소의 이름
-    repo: String,
+    pub repo: String,
 }
 
 /// 미리 잡아 둔 돈. 쓴 만큼을 알리지 않고 끝나면 모두 쓴 것으로 남음
@@ -189,7 +189,7 @@ impl Limits {
     }
 
     /// 폴더를 만들고 다른 `askt`가 끝낼 때까지 기다림. 돌려준 것을 버리면 풀림
-    fn lock(&self) -> Result<File, Failure> {
+    pub fn lock(&self) -> Result<File, Failure> {
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -221,7 +221,7 @@ impl Limits {
     }
 
     /// 나만 읽는 일반 파일이고 아는 모양일 때만 읽음. 없으면 `None`
-    fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, Failure> {
+    pub fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, Failure> {
         let path = self.dir.join(name);
         if !is_plain(&path)? {
             return Ok(None);
@@ -248,12 +248,12 @@ impl Limits {
     }
 
     /// 새 파일을 만들어 바꿔 넣음. 쓰다 멈춰도 앞의 것이 남음. 잠근 채로 부름
-    fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<(), Failure> {
+    pub fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<(), Failure> {
         let path = self.dir.join(name);
         is_plain(&path)?;
-        let text = serde_json::to_string_pretty(value).map_err(|e| invalid(e.to_string()))?;
+        let text = written(value)?;
         let new = self.dir.join(format!(".{name}.{}", std::process::id()));
-        let written = OpenOptions::new()
+        let saved = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
@@ -263,7 +263,7 @@ impl Limits {
                 file.sync_all()
             })
             .and_then(|()| std::fs::rename(&new, &path));
-        written.map_err(|e| {
+        saved.map_err(|e| {
             let _ = std::fs::remove_file(&new);
             stuck(&format!("{name}을 쓰지 못함"), &e)
         })
@@ -284,6 +284,16 @@ impl Held<'_> {
         }
         Ok(spent.dollars)
     }
+}
+
+/// 파일에 적는 글
+fn written<T: Serialize>(value: &T) -> Result<String, Failure> {
+    serde_json::to_string_pretty(value).map_err(|e| invalid(e.to_string()))
+}
+
+/// 적어도 다시 읽을 수 있는 크기인지
+pub fn fits<T: Serialize>(value: &T) -> Result<bool, Failure> {
+    Ok(written(value)?.len() as u64 <= MAX_FILE)
 }
 
 /// 링크가 아닌 일반 파일이 있는지. 링크나 다른 것이면 오류

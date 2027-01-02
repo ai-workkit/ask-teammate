@@ -70,6 +70,7 @@ impl Request {
                 team_records: false,
                 guides: false,
                 full: false,
+                keep: false,
                 cost: DEFAULT_COST,
                 time: Duration::from_secs(DEFAULT_SECONDS),
                 model: "sonnet".into(),

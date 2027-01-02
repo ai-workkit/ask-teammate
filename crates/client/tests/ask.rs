@@ -1102,6 +1102,28 @@ fn what_i_said_here_answers_with_its_date_and_is_never_confirmed() {
     );
 }
 
+/// 대화에서 온 답을 남기면 문장만 남고, 다시 볼 때도 확인한 것이 되지 않음
+#[test]
+fn a_kept_answer_from_my_records_holds_no_record_and_stays_unconfirmed() {
+    let f = Fixture::new();
+    let words = "BACKOFF는 지수로 하자. 곁들인 다른 말";
+    f.claude_record("s-1", &[said(&f.work(), AT, words)]);
+    let answer = claims(&[("BACKOFF는 지수로 하기로 했어요.", &[1])]);
+    let ai = f.ai(&[&[init(), backoff()], &[init(), answer]]);
+    let (_, out, err) = f.run(&ai, &["--records", "--fetched", "--keep", WHY]);
+    assert!(out.contains("남김: a-1"), "{out}{err}");
+    let kept = fs::read_to_string(f.dir.path().join(".config/askt/answers.json")).unwrap();
+    assert!(!kept.contains("곁들인") && !kept.contains("s-1"), "{kept}");
+    let path = std::env::var_os("PATH").unwrap();
+    let (code, out, err) = f.askt(&["past", "--repo", "repo", "--fetched", "BACKOFF"], path);
+    assert_eq!(code, UNDECIDED, "{out}{err}");
+    assert!(
+        out.contains("  BACKOFF는 지수로 하기로 했어요.\n    ◆ (확인 못 함)\n"),
+        "{out}"
+    );
+    assert!(out.contains("◆ 1 record"), "{out}");
+}
+
 #[test]
 fn the_repository_answers_first_and_records_stay_shut() {
     let f = Fixture::new();
