@@ -1,14 +1,14 @@
 //! 기기 열쇠, 편지의 봉인과 서명, 서버에 하는 부탁의 서명.
 //!
 //! 봉인은 RFC 9180(HPKE)의 기본 방식 그대로임. 부품 묶음은 DHKEM(X25519, HKDF-SHA256),
-//! HKDF-SHA256, ChaCha20-Poly1305. 서명은 Ed25519. 고른 까닭은 docs/decisions.md의 D-013
+//! HKDF-SHA256, ChaCha20-Poly1305. 서명은 Ed25519. 고른 까닭은 docs/decisions.md의 D-015
 
 mod hpke;
 
 use askt_proto::relay::{Device, Head, Letter};
+use aws_lc_rs::digest::{Context, SHA256};
+use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use graviola::hashing::{Hash, HashContext, Sha256};
-use graviola::signing::eddsa::{Ed25519SigningKey, Ed25519VerifyingKey};
 
 /// 서명마다 다른 머리말. 한쪽의 서명을 다른 쪽에 쓰지 못함
 const LETTER: &[u8] = b"askt-letter-v1\0";
@@ -46,19 +46,14 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// 이 CPU에서 암호 부품이 도는지. 거짓이면 다른 함수를 부르기 전에 그만둬야 함
-pub fn is_cpu_supported() -> bool {
-    graviola::util::is_cpu_supported()
-}
-
 pub fn random<const N: usize>() -> Result<[u8; N], Error> {
     let mut out = [0; N];
-    graviola::random::fill(&mut out).map_err(|_| Error::Random)?;
+    aws_lc_rs::rand::fill(&mut out).map_err(|_| Error::Random)?;
     Ok(out)
 }
 
 pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
-    let mut hash = Sha256::new();
+    let mut hash = Context::new(&SHA256);
     for part in parts {
         hash.update(part);
     }
@@ -74,7 +69,9 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// 기기의 비밀 열쇠 둘. 새어 나가지 않게 `Debug`를 구현하지 않음
 pub struct Keys {
-    sign: Ed25519SigningKey,
+    sign: Ed25519KeyPair,
+    /// 저장하는 모양 그대로. 앞의 32바이트는 서명 열쇠의 씨앗
+    sign_seed: [u8; 32],
     seal: [u8; 32],
     seal_public: [u8; 32],
 }
@@ -87,25 +84,29 @@ impl Keys {
     /// 앞의 32바이트는 서명, 뒤의 32바이트는 봉인 열쇠
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let bytes: &[u8; 64] = bytes.try_into().map_err(|_| Error::Key)?;
-        let sign = Ed25519SigningKey::from_bytes(&bytes[..32]).map_err(|_| Error::Key)?;
+        let sign_seed: [u8; 32] = bytes[..32].try_into().expect("64 - 32");
         let seal: [u8; 32] = bytes[32..].try_into().expect("64 - 32");
         Ok(Self {
-            sign,
-            seal_public: hpke::public_of(&seal),
+            // 공개 열쇠를 씨앗에서 만들므로 견줄 것이 따로 없음
+            sign: Ed25519KeyPair::from_seed_unchecked(&sign_seed).map_err(|_| Error::Key)?,
+            sign_seed,
+            seal_public: hpke::public_of(&seal)?,
             seal,
         })
     }
 
     pub fn to_bytes(&self) -> [u8; 64] {
         let mut out = [0; 64];
-        out[..32].copy_from_slice(&self.sign.as_seed());
+        out[..32].copy_from_slice(&self.sign_seed);
         out[32..].copy_from_slice(&self.seal);
         out
     }
 
     pub fn public(&self) -> Public {
         Public {
-            sign: self.sign.public_key().as_bytes(),
+            sign: (self.sign.public_key().as_ref())
+                .try_into()
+                .expect("Ed25519의 공개 열쇠는 32바이트"),
             seal: self.seal_public,
         }
     }
@@ -119,6 +120,7 @@ pub struct Public {
 }
 
 impl Public {
+    /// 길이만 봄. 곡선 위에 없는 서명 열쇠는 여기서 걸리지 않고 어떤 서명과도 맞지 않음
     pub fn from_wire(device: &Device) -> Result<Self, Error> {
         let key = |s: &str| {
             STANDARD
@@ -127,12 +129,10 @@ impl Public {
                 .and_then(|b| b.try_into().ok())
                 .ok_or(Error::Key)
         };
-        let public = Self {
+        Ok(Self {
             sign: key(&device.sign)?,
             seal: key(&device.seal)?,
-        };
-        Ed25519VerifyingKey::from_bytes(&public.sign).map_err(|_| Error::Key)?;
-        Ok(public)
+        })
     }
 
     pub fn wire(&self) -> Device {
@@ -155,8 +155,9 @@ impl Public {
     }
 
     fn verify(&self, signature: &[u8], message: &[u8]) -> bool {
-        Ed25519VerifyingKey::from_bytes(&self.sign)
-            .is_ok_and(|key| key.verify(signature, message).is_ok())
+        UnparsedPublicKey::new(&ED25519, self.sign)
+            .verify(message, signature)
+            .is_ok()
     }
 }
 

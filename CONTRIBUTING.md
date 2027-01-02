@@ -5,6 +5,7 @@
 - macOS 또는 Linux. Windows는 지원하지 않음
 - Rust는 `rust-toolchain.toml`의 버전. rustup이 처음 빌드할 때 받음
 - git 2.45 이상
+- C 컴파일러(macOS는 Xcode Command Line Tools). 암호 라이브러리와 SQLite를 빌드함
 - Python 3.10 이상. 측정 스크립트의 테스트가 씀
 
 ```bash

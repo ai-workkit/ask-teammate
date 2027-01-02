@@ -241,15 +241,6 @@ pub(super) struct Session {
     directory: Option<BTreeMap<String, Vec<Public>>>,
 }
 
-fn cpu() -> Result<(), Failure> {
-    if askt_seal::is_cpu_supported() {
-        return Ok(());
-    }
-    Err(undecided(
-        "이 CPU에는 암호에 필요한 명령이 없어 동료에게 묻기를 쓰지 못함",
-    ))
-}
-
 /// 봉할 글
 struct Text<'a> {
     text: &'a str,
@@ -259,7 +250,6 @@ struct Text<'a> {
 
 impl Session {
     pub(super) fn open() -> Result<Self, Failure> {
-        cpu()?;
         let home = Home::open()?;
         let (Some(team), Some(keys)) = (home.team()?, home.keys()?) else {
             return Err(invalid(
@@ -676,7 +666,6 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 fn join(server: &str, code: &str) -> Result<u8, Failure> {
-    cpu()?;
     let server = address(server).map_err(invalid)?;
     let home = Home::open()?;
     if home.team()?.is_some() {
