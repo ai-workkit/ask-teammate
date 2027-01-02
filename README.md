@@ -53,7 +53,7 @@ legend line data "자료"
 | 답하는 AI | Claude Code(`claude -p`), JSON Schema로 답의 모양을 정함 | `crates/client` |
 | 동료에게 묻기 | ureq, native-tls(운영체제의 TLS) | `crates/client` |
 | 중계 서버 | Rust, SQLite(rusqlite), httparse | `crates/server` |
-| 봉인과 서명 | HPKE(RFC 9180, mls-rs-crypto-hpke), Ed25519와 X25519(graviola) | `crates/seal` |
+| 봉인과 서명 | HPKE(RFC 9180, mls-rs-crypto-hpke), Ed25519와 X25519(aws-lc-rs) | `crates/seal` |
 | CI | GitHub Actions, clippy, cargo-deny | `.github/workflows/`, `deny.toml` |
 
 ## 지금 상태
@@ -312,7 +312,7 @@ askt cancel <질문 번호>
 | 2 | 답이 아직 없음, 나가지 않음, 받는 사람의 열쇠가 바뀜, 확인 못 함 |
 | 3 | 명령이나 입력이 잘못됨. 이름이 틀린 것도 포함 |
 
-자세한 차례와 한계는 [기술 설계](docs/05-기술-설계.md#동료에게-묻는-명령)에 있음. Linux에서 빌드하려면 OpenSSL 개발용 패키지(`libssl-dev`, `pkg-config`)가 필요함.
+자세한 차례와 한계는 [기술 설계](docs/05-기술-설계.md#동료에게-묻는-명령)에 있음. 빌드에는 C 컴파일러가, Linux에서는 OpenSSL 개발용 패키지(`libssl-dev`, `pkg-config`)도 필요함.
 
 ## asktd
 
@@ -390,9 +390,9 @@ askt-server member remove --data <폴더> 민지
 - 초대 코드는 한 번만 쓰고 24시간 뒤 못 씀. 내보낸 사람의 기기는 바로 거절됨
 - 받은 기기가 확인하면 본문을 지우고, 확인하지 않아도 30일 뒤 지움
 - TLS를 하지 않고 기본은 이 컴퓨터 안에서만 들음. 다른 컴퓨터에서 붙게 하려면 앞에 TLS 프록시를 둠
-- **바깥의 보안 검토를 받지 않음.** 암호 부품은 공개 구현을 썼지만 그것을 잇고 글을 묶은 방법은 이 저장소가 만듦. 고른 것과 남는 위험은 [D-015](docs/decisions.md)와 [보안 문서](docs/06-보안과-개인-정보.md)에 있음
+- **바깥의 보안 검토를 받지 않음.** 암호 부품은 공개 구현을 썼지만 그것을 잇고 글을 묶은 방법은 이 저장소가 만듦. 고른 것과 남는 위험은 [D-015와 D-033](docs/decisions.md)과 [보안 문서](docs/06-보안과-개인-정보.md)에 있음
 
-띄우기, 백업, 필요한 CPU는 [운영 문서](docs/07-운영.md#첫-판의-서버)에 있음.
+띄우기와 백업은 [운영 문서](docs/07-운영.md#첫-판의-서버)에 있음.
 
 ## 문서
 

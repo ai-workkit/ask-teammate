@@ -3,6 +3,7 @@
 use askt_proto::WrittenBy;
 use askt_proto::relay::{Head, Kind, Letter};
 use askt_seal::{Error, Keys, Public, open, read_request, seal, sign_request, signed_head};
+use base64::{Engine, engine::general_purpose::STANDARD};
 
 const TEXT: &str = "재시도는 왜 3번이야?";
 
@@ -179,5 +180,34 @@ fn a_request_signature_covers_path_body_time_and_device() {
     assert_ne!(read_request(&again).unwrap().nonce, request.nonce);
     for bad in ["", "Askt", "Bearer x", &format!("{value} x")] {
         assert!(read_request(bad).is_none(), "{bad}");
+    }
+}
+
+/// 곡선 위에 없거나 정해진 모양이 아닌 열쇠. 라이브러리가 열쇠를 읽을 때 걸러 주지 않음.
+/// 서명은 작은 위수의 점으로 꾸민 것이라, 열쇠를 대충 읽으면 맞다고 나올 수 있음
+#[test]
+fn a_key_off_the_curve_matches_no_signature() {
+    let (a, _) = pair();
+    let mut forged = [0; 64];
+    forged[0] = 1;
+    let key = |first: u8, middle: u8, last: u8| {
+        let mut key = [middle; 32];
+        (key[0], key[31]) = (first, last);
+        key
+    };
+    for sign in [
+        key(2, 0, 0),
+        key(7, 0, 0),
+        key(1, 0, 0x80),
+        key(0xed, 0xff, 0x7f),
+        key(0xee, 0xff, 0x7f),
+        [0xff; 32],
+    ] {
+        let device = Public { sign, ..a.public() };
+        let nonce = "0".repeat(32);
+        let signature = STANDARD.encode(forged);
+        let value = format!("Askt {} 1 {nonce} {signature}", device.id());
+        let request = read_request(&value).unwrap();
+        assert!(!request.by(&device, "/v1/join", b"{}"), "{sign:?}");
     }
 }

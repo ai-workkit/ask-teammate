@@ -99,10 +99,6 @@ fn run(args: &[OsString]) -> Result<(), Failure> {
     if listen.is_some() && words != ["serve"] {
         return Err(usage("--listen은 serve에만 씀"));
     }
-    if !askt_seal::is_cpu_supported() {
-        let why = "이 CPU에는 암호에 필요한 명령이 없음(docs/07-운영.md)";
-        return Err(Failure::Failed(why.into()));
-    }
     match words[..] {
         ["init"] => {
             Store::create(&data)?;

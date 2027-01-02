@@ -13,8 +13,9 @@ workspace = true
 
 [dependencies]
 askt-proto = { path = "../proto" }
+# 기본 기능은 끔. `untrusted`와 쓰지 않는 ring 호환 함수가 들어옴
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23.1"
-graviola = "0.4.6"
 mls-rs-core = "0.27"
 mls-rs-crypto-hpke = "0.22.1"
 mls-rs-crypto-traits = "0.22.1"
